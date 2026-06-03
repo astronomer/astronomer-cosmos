@@ -31,8 +31,10 @@ from cosmos.constants import (
 )
 from cosmos.dataset import get_dataset_namespace
 from cosmos.dbt.graph import DbtNode
+from cosmos.dbt.parser.output import extract_dbt_failure_details
 from cosmos.dbt.runner import dbt_event_to_json
 from cosmos.exceptions import CosmosValueError
+from cosmos.hooks.subprocess import FullOutputSubprocessResult
 from cosmos.log import get_logger
 from cosmos.operators._watcher import safe_xcom_push
 from cosmos.operators._watcher.base import (
@@ -296,6 +298,23 @@ class DbtProducerWatcherOperator(DbtBuildMixin, DbtLocalBaseOperator):
                 "dbt-core 2.x does not support dbtRunner event callbacks, which the watcher producer needs. "
                 "Falling back to subprocess for invoking dbt."
             )
+
+    def handle_exception_subprocess(self, result: FullOutputSubprocessResult) -> None:
+        """Raise on a failed dbt subprocess without re-logging its entire output.
+
+        In watcher mode every dbt JSON log line is already parsed and logged individually by the
+        ``process_log_line`` callback, so the parent's ``log.error`` dump of ``result.full_output``
+        would duplicate the whole run as one huge ERROR entry. The failure details are still
+        appended to the raised exception message.
+        """
+        if self.skip_exit_code is not None and result.exit_code == self.skip_exit_code:
+            raise AirflowSkipException(f"dbt command returned exit code {self.skip_exit_code}. Skipping.")
+        elif result.exit_code != 0:
+            message = f"dbt command failed. The command returned a non-zero exit code {result.exit_code}."
+            failure_details = extract_dbt_failure_details(result.full_output)
+            if failure_details:
+                message += " Details:\n" + "\n".join(failure_details)
+            raise AirflowException(message)
 
     def run_subprocess(self, command: list[str], env: dict[str, str], cwd: str, **kwargs: Any) -> Any:
         """Wire up per-line JSON log parsing before delegating to the subprocess runner.

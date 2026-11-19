@@ -21,6 +21,7 @@ Bug Fixes
 
 * Cosmos now resolves ``env_var()`` in the ``packages-install-path`` of ``dbt_project.yml`` with ``ProjectConfig.env_vars`` and the operator ``env`` before the worker environment, as dbt does. Previously a path that depended on a variable set only there was resolved to the wrong folder, so Cosmos symlinked the real packages folder into the temporary project and ``dbt deps`` failed with ``Cannot call rmtree on a symbolic link``. See #3172.
 * The Snowflake profile mappings now convert ``"true"`` and ``"false"`` strings (any case, surrounding whitespace ignored) in the connection Extra fields ``insecure_mode`` and ``client_session_keep_alive`` to booleans. Previously the string was copied to the dbt profile as is, for example from a connection defined as a URI, and every dbt task failed with ``'false' is not valid under any of the given schemas``. See #3217.
+* ``ExecutionMode.WATCHER`` consumers of a node that dbt skipped for an upstream failure now build the node once the producer has finished, even without ``retries`` or when ``watcher_dbt_retry_queue`` is set and no retry is left. Previously, clearing a failed consumer task together with its downstream tasks failed the downstream tasks: they had never run, so they started on attempt 1, read the ``failed`` status the producer recorded for them, and raised, because the producer does not run again. If no retry is left to move the task to ``watcher_dbt_retry_queue``, the node is built on the queue the task runs on. See #3206.
 
 1.16.1 (Unreleased)
 -------------------

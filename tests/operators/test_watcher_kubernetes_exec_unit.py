@@ -45,7 +45,7 @@ def test_producer_keeps_user_retries():
     assert make_producer(retries=5).retries == 5
 
 
-@patch("cosmos.operators._k8s_common._restore_xcom_from_variable")
+@patch("cosmos.operators._k8s_common._restore_xcom_backup")
 @patch("cosmos.operators.kubernetes_exec.DbtBuildKubernetesExecOperator.execute")
 def test_producer_skips_retry_attempt(mock_execute, mock_restore):
     op = make_producer()
@@ -56,7 +56,7 @@ def test_producer_skips_retry_attempt(mock_execute, mock_restore):
     with pytest.raises(AirflowSkipException, match="does not support Airflow retries"):
         op.execute(context=context)
 
-    mock_restore.assert_called_once_with(context)
+    mock_restore.assert_called_once_with(context, read_task_state_store=True)
     mock_execute.assert_not_called()
 
 

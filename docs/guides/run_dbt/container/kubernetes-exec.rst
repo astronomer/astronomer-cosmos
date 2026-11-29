@@ -73,11 +73,17 @@ Create the ``dbt_runner`` Airflow pool with one slot before running this example
 Use that pool for every task and Dag that shares this Pod and project directory.
 For parallel execution, provide independent workspaces or Pods, including separate
 dbt target and log paths. Sharing writable artifacts between concurrent dbt processes
-can corrupt their results.
+can corrupt their results. dbt also stores its partial parsing cache in the target
+directory. Runs with different environment variables can invalidate each other's cache
+when they share that directory.
 
 Supported commands include run, build, seed, snapshot, test, source freshness, ls,
 run-operation and clone. Their operators are available in
 ``cosmos.operators.kubernetes_exec`` for direct use outside ``DbtDag`` and ``DbtTaskGroup``.
+
+Set ``execution_timeout`` in ``operator_args`` to a ``datetime.timedelta`` that allows
+enough time for the longest dbt task. If the exec connection stays open but stops
+sending output, Airflow can otherwise keep waiting after dbt finishes in the container.
 
 Set ``do_xcom_push=True`` in ``operator_args`` to return command stdout through XCom,
 using the provider's output size limit (``max_xcom_output_size``). This does not

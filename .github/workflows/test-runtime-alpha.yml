@@ -1,4 +1,5 @@
 name: test-runtime-alpha
+run-name: test-runtime-alpha ${{ inputs.runtime_version }}
 
 # Run the Cosmos test suites (from this checkout / latest main) AGAINST a published Astronomer
 # Runtime alpha image, to validate that cosmos still works on that exact Airflow build before the
@@ -30,7 +31,10 @@ on:
         default: "astrocrpublic.azurecr.io/runtime-dev"
         type: choice
         options:
+          # Runtime 3.x (Airflow 3) alphas.
           - "astrocrpublic.azurecr.io/runtime-dev"
+          # Runtime 13 (Airflow 2) alphas.
+          - "quay.io/astronomer/astro-runtime-dev"
       python_versions:
         description: 'JSON list of Python versions the alpha publishes, e.g. ["3.12","3.13"]'
         required: false
@@ -48,6 +52,9 @@ concurrency:
 
 env:
   SCARF_NO_ANALYTICS: "true"
+  # The default C tracer on Python 3.12 takes ~150s to trace the generated databricks thrift module
+  # that `dbt ls` imports in-process, exceeding Airflow's 120s DagBag import timeout.
+  COVERAGE_CORE: sysmon
   # Provider + dbt-adapter extras the test modules import. Without these, pytest collection fails to
   # import modules like tests/operators/test_kubernetes.py. Mirrors the provider set cosmos's own
   # integration environment installs. Validated to resolve under the Runtime image's pinned Airflow.
@@ -59,9 +66,11 @@ defaults:
   run:
     shell: bash
 
+# Jobs use ubuntu-24.04 rather than ubuntu-latest because ubuntu-26.04 blocks the socketcall syscall
+# in containers (actions/runner-images#14790), which breaks the 32-bit Postgres service image.
 jobs:
   Run-Unit-Tests:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
       contents: read
@@ -88,7 +97,7 @@ jobs:
           PYTHONPATH: ${{ github.workspace }}
 
   Run-Integration-Tests:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
       contents: read
@@ -121,9 +130,7 @@ jobs:
           extras: ${{ env.COSMOS_TEST_EXTRAS }}
       - name: Run integration tests (split ${{ matrix.split-group }}/3)
         run: |
-          # Scope ERROR log level to setup only: the Runtime image prints plugin warnings to stdout
-          # on `airflow version`, which the setup script parses to choose db migrate vs init.
-          AIRFLOW__LOGGING__LOGGING_LEVEL=ERROR bash scripts/test/integration-setup.sh "$DBT_VERSION"
+          bash scripts/test/integration-setup.sh "$DBT_VERSION"
           bash scripts/test/integration.sh
         env:
           # The integration suite installs whatever dbt resolves under the image constraints. This
@@ -161,7 +168,7 @@ jobs:
           AIRFLOW_CONN_DUCKDB_DEFAULT: "duckdb:///?host=''"
 
   Run-Telemetry-Tests:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
       contents: read
@@ -191,7 +198,7 @@ jobs:
           PYTHONPATH: ${{ github.workspace }}
 
   Run-Performance-Tests:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
       contents: read
@@ -224,9 +231,7 @@ jobs:
           extras: ${{ env.COSMOS_TEST_EXTRAS }}
       - name: Run performance tests (${{ matrix.num-models }} models)
         run: |
-          # ERROR log level scoped to setup: keep the image's plugin warnings out of the
-          # `airflow version` output the setup script parses (db migrate vs init routing).
-          AIRFLOW__LOGGING__LOGGING_LEVEL=ERROR bash scripts/test/performance-setup.sh "$DBT_VERSION"
+          bash scripts/test/performance-setup.sh "$DBT_VERSION"
           bash scripts/test/performance.sh
         env:
           # Performance installs the resolved dbt. This value only satisfies performance-setup.sh's
@@ -245,7 +250,7 @@ jobs:
           POSTGRES_PORT: 5432
 
   Run-Integration-dbt-Loom-Tests:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
       contents: read
@@ -292,10 +297,6 @@ jobs:
       - name: Run dbt-loom integration tests
         run: bash scripts/test/integration-dbt-loom.sh "$DBT_VERSION"
         env:
-          # This suite runs setup + tests in one script, so ERROR log level applies to the whole
-          # run. It keeps the Runtime image's plugin warnings out of the `airflow version` output
-          # the script parses to choose db migrate vs init (AF3 has no `db init`).
-          AIRFLOW__LOGGING__LOGGING_LEVEL: ERROR
           DBT_VERSION: ${{ matrix.dbt-version }}
           AIRFLOW_HOME: ${{ github.workspace }}
           PYTHONPATH: ${{ github.workspace }}
@@ -311,7 +312,7 @@ jobs:
           POSTGRES_PORT: 5432
 
   Run-Integration-dbt-1-8-Tests:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
       contents: read
@@ -319,11 +320,17 @@ jobs:
       fail-fast: false
       matrix:
         python-version: ${{ fromJSON(inputs.python_versions) }}
-        dbt-version: ["1.8"]
-        # dbt 1.8 has no Python 3.14 wheels, so this suite's forced-old dbt cannot install on 3.14.
-        # Mirrors test-unprivileged.yml's exclude.
+        dbt-version: ["1.8", "1.9", "1.12"]
+        # dbt 1.8 and 1.9 fail on Python 3.14 (mashumaro and dbt-semantic-interfaces pydantic.v1),
+        # so 1.12 is the only dbt minor that covers 3.14. dbt-databricks 1.8.x also pins pandas<2.2,
+        # which has no Python 3.13 wheel, so 1.8 cannot install on 3.13 either.
         exclude:
           - python-version: "3.14"
+            dbt-version: "1.8"
+          - python-version: "3.14"
+            dbt-version: "1.9"
+          - python-version: "3.13"
+            dbt-version: "1.8"
     container:
       # The Runtime image tag is a workflow input (an arbitrary alpha version), so it cannot be
       # digest-pinned. Suppress zizmor's unpinned-images finding for these container images.
@@ -346,12 +353,10 @@ jobs:
       - uses: ./.github/actions/setup-cosmos-runtime # zizmor: ignore[self-repository]
         with:
           extras: ${{ env.COSMOS_TEST_EXTRAS }}
-      - name: Run dbt 1.8 integration tests
-        run: bash scripts/test/integration-dbt-1-8.sh
+      - name: Run dbt ${{ matrix.dbt-version }} integration tests
+        run: bash scripts/test/integration-dbt-1-8.sh "$DBT_VERSION"
         env:
-          # Setup + tests in one script (see dbt-loom job): ERROR log level keeps plugin warnings
-          # out of the `airflow version` output the script parses for db routing.
-          AIRFLOW__LOGGING__LOGGING_LEVEL: ERROR
+          DBT_VERSION: ${{ matrix.dbt-version }}
           AIRFLOW_HOME: ${{ github.workspace }}
           AIRFLOW_CONN_EXAMPLE_CONN: postgres://postgres:postgres@postgres:5432/postgres
           AIRFLOW_CONN_AWS_S3_CONN: ${{ secrets.AIRFLOW_CONN_AWS_S3_CONN }}
@@ -377,7 +382,7 @@ jobs:
           TEST_SINGLE_DAG: "basic_cosmos_task_group.py"
 
   Run-Integration-dbt-Async-Tests:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     # Disabled everywhere for now. The async BigQuery operator reassigns __bases__ to the google
     # provider's operator and breaks on the provider version the alpha image ships. Tracked and
@@ -420,9 +425,6 @@ jobs:
       - name: Run dbt async integration tests (dbt ${{ matrix.dbt-version }})
         run: bash scripts/test/integration-dbt-async.sh "$DBT_VERSION"
         env:
-          # Setup + tests in one script (see dbt-loom job): ERROR log level keeps plugin warnings
-          # out of the `airflow version` output the script parses for db routing.
-          AIRFLOW__LOGGING__LOGGING_LEVEL: ERROR
           DBT_VERSION: ${{ matrix.dbt-version }}
           AIRFLOW_HOME: ${{ github.workspace }}
           PYTHONPATH: ${{ github.workspace }}
@@ -447,7 +449,7 @@ jobs:
     # Paid Databricks: off unless run_paid_suites is set. A durable gate that survives removing the
     # TEMP triggers, where an event_name check would become always-true. Remaining failure: BOSS-662.
     if: ${{ inputs.run_paid_suites }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
       contents: read
@@ -479,8 +481,7 @@ jobs:
           extras: ${{ env.COSMOS_TEST_EXTRAS }}
       - name: Run expensive (Databricks) integration tests
         run: |
-          # ERROR log level scoped to setup (see integration job for why).
-          AIRFLOW__LOGGING__LOGGING_LEVEL=ERROR bash scripts/test/integration-setup.sh "$DBT_VERSION"
+          bash scripts/test/integration-setup.sh "$DBT_VERSION"
           DATABRICKS_UNIQUE_ID="$GITHUB_RUN_ID" bash scripts/test/integration-expensive.sh
         env:
           # Expensive installs the resolved dbt. This value only satisfies integration-setup.sh's
@@ -509,7 +510,7 @@ jobs:
     # Paid Snowflake: off unless run_paid_suites is set. Durable gate (see the Databricks suite).
     # Serialization + cloud validation tracked in BOSS-662.
     if: ${{ inputs.run_paid_suites }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
       contents: read
@@ -517,7 +518,7 @@ jobs:
       fail-fast: false
       matrix:
         python-version: ${{ fromJSON(inputs.python_versions) }}
-        dbt-version: ["2.0"]
+        dbt-version: ["2.0-dbt-fusion"]
     container:
       # The Runtime image tag is a workflow input (an arbitrary alpha version), so it cannot be
       # digest-pinned. Suppress zizmor's unpinned-images finding for these container images.
@@ -540,15 +541,13 @@ jobs:
         run: |
           PREFIX="COSMOS_${RUN_ID}_PY${PY_VERSION}_RT${RT_VERSION}_DBT${DBT_VERSION}"
           PREFIX="${PREFIX//[^A-Za-z0-9_]/_}"
+          PREFIX=$(echo "$PREFIX" | tr '[:lower:]' '[:upper:]')
           echo "prefix=$PREFIX" >> "$GITHUB_OUTPUT"
       - name: Run dbt Fusion integration tests
         run: |
           bash scripts/test/integration-dbtf-setup.sh
           bash scripts/test/integration-dbtf.sh
         env:
-          # Setup + tests in one flow (see dbt-loom job): ERROR log level keeps plugin warnings
-          # out of the `airflow version` output the setup script parses for db routing.
-          AIRFLOW__LOGGING__LOGGING_LEVEL: ERROR
           AIRFLOW__COSMOS__ENABLE_CACHE_DBT_LS: 0
           AIRFLOW__COSMOS__ENABLE_CACHE_DBT_YAML_SELECTORS: 0
           AIRFLOW__COSMOS__ENABLE_LAX_SELECTOR_PARSING: 0
@@ -557,7 +556,8 @@ jobs:
           PYTHONPATH: ${{ github.workspace }}
           SNOWFLAKE_ACCOUNT: ${{ secrets.SNOWFLAKE_ACCOUNT }}
           SNOWFLAKE_USER: ${{ secrets.SNOWFLAKE_USER }}
-          SNOWFLAKE_PASSWORD: ${{ secrets.SNOWFLAKE_PASSWORD }}
+          SNOWFLAKE_PRIVATE_KEY: ${{ secrets.SNOWFLAKE_PRIVATE_KEY }}
+          SNOWFLAKE_ROLE: ${{ secrets.SNOWFLAKE_ROLE }}
           SNOWFLAKE_SCHEMA: ${{ secrets.SNOWFLAKE_SCHEMA }}
           SNOWFLAKE_WAREHOUSE: ${{ secrets.SNOWFLAKE_WAREHOUSE }}
           SNOWFLAKE_DATABASE: ${{ secrets.SNOWFLAKE_DATABASE }}
@@ -571,7 +571,8 @@ jobs:
         env:
           SNOWFLAKE_ACCOUNT: ${{ secrets.SNOWFLAKE_ACCOUNT }}
           SNOWFLAKE_USER: ${{ secrets.SNOWFLAKE_USER }}
-          SNOWFLAKE_PASSWORD: ${{ secrets.SNOWFLAKE_PASSWORD }}
+          SNOWFLAKE_PRIVATE_KEY: ${{ secrets.SNOWFLAKE_PRIVATE_KEY }}
+          SNOWFLAKE_ROLE: ${{ secrets.SNOWFLAKE_ROLE }}
           SNOWFLAKE_SCHEMA: ${{ secrets.SNOWFLAKE_SCHEMA }}
           SNOWFLAKE_WAREHOUSE: ${{ secrets.SNOWFLAKE_WAREHOUSE }}
           SNOWFLAKE_DATABASE: ${{ secrets.SNOWFLAKE_DATABASE }}
@@ -589,7 +590,7 @@ jobs:
     # workflow (not deleted) so the follow-up has the full job to iterate on. Re-enable by setting
     # the RUN_KUBERNETES_SUITE repo variable to 'true' (a plain `if: false` trips actionlint).
     if: ${{ vars.RUN_KUBERNETES_SUITE == 'true' }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
       contents: read
@@ -676,7 +677,7 @@ jobs:
       - Run-Integration-Tests-Expensive
       - Run-Integration-dbt-Fusion-Tests
       - Run-Kubernetes-Tests
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: read
@@ -685,6 +686,8 @@ jobs:
         # Job results arrive via env (never interpolated into the run body) so the summary cannot be
         # shell-injected. A `skipped` result means the suite did not run on this dispatch.
         env:
+          REGISTRY: ${{ inputs.registry }}
+          RUNTIME_VERSION: ${{ inputs.runtime_version }}
           UNIT: ${{ needs.Run-Unit-Tests.result }}
           INTEGRATION: ${{ needs.Run-Integration-Tests.result }}
           TELEMETRY: ${{ needs.Run-Telemetry-Tests.result }}
@@ -699,6 +702,8 @@ jobs:
           {
             echo "## Runtime alpha suite coverage"
             echo ""
+            echo "Image: \`${REGISTRY}:${RUNTIME_VERSION}-python-<version>\`"
+            echo ""
             echo "A result of \`skipped\` means the suite did not run on this dispatch (disabled, or paid and not opted in), so a green check does not cover it."
             echo ""
             echo "| Suite | Result |"
@@ -708,7 +713,7 @@ jobs:
             echo "| Telemetry | $TELEMETRY |"
             echo "| Performance | $PERFORMANCE |"
             echo "| dbt-loom | $LOOM |"
-            echo "| dbt-1.8 | $DBT18 |"
+            echo "| dbt-1.8 / 1.9 / 1.12 | $DBT18 |"
             echo "| dbt-async | $ASYNC |"
             echo "| Expensive (Databricks) | $EXPENSIVE |"
             echo "| dbt-Fusion (Snowflake) | $FUSION |"

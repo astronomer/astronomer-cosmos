@@ -45,7 +45,7 @@ Prerequisites
 +++++++++++++
 
 - `Astro CLI <https://www.astronomer.io/docs/astro/cli/install-cli>`_
-- Airflow>=2.9
+- Airflow>=3.0 (from Cosmos 1.16.0, ``AIRFLOW_ASYNC`` is no longer supported on Airflow 2.x, so stay on Cosmos 1.15.x or older if you cannot upgrade)
 
 1. Create Astro-CLI project
 +++++++++++++++++++++++++++
@@ -248,5 +248,7 @@ Limitations
 8. **TeardownAsyncOperator limitation**: When using a remote object location, in addition to the ``SetupAsyncOperator``, a ``TeardownAsyncOperator`` is also added to the DAG. This task will delete the SQL files from the remote location by the end of the DAG Run. This is can lead to a limitation from a retry perspective, as described in the issue `#2066 <https://github.com/astronomer/astronomer-cosmos/issues/2066>`_. This can be avoided by setting the ``enable_teardown_async_task`` configuration to ``False``, as described in the :ref:`enable_teardown_async_task` section.
 
 9. **Incremental models not supported**: Incremental models using the ``merge`` or ``insert_overwrite`` strategy are not supported. Use ``ExecutionMode.LOCAL`` for incremental models.
+
+10. **Project directory name must match the dbt project name**: The model tasks look for the SQL compiled by the ``SetupAsyncOperator`` under the name of the dbt project directory, while dbt writes it under the ``name`` in ``dbt_project.yml``. When the two differ, the model tasks fail to find the SQL, as described in the issue `#3218 <https://github.com/astronomer/astronomer-cosmos/issues/3218>`_. Until this is fixed, name the dbt project directory after the ``name`` in ``dbt_project.yml``.
 
 For a comparison between different Cosmos execution modes, please, check the :ref:`execution-modes-comparison` section.

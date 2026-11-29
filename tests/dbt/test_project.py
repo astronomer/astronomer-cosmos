@@ -24,6 +24,7 @@ from cosmos.dbt.project import (
     has_non_empty_dependencies_file,
     remove_dags_folder_from_pythonpath,
 )
+from cosmos.dbt.runner import is_dbt_v2
 from cosmos.exceptions import CosmosValueError
 
 DBT_PROJECTS_ROOT_DIR = Path(__file__).parent.parent.parent / "dev/dags/dbt"
@@ -193,7 +194,7 @@ def test_create_symlinks_missing_project_includes_bundle_hint_on_airflow3(tmp_pa
     [
         (Version("3.0.0"), "/absolute/dbt/project", True),
         (Version("3.1.2"), "/absolute/dbt/project", True),
-        (Version("2.10.0"), "/absolute/dbt/project", False),  # Airflow 2 has no DAG bundles
+        (Version("2.11.0"), "/absolute/dbt/project", False),  # Airflow 2 has no DAG bundles
         (Version("3.0.0"), "relative/dbt/project", False),  # relative paths are unaffected by bundle relocation
         (Version("3.0.0"), None, False),  # no path configured
     ],
@@ -239,6 +240,14 @@ def test_environ_context_manager():
     # Check if the original environment variables are still set
     assert "value1" == os.environ.get("VAR1")
     assert "value2" == os.environ.get("VAR2")
+
+
+def test_environ_stringifies_values(monkeypatch):
+    """``ProjectConfig.env_vars`` can hold non-string values, which ``os.environ`` rejects."""
+    monkeypatch.delenv("COSMOS_TEST_INT_VAR", raising=False)
+    with environ({"COSMOS_TEST_INT_VAR": 2}):
+        assert os.environ["COSMOS_TEST_INT_VAR"] == "2"
+    assert "COSMOS_TEST_INT_VAR" not in os.environ
 
 
 @patch("os.chdir")
@@ -501,6 +510,7 @@ def _reset_dbt_plugin_discovery_cache():
     sys.modules.pop("dbt_victim", None)
 
 
+@pytest.mark.skipif(is_dbt_v2(), reason="Uses the dbt-core 1.x dbt.plugins module")
 def test_run_command_dbt_runner_excludes_dags_folder_dbt_module(tmp_path):
     """#1673, in-process ``InvocationMode.DBT_RUNNER`` path.
 
@@ -540,6 +550,7 @@ def test_run_command_dbt_runner_excludes_dags_folder_dbt_module(tmp_path):
             sys.path.remove(str(dags_folder))
 
 
+@pytest.mark.skipif(is_dbt_v2(), reason="dbt-oss has no dbt_* plugin discovery, so the #1673 leak does not apply")
 def test_run_command_with_subprocess_excludes_dags_folder_dbt_module(tmp_path):
     """#1673, ``InvocationMode.SUBPROCESS`` path.
 

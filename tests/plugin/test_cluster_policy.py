@@ -89,7 +89,7 @@ class TestTaskInstanceMutationHook:
             (Version("2.6.0"), 1, False),  # try_number 1 (first attempt) should not set queue
             (Version("2.6.0"), 2, True),  # try_number 2 (first retry) should set queue
             (Version("2.6.0"), 3, True),  # try_number 3 should set queue
-            (Version("2.10.0"), 2, True),  # Later Airflow 2.x versions should also work
+            (Version("2.11.0"), 2, True),  # Later Airflow 2.x versions should also work
         ],
     )
     @patch("cosmos.settings.watcher_dbt_retry_queue", "custom_retry_queue")
@@ -248,6 +248,17 @@ class TestTaskInstanceMutationHook:
         task_instance_mutation_hook(task_instance)
 
         assert task_instance.queue == "retry_queue"
+
+
+@pytest.mark.parametrize("first_import", ["import cosmos.constants", "from cosmos.dbt import runner"])
+def test_importing_cosmos_before_airflow_does_not_hit_an_import_cycle(tmp_path, first_import):
+    result = subprocess.run(
+        [sys.executable, "-c", f"{first_import}\nprint('OK')\n"],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "AIRFLOW_HOME": str(tmp_path)},
+    )
+    assert result.returncode == 0 and "OK" in result.stdout, result.stderr
 
 
 def test_cluster_policy_load_does_not_break_airflow_sentry_init(tmp_path):

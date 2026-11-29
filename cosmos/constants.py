@@ -126,6 +126,7 @@ class ExecutionMode(Enum):
     GCP_GKE = "gcp_gke"
     WATCHER_GCP_GKE = "watcher_gcp_gke"
     WATCHER_KUBERNETES = "watcher_kubernetes"
+    WATCHER_KUBERNETES_EXEC = "watcher_kubernetes_exec"
 
 
 class InvocationMode(Enum):

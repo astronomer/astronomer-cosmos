@@ -578,7 +578,8 @@ class ExecutionConfig:
     :param invocation_mode: The invocation mode for the dbt command. This is only configurable for ExecutionMode.LOCAL.
     :param test_indirect_selection: The mode to configure the test behavior when performing indirect selection.
     :param dbt_executable_path: The path to the dbt executable for runtime execution. Defaults to ``dbt`` inside the
-        container for ``ExecutionMode.KUBERNETES_EXEC``; otherwise resolves dbt on the local path.
+        container for ``ExecutionMode.KUBERNETES_EXEC`` and ``ExecutionMode.WATCHER_KUBERNETES_EXEC``; otherwise
+        resolves dbt on the local path.
     :param dbt_project_path: Configures the DBT project location accessible at runtime for dag execution. This is the project path in a docker container for ExecutionMode.DOCKER or ExecutionMode.KUBERNETES. Mutually Exclusive with ProjectConfig.dbt_project_path
     :param install_dbt_deps: Whether to run ``dbt deps`` at task execution time. When set, overrides
         ``ProjectConfig.install_dbt_deps`` for execution only (it does not affect DAG parsing). Accepts a
@@ -610,7 +611,9 @@ class ExecutionConfig:
     def __post_init__(self, dbt_project_path: str | Path | None) -> None:
         if self.dbt_executable_path is None:
             self.dbt_executable_path = (
-                "dbt" if self.execution_mode == ExecutionMode.KUBERNETES_EXEC else get_system_dbt()
+                "dbt"
+                if self.execution_mode in (ExecutionMode.KUBERNETES_EXEC, ExecutionMode.WATCHER_KUBERNETES_EXEC)
+                else get_system_dbt()
             )
         if self.invocation_mode and self.execution_mode not in (
             ExecutionMode.WATCHER,

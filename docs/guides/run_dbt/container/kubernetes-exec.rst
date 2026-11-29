@@ -103,8 +103,57 @@ Limitations
   or copy profiles into the container, install packages, or collect dbt artifact files.
 - Commands stream stdout and stderr to task logs. ``on_warning_callback`` is not supported;
   use dbt's ``warn_error`` option when warnings should fail a task.
-- Execution is synchronous. This mode does not implement the Watcher protocol or deferral.
+- Execution is synchronous. This mode does not implement the Watcher protocol or deferral;
+  see :ref:`kubernetes-exec-watcher` for the variant that does.
 - A nonzero remote exit code fails the task. Closing the exec connection on cancellation
   does not guarantee the remote dbt process stops. Before retrying a disconnected or
   cancelled task, ensure the previous command has stopped to avoid overlapping executions.
 - Container reuse removes Pod startup overhead, not dbt process startup or project parsing.
+
+.. _kubernetes-exec-watcher:
+
+Watcher variant
+~~~~~~~~~~~~~~~
+
+``ExecutionMode.WATCHER_KUBERNETES_EXEC`` applies the :ref:`watcher-kubernetes-execution-mode`
+protocol to an existing container. A single producer task runs ``dbt build`` once per Dag run,
+by exec in the target container. Each dbt node becomes a consumer sensor that follows the
+producer's progress through XCom. Use it to start one dbt process per Dag run instead of one
+per node, while the Pod's lifecycle stays outside Airflow.
+
+.. code-block:: python
+
+    from cosmos import DbtDag, ExecutionConfig, ProjectConfig, RenderConfig
+    from cosmos.constants import ExecutionMode, LoadMode
+
+    dag = DbtDag(
+        dag_id="dbt_watcher_in_existing_pod",
+        project_config=ProjectConfig(
+            manifest_path="/usr/local/airflow/dbt/target/manifest.json"
+        ),
+        render_config=RenderConfig(load_method=LoadMode.DBT_MANIFEST),
+        execution_config=ExecutionConfig(
+            execution_mode=ExecutionMode.WATCHER_KUBERNETES_EXEC,
+            dbt_project_path="/app/dbt",
+            # The producer is the only task that writes; consumers must not hold its pool slot.
+            setup_operator_args={"pool": "dbt_runner"},
+        ),
+        operator_args={
+            "kubernetes_conn_id": "kubernetes_default",
+            "namespace": "dbt",
+            "pod_name": "dbt-runner-0",
+            "container_name": "dbt",
+        },
+        schedule=None,
+        catchup=False,
+    )
+
+The requirements and limitations above apply, with these differences:
+
+- The producer runs ``dbt build --log-format json`` and parses its output for each node's
+  status. Its output is not returned through XCom.
+- When a consumer runs its node itself (after a manual clear, an Airflow retry, or a producer
+  that failed before reporting the node), it runs the node by exec in the same container.
+  That run does not take the producer's pool slot.
+- The producer does not support Airflow retries, as in the other watcher modes.
+- Cancelling the producer leaves its ``dbt build`` running in the container, as with any exec.

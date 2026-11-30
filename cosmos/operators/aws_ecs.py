@@ -11,6 +11,7 @@ if TYPE_CHECKING:  # pragma: no cover
         from airflow.utils.context import Context  # type: ignore[attr-defined]
 
 from cosmos.config import ProfileConfig
+from cosmos.dbt.executable import get_system_dbt
 from cosmos.operators.base import (
     AbstractDbtBase,
     DbtBuildMixin,
@@ -130,10 +131,11 @@ class DbtAwsEcsBaseOperator(AbstractDbtBase, EcsRunTaskOperator):  # type: ignor
         self.log.info("%s", result)
 
     def build_command(self, context: Context, cmd_flags: list[str] | None = None) -> None:
-        # For the first round, we're going to assume that the command is dbt
-        # This means that we don't have openlineage support, but we will create a ticket
-        # to add that in the future
-        self.dbt_executable_path = "dbt"
+        # Resolve the default on the container's PATH, not the Airflow host's.
+        if not self.dbt_executable_path or str(self.dbt_executable_path) == get_system_dbt():
+            self.dbt_executable_path = "dbt"
+        else:
+            self.dbt_executable_path = str(self.dbt_executable_path)
         dbt_cmd, env_vars = self.build_cmd(context=context, cmd_flags=cmd_flags)
         self.environment_variables = {**env_vars, **self.environment_variables}
         self.command = dbt_cmd

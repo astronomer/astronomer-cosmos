@@ -1,6 +1,8 @@
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 try:
     from airflow.sdk.definitions.context import Context
 except ImportError:
@@ -171,6 +173,23 @@ def test_dbt_aws_ecs_build_command():
                 "{end_time: '{{ data_interval_end.strftime(''%Y%m%d%H%M%S'') }}', start_time: '{{ data_interval_start.strftime(''%Y%m%d%H%M%S'') }}'}",
                 "--no-version-check",
             ]
+
+
+@pytest.mark.parametrize("executable", ["/app/.venv/bin/dbt-ol", Path("/container/bin/dbt")])
+def test_custom_dbt_executable(executable):
+    operator = DbtRunAwsEcsOperator(dbt_executable_path=executable, **base_kwargs)
+    operator.build_command(context=MagicMock())
+
+    assert operator.overrides["containerOverrides"][0]["command"][0] == str(executable)
+
+
+@pytest.mark.parametrize("executable", ["/host/bin/dbt", Path("/host/bin/dbt"), "", None])
+def test_default_dbt_executable(executable):
+    operator = DbtRunAwsEcsOperator(dbt_executable_path=executable, **base_kwargs)
+    with patch("cosmos.dbt.executable.shutil.which", return_value="/host/bin/dbt"):
+        operator.build_command(context=MagicMock())
+
+    assert operator.overrides["containerOverrides"][0]["command"][0] == "dbt"
 
 
 def test_dbt_aes_ecs_overrides_parameter():

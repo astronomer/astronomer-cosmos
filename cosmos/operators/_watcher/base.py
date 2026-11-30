@@ -897,12 +897,18 @@ class BaseConsumerSensor(BaseSensorOperator):
     def _should_fall_back_for_upstream_failure_skip(self, ti: Any, upstream_failure_skip: bool) -> bool:
         """Whether to build now a failed node that dbt skipped for an upstream failure, instead of on a retry.
 
-        dbt never ran the node, so building it now is its first build, not a retry. A consumer only starts once
-        its Airflow upstreams have succeeded, or because a user cleared it, so the upstream failure is resolved.
+        dbt never ran the node, so building it now is its first build, not a retry. A consumer starts once its
+        Airflow upstreams succeeded, because a user cleared it, or because a user marked an upstream consumer as
+        success. In the first two cases the upstream failure is resolved. In the last one it may not be, and the
+        build fails like any other dbt run of the node; ``retries > 0`` already behaves this way.
+
         With ``retries`` configured, the node gets ``retries + 1`` real dbt runs, like a node that failed inside
         the producer, instead of losing try 1 (#3023). Without retries left, e.g. a downstream task cleared
         together with its failed upstream that never had a try of its own, building now is the only way the node
         runs (#3206). The caller must also check that the producer has terminated.
+
+        A node whose saved status is ``skipped`` is not handled here: after a clear it still raises
+        ``AirflowSkipException`` on try 1.
         """
         # The cluster policy moves only retries to the retry queue, so leave the build to the retry, if one will come.
         retry_queue = settings.watcher_dbt_retry_queue

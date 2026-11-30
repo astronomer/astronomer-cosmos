@@ -19,7 +19,6 @@ Features
 Bug Fixes
 
 * Cosmos now resolves ``env_var()`` in the ``packages-install-path`` of ``dbt_project.yml`` with ``ProjectConfig.env_vars`` and the operator ``env`` before the worker environment, as dbt does. Previously a path that depended on a variable set only there was resolved to the wrong folder, so Cosmos symlinked the real packages folder into the temporary project and ``dbt deps`` failed with ``Cannot call rmtree on a symbolic link``. See #3172.
-* ``ExecutionMode.WATCHER`` consumers of a node that dbt skipped for an upstream failure now build the node once the producer has finished, even without ``retries`` or when ``watcher_dbt_retry_queue`` is set and no retry is left. Previously, clearing a failed consumer task together with its downstream tasks failed the downstream tasks: they had never run, so they started on attempt 1, read the ``failed`` status the producer recorded for them, and raised, because the producer does not run again. If no retry is left to move the task to ``watcher_dbt_retry_queue``, the node is built on the queue the task runs on. See #3206.
 
 1.16.1 (Unreleased)
 -------------------
@@ -27,6 +26,10 @@ Bug Fixes
 Enhancements
 
 * When the watcher producer stops before a model finishes, for example on a DAG run timeout, the model's watcher task now logs when the model started and which producer task log to search, instead of only ``No XCom value found``, by @tatiana in #3201
+
+Bug Fixes
+
+* ``ExecutionMode.WATCHER`` consumers of a node that dbt skipped for an upstream failure now build the node once the producer has finished, even without ``retries`` or when ``watcher_dbt_retry_queue`` is set and no retry is left. Previously, clearing a failed consumer task together with its downstream tasks failed the downstream tasks: they had never run, so they started on attempt 1, read the ``failed`` status the producer recorded for them, and raised, because the producer does not run again. If no retry is left to move the task to ``watcher_dbt_retry_queue``, the node is built on the queue the task runs on. See #3206.
 
 1.16.0 (2026-11-03)
 -------------------

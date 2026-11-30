@@ -446,7 +446,17 @@ def test_client_session_keep_alive_absent_when_not_set(mapping_class, password, 
 @pytest.mark.parametrize("field", ["insecure_mode", "client_session_keep_alive"])
 @pytest.mark.parametrize(
     "raw_value, expected",
-    [("true", True), ("True", True), ("TRUE", True), ("false", False), ("False", False), (True, True)],
+    [
+        ("true", True),
+        ("True", True),
+        ("TRUE", True),
+        (" true ", True),
+        ("false", False),
+        ("False", False),
+        ("FALSE", False),
+        (" false\n", False),
+        (True, True),
+    ],
 )
 @pytest.mark.parametrize("mapping_class, password, extra_fields", SNOWFLAKE_PROFILE_MAPPINGS)
 def test_boolean_extra_string_is_coerced(mapping_class, password, extra_fields, field, raw_value, expected) -> None:
@@ -455,6 +465,29 @@ def test_boolean_extra_string_is_coerced(mapping_class, password, extra_fields, 
     with patch("cosmos.profiles.base.BaseHook.get_connection", return_value=conn):
         profile_mapping = mapping_class(conn)
         assert profile_mapping.profile[field] is expected
+
+
+@pytest.mark.parametrize("field", ["insecure_mode", "client_session_keep_alive"])
+@pytest.mark.parametrize("mapping_class, password, extra_fields", SNOWFLAKE_PROFILE_MAPPINGS)
+def test_boolean_extra_real_false_is_absent(mapping_class, password, extra_fields, field) -> None:
+    """A real False in the connection Extra is left out of the profile, so dbt's default (false) applies."""
+    conn = _build_snowflake_conn(password, extra_fields, **{field: False})
+    with patch("cosmos.profiles.base.BaseHook.get_connection", return_value=conn):
+        profile_mapping = mapping_class(conn)
+        assert field not in profile_mapping.profile
+
+
+@pytest.mark.parametrize("field", ["insecure_mode", "client_session_keep_alive"])
+@pytest.mark.parametrize("raw_value", ["yes", "1", "not-a-bool"])
+@pytest.mark.parametrize("mapping_class, password, extra_fields", SNOWFLAKE_PROFILE_MAPPINGS)
+def test_boolean_extra_non_boolean_string_passes_through(
+    mapping_class, password, extra_fields, field, raw_value
+) -> None:
+    """Strings other than "true"/"false" are not coerced and reach the profile unchanged."""
+    conn = _build_snowflake_conn(password, extra_fields, **{field: raw_value})
+    with patch("cosmos.profiles.base.BaseHook.get_connection", return_value=conn):
+        profile_mapping = mapping_class(conn)
+        assert profile_mapping.profile[field] == raw_value
 
 
 @pytest.mark.parametrize("mapping_class, password, extra_fields", SNOWFLAKE_PROFILE_MAPPINGS)

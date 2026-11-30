@@ -36,8 +36,8 @@ class SnowflakeBaseProfileMapping(BaseProfileMapping):
     @staticmethod
     def _coerce_bool(value: Any) -> Any:
         """Convert "true"/"false" strings (e.g. from a connection URI) to booleans, as dbt-snowflake expects."""
-        if isinstance(value, str) and value.lower() in ("true", "false"):
-            return value.lower() == "true"
+        if isinstance(value, str) and value.strip().lower() in ("true", "false"):
+            return value.strip().lower() == "true"
         return value
 
     def transform_insecure_mode(self, value: Any) -> Any:

@@ -111,6 +111,12 @@ class DbtAwsEcsBaseOperator(AbstractDbtBase, EcsRunTaskOperator):  # type: ignor
                     base_kwargs[arg] = default_args[arg]
                 except KeyError:
                     pass
+        # The host's default path may not exist in the ECS image.
+        executable = base_kwargs.get("dbt_executable_path")
+        if not executable or str(executable) == get_system_dbt():
+            base_kwargs["dbt_executable_path"] = "dbt"
+        else:
+            base_kwargs["dbt_executable_path"] = str(executable)
         AbstractDbtBase.__init__(self, **base_kwargs)
         EcsRunTaskOperator.__init__(self, **operator_kwargs)
 
@@ -131,11 +137,6 @@ class DbtAwsEcsBaseOperator(AbstractDbtBase, EcsRunTaskOperator):  # type: ignor
         self.log.info("%s", result)
 
     def build_command(self, context: Context, cmd_flags: list[str] | None = None) -> None:
-        # Resolve the default on the container's PATH, not the Airflow host's.
-        if not self.dbt_executable_path or str(self.dbt_executable_path) == get_system_dbt():
-            self.dbt_executable_path = "dbt"
-        else:
-            self.dbt_executable_path = str(self.dbt_executable_path)
         dbt_cmd, env_vars = self.build_cmd(context=context, cmd_flags=cmd_flags)
         self.environment_variables = {**env_vars, **self.environment_variables}
         self.command = dbt_cmd

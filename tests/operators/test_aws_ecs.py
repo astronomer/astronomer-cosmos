@@ -10,6 +10,8 @@ except ImportError:
 
 from pendulum import datetime
 
+from cosmos.config import ExecutionConfig
+from cosmos.constants import ExecutionMode
 from cosmos.operators.aws_ecs import (
     DbtAwsEcsBaseOperator,
     DbtBuildAwsEcsOperator,
@@ -185,8 +187,19 @@ def test_custom_dbt_executable(executable):
 
 @pytest.mark.parametrize("executable", ["/host/bin/dbt", Path("/host/bin/dbt"), "", None])
 def test_default_dbt_executable(executable):
-    operator = DbtRunAwsEcsOperator(dbt_executable_path=executable, **base_kwargs)
     with patch("cosmos.dbt.executable.shutil.which", return_value="/host/bin/dbt"):
+        operator = DbtRunAwsEcsOperator(dbt_executable_path=executable, **base_kwargs)
+        operator.build_command(context=MagicMock())
+
+    assert operator.overrides["containerOverrides"][0]["command"][0] == "dbt"
+
+
+def test_default_dbt_executable_when_worker_path_changes():
+    with patch("cosmos.dbt.executable.shutil.which", return_value="/parse-host/bin/dbt"):
+        config = ExecutionConfig(execution_mode=ExecutionMode.AWS_ECS)
+        operator = DbtRunAwsEcsOperator(dbt_executable_path=config.dbt_executable_path, **base_kwargs)
+
+    with patch("cosmos.dbt.executable.shutil.which", return_value=None):
         operator.build_command(context=MagicMock())
 
     assert operator.overrides["containerOverrides"][0]["command"][0] == "dbt"

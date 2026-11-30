@@ -3946,9 +3946,11 @@ class TestDbtTestWatcherOperator:
         ti.xcom_pull.side_effect = lambda *args, key=None, **kwargs: xcoms.get(key)
         return ti
 
-    def test_poke_runs_tests_on_first_try_when_model_did_not_succeed(self):
-        """#3023: dbt never runs a model's tests when the model did not succeed, so run them on try 1."""
-        sensor = self.make_sensor(retries=1)
+    @pytest.mark.parametrize("retries", [0, 1])
+    def test_poke_runs_tests_on_first_try_when_model_did_not_succeed(self, retries):
+        """#3023: dbt never runs a model's tests when the model did not succeed, so run them on try 1.
+        #3206: also without retries, e.g. a test task cleared together with its failed model."""
+        sensor = self.make_sensor(retries=retries)
         sensor._get_producer_task_status.return_value = "success"
         sensor.build_and_run_cmd = MagicMock()
         context = self.make_context(self.make_xcom_ti("failed"))
@@ -3966,8 +3968,9 @@ class TestDbtTestWatcherOperator:
             None,
         ],
     )
-    def test_poke_raises_on_first_try_when_tests_may_have_run(self, model_status):
-        sensor = self.make_sensor(retries=1)
+    @pytest.mark.parametrize("retries", [0, 1])
+    def test_poke_raises_on_first_try_when_tests_may_have_run(self, model_status, retries):
+        sensor = self.make_sensor(retries=retries)
         sensor._get_producer_task_status.return_value = "success"
         sensor.build_and_run_cmd = MagicMock()
         context = self.make_context(self.make_xcom_ti(model_status))

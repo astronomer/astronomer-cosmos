@@ -44,6 +44,7 @@ from cosmos.constants import (
     SUPPORTED_BUILD_RESOURCES,
     DbtResourceType,
     ExecutionMode,
+    FolderTaskGroupCycleBehavior,
     SeedRenderingBehavior,
     SourceRenderingBehavior,
     TestBehavior,
@@ -3760,7 +3761,7 @@ def airflow_orders_task_groups_as_units(monkeypatch):
     monkeypatch.setattr("cosmos.airflow.graph.AIRFLOW_VERSION", Version("3.3.1"))
 
 
-def _build_cross_folder_dag(nodes: dict[str, DbtNode]) -> DAG:
+def _build_cross_folder_dag(nodes: dict[str, DbtNode], **render_config_kwargs) -> DAG:
     with DAG("test-folder-cycle", start_date=datetime(2022, 1, 1)) as dag:
         build_airflow_graph(
             nodes=nodes,
@@ -3780,7 +3781,11 @@ def _build_cross_folder_dag(nodes: dict[str, DbtNode]) -> DAG:
                 ),
             },
             dbt_project_name="astro_shop",
-            render_config=RenderConfig(group_nodes_by_folder=True, source_rendering_behavior=SOURCE_RENDERING_BEHAVIOR),
+            render_config=RenderConfig(
+                group_nodes_by_folder=True,
+                source_rendering_behavior=SOURCE_RENDERING_BEHAVIOR,
+                **render_config_kwargs,
+            ),
         )
     return dag
 
@@ -3864,7 +3869,181 @@ def test_build_airflow_graph_skips_folder_cycle_check_before_airflow_3_3_1(hiera
     model_4 = _cross_folder_model("model_4", "folder_b", [model_2.unique_id])
     nodes = {node.unique_id: node for node in (model_1, model_2, model_3, model_4)}
 
-    with patch("cosmos.airflow.graph.warn_about_folder_task_group_cycles") as folder_cycle_check:
+    with patch("cosmos.airflow.graph.handle_folder_task_group_cycles") as folder_cycle_check:
         _build_cross_folder_dag(nodes)
 
     folder_cycle_check.assert_not_called()
+
+
+def _folder_cycle_nodes() -> dict[str, DbtNode]:
+    model_2 = _cross_folder_model("model_2", "folder_a", [])
+    model_3 = _cross_folder_model("model_3", "folder_b", [])
+    model_1 = _cross_folder_model("model_1", "folder_a", [model_3.unique_id])
+    model_4 = _cross_folder_model("model_4", "folder_b", [model_2.unique_id])
+    model_5 = _cross_folder_model("model_5", "folder_c", [])
+    return {node.unique_id: node for node in (model_1, model_2, model_3, model_4, model_5)}
+
+
+def _model_at(path: str, depends_on: list[DbtNode]) -> DbtNode:
+    name = Path(path).stem
+    return DbtNode(
+        unique_id=f"{DbtResourceType.MODEL.value}.{SAMPLE_PROJ_PATH.stem}.{name}",
+        resource_type=DbtResourceType.MODEL,
+        depends_on=[node.unique_id for node in depends_on],
+        path_base=SAMPLE_PROJ_PATH,
+        original_file_path=Path(path),
+        tags=[],
+        config={"materialized": "view"},
+    )
+
+
+def _nodes_of(*nodes: DbtNode) -> dict[str, DbtNode]:
+    return {node.unique_id: node for node in nodes}
+
+
+def _legacy_leaf_name_cycle_nodes() -> dict[str, DbtNode]:
+    # models/a/s and models/b/s collapse into one group under the legacy naming, so a and b form a cycle
+    x = _model_at("models/a/s/x.sql", [])
+    y = _model_at("models/b/s/y.sql", [])
+    w = _model_at("models/b/w.sql", [y])
+    v = _model_at("models/a/v.sql", [w])
+    return _nodes_of(x, y, w, v)
+
+
+def _nested_cycle_nodes() -> dict[str, DbtNode]:
+    x = _model_at("models/a/x/x.sql", [])
+    z = _model_at("models/b/z.sql", [x])
+    y = _model_at("models/a/y/y.sql", [z])
+    w = _model_at("models/a/x/w.sql", [y])
+    return _nodes_of(x, z, y, w)
+
+
+def _root_cycle_nodes() -> dict[str, DbtNode]:
+    m = _model_at("models/m.sql", [])
+    s = _model_at("snapshots/s.sql", [m])
+    return _nodes_of(m, _model_at("models/n.sql", [s]), s)
+
+
+@pytest.mark.parametrize(
+    "nodes, expected_task_ids",
+    [
+        pytest.param(
+            _folder_cycle_nodes(),
+            {"models.model_1_run", "models.model_2_run", "models.model_3_run", "models.model_4_run"}
+            | {"models.folder_c.model_5_run"},
+            id="sibling_folders",
+        ),
+        pytest.param(
+            _nested_cycle_nodes(), {f"models.{name}_run" for name in ("x", "z", "y", "w")}, id="nested_folders"
+        ),
+        pytest.param(
+            _legacy_leaf_name_cycle_nodes(), {f"models.{name}_run" for name in ("x", "y", "w", "v")}, id="legacy_naming"
+        ),
+        pytest.param(_root_cycle_nodes(), {"m_run", "s_run", "n_run"}, id="no_shared_parent"),
+    ],
+)
+def test_build_airflow_graph_merges_cyclic_folders_into_their_shared_parent(
+    hierarchical_naming_disabled, airflow_orders_task_groups_as_units, caplog, nodes, expected_task_ids
+):
+    with caplog.at_level(logging.WARNING, logger="cosmos.airflow.graph"):
+        dag = _build_cross_folder_dag(nodes, folder_task_group_cycle_behavior=FolderTaskGroupCycleBehavior.MERGE)
+
+    assert set(dag.task_dict) == expected_task_ids
+    assert not [record for record in caplog.records if "depend on each other in a cycle" in record.getMessage()]
+
+
+def test_build_airflow_graph_merge_creates_no_folder_group_for_test_nodes(hierarchical_naming_disabled):
+    nodes = _folder_cycle_nodes()
+    model_1_id = next(node_id for node_id in nodes if node_id.endswith(".model_1"))
+    nodes["test.astro_shop.not_null_model_1"] = DbtNode(
+        unique_id="test.astro_shop.not_null_model_1",
+        resource_type=DbtResourceType.TEST,
+        depends_on=[model_1_id],
+        path_base=SAMPLE_PROJ_PATH,
+        original_file_path=Path("models/folder_d/schema.yml"),
+        tags=[],
+        config={},
+    )
+
+    dag = _build_cross_folder_dag(nodes, folder_task_group_cycle_behavior=FolderTaskGroupCycleBehavior.MERGE)
+
+    assert "models.folder_d" not in dag.task_group_dict
+
+
+def test_build_airflow_graph_raises_when_folder_task_groups_form_a_cycle(hierarchical_naming_disabled, monkeypatch):
+    # RAISE is explicit opt-in, so it applies on every Airflow version
+    monkeypatch.setattr("cosmos.airflow.graph.AIRFLOW_VERSION", Version("3.2.0"))
+    with pytest.raises(CosmosValueError, match="depend on each other in a cycle"):
+        _build_cross_folder_dag(
+            _folder_cycle_nodes(), folder_task_group_cycle_behavior=FolderTaskGroupCycleBehavior.RAISE
+        )
+
+
+def test_build_airflow_graph_does_not_merge_same_named_folders_with_hierarchical_naming(monkeypatch):
+    monkeypatch.setattr("cosmos.settings.enable_hierarchical_naming_for_group_nodes_by_folder", True)
+
+    dag = _build_cross_folder_dag(
+        _legacy_leaf_name_cycle_nodes(), folder_task_group_cycle_behavior=FolderTaskGroupCycleBehavior.MERGE
+    )
+
+    assert set(dag.task_dict) == {"models.a.s.x_run", "models.b.s.y_run", "models.b.w_run", "models.a.v_run"}
+
+
+def test_build_airflow_graph_does_not_merge_folders_through_seeds_that_are_not_rendered(hierarchical_naming_disabled):
+    seed = DbtNode(
+        unique_id="seed.astro_shop.sd",
+        resource_type=DbtResourceType.SEED,
+        depends_on=[],
+        path_base=SAMPLE_PROJ_PATH,
+        original_file_path=Path("seeds/A/sd.csv"),
+        tags=[],
+        config={},
+    )
+    b = _model_at("models/B/b.sql", [])
+    b.depends_on.append(seed.unique_id)
+    nodes = _nodes_of(seed, b, _model_at("models/A/a.sql", [b]), _model_at("models/A/c.sql", [b]))
+
+    dag = _build_cross_folder_dag(
+        nodes,
+        folder_task_group_cycle_behavior=FolderTaskGroupCycleBehavior.MERGE,
+        seed_rendering_behavior=SeedRenderingBehavior.NONE,
+    )
+
+    assert set(dag.task_dict) == {"models.A.a_run", "models.B.b_run", "models.A.c_run"}
+
+
+def test_render_config_rejects_unknown_folder_task_group_cycle_behavior():
+    assert (
+        RenderConfig(folder_task_group_cycle_behavior="merge").folder_task_group_cycle_behavior
+        == FolderTaskGroupCycleBehavior.MERGE
+    )
+    with pytest.raises(CosmosValueError, match="folder_task_group_cycle_behavior"):
+        RenderConfig(folder_task_group_cycle_behavior="bogus")
+
+
+def test_build_airflow_graph_merges_cyclic_folders_to_the_root_of_the_given_task_group(hierarchical_naming_disabled):
+    with DAG("test-folder-cycle-parent", start_date=datetime(2022, 1, 1)) as dag:
+        outer = TaskGroup("outer")
+        build_airflow_graph(
+            nodes=_root_cycle_nodes(),
+            dag=dag,
+            execution_mode=ExecutionMode.LOCAL,
+            test_indirect_selection=TestIndirectSelection.EAGER,
+            task_args={
+                "project_dir": SAMPLE_PROJ_PATH,
+                "conn_id": "fake_conn",
+                "profile_config": ProfileConfig(
+                    profile_name="default",
+                    target_name="default",
+                    profile_mapping=PostgresUserPasswordProfileMapping(conn_id="fake_conn"),
+                ),
+            },
+            dbt_project_name="astro_shop",
+            task_group=outer,
+            render_config=RenderConfig(
+                group_nodes_by_folder=True,
+                folder_task_group_cycle_behavior=FolderTaskGroupCycleBehavior.MERGE,
+            ),
+        )
+
+    assert set(dag.task_dict) == {"outer.m_run", "outer.s_run", "outer.n_run"}

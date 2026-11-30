@@ -39,6 +39,7 @@ from cosmos.constants import (
     TESTABLE_DBT_RESOURCES,
     DbtResourceType,
     ExecutionMode,
+    FolderTaskGroupCycleBehavior,
     SeedRenderingBehavior,
     SourceRenderingBehavior,
     TestBehavior,
@@ -54,6 +55,8 @@ if TYPE_CHECKING:
     from cosmos.operators._watcher.aggregation import TestsPerModel
 
 logger = get_logger(__name__)
+
+FolderEdge = tuple[str, str, tuple[str, ...], tuple[str, ...], str, str]
 
 
 def _convert_list_to_str(value: list[str] | str | None) -> str | None:
@@ -1127,21 +1130,23 @@ def create_task_groups_based_on_folder(
     parent_task_group: TaskGroup | None,
     task_groups: dict[str, TaskGroup],
     use_hierarchical_naming: bool = False,
+    folder_parts: tuple[str, ...] | None = None,
 ) -> TaskGroup | None:
     """
     Generate the parent task group for the given node based on the node's file path. If a TaskGroup is given, it will
-    be used as the parent group.
+    be used as the parent group. ``folder_parts`` overrides the folders from the file path, and an empty override
+    places the node directly in the parent group.
 
     When ``use_hierarchical_naming`` is True, groups are cached by their cumulative folder path, so that folders
     sharing a leaf name under different parents (e.g. ``staging/aurora`` and ``marts/aurora``) become distinct task
     groups instead of collapsing into the first one created. When False (default), groups are cached by the bare
-    folder name, preserving the legacy behaviour — and the existing task-group ids that users may reference — at the
+    folder name, preserving the legacy behaviour (and the existing task-group ids that users may reference) at the
     cost of collapsing same-named folders. See https://github.com/astronomer/astronomer-cosmos/pull/2824.
     """
-    task_group = None
+    task_group = parent_task_group if folder_parts is not None else None
     # Use ``Path.parts`` (OS-agnostic) rather than ``str(path).split("/")`` so folder grouping also
     # works on Windows, where ``str(Path(...))`` uses backslash separators.
-    resource_file_path_parts = Path(node.original_file_path).parts[:-1]
+    resource_file_path_parts = folder_parts if folder_parts is not None else Path(node.original_file_path).parts[:-1]
     cumulative_path = ""
     for resource_file_path_part in resource_file_path_parts:
         cumulative_path = f"{cumulative_path}/{resource_file_path_part}" if cumulative_path else resource_file_path_part
@@ -1372,9 +1377,23 @@ def build_airflow_graph(
             tests_per_model=tests_per_model,
         )
 
+    folder_parts_by_node_id = (
+        _merge_cyclic_folders(nodes, render_config, use_hierarchical_naming)
+        if group_nodes_by_folder
+        and render_config.folder_task_group_cycle_behavior == FolderTaskGroupCycleBehavior.MERGE
+        else {}
+    )
+
     for node_id, node in nodes.items():
         task_group = (
-            create_task_groups_based_on_folder(dag, node, parent_task_group, task_groups, use_hierarchical_naming)
+            create_task_groups_based_on_folder(
+                dag,
+                node,
+                parent_task_group,
+                task_groups,
+                use_hierarchical_naming,
+                folder_parts_by_node_id.get(node_id),
+            )
             if group_nodes_by_folder
             else task_group
         )
@@ -1418,8 +1437,11 @@ def build_airflow_graph(
     )
 
     create_airflow_task_dependencies(nodes, tasks_map)
-    if group_nodes_by_folder and AIRFLOW_VERSION >= Version("3.3.1"):
-        warn_about_folder_task_group_cycles(nodes, tasks_map)
+    if group_nodes_by_folder and (
+        render_config.folder_task_group_cycle_behavior == FolderTaskGroupCycleBehavior.RAISE
+        or AIRFLOW_VERSION >= Version("3.3.1")
+    ):
+        handle_folder_task_group_cycles(nodes, tasks_map, render_config.folder_task_group_cycle_behavior)
 
     if producer_task:
         _add_watcher_dependencies(
@@ -1511,57 +1533,156 @@ def _cyclic_unit_sets(graph: dict[str, set[str]]) -> list[set[str]]:
     return cycles
 
 
-def warn_about_folder_task_group_cycles(
-    nodes: dict[str, DbtNode],
-    tasks_map: dict[str, TaskGroup | BaseOperator],
-) -> None:
+def _find_folder_cycles(edges: list[FolderEdge]) -> list[tuple[tuple[str, ...], set[str], list[str]]]:
     """
-    Log a warning for every set of folder TaskGroups whose dependencies form a cycle.
+    Find the sets of folder units that depend on each other in a cycle, as ``(scope, units, dbt edges)`` tuples.
 
-    ``RenderConfig.group_nodes_by_folder`` creates one TaskGroup per folder, so models that reference each other
-    across folders in both directions can make the groups cyclic even though the dbt graph is acyclic.
+    Each edge is ``(parent_id, child_id, parent_folders, child_folders, parent_name, child_name)``. Airflow orders the
+    siblings of a TaskGroup as units, so the edge is lifted to the first level where both folder paths diverge:
+    ``scope`` is the shared folder prefix, and a unit is the diverging folder, or the model itself when its folders end.
     """
-    graphs: dict[str | None, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
-    model_edges: dict[str | None, list[tuple[str, str, str, str]]] = defaultdict(list)
-    for node_id, node in nodes.items():
-        for parent_node_id in node.depends_on:
-            if node_id not in tasks_map or parent_node_id not in tasks_map:
-                continue
-            parent_path = _folder_task_group_path(tasks_map[parent_node_id])
-            child_path = _folder_task_group_path(tasks_map[node_id])
-            depth = 0
-            while depth < min(len(parent_path), len(child_path)) and parent_path[depth] == child_path[depth]:
-                depth += 1
-            scope = parent_path[depth - 1] if depth else None
-            parent_unit = (
-                parent_path[depth] if depth < len(parent_path) else _task_or_group_id(tasks_map[parent_node_id])
-            )
-            child_unit = child_path[depth] if depth < len(child_path) else _task_or_group_id(tasks_map[node_id])
-            graphs[scope][parent_unit].add(child_unit)
-            graphs[scope].setdefault(child_unit, set())
-            model_edges[scope].append((parent_unit, child_unit, parent_node_id, node_id))
+    graphs: dict[tuple[str, ...], dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
+    lifted_edges: dict[tuple[str, ...], list[tuple[str, str, str, str]]] = defaultdict(list)
+    for parent_id, child_id, parent_folders, child_folders, parent_name, child_name in edges:
+        depth = 0
+        while depth < min(len(parent_folders), len(child_folders)) and parent_folders[depth] == child_folders[depth]:
+            depth += 1
+        scope = parent_folders[:depth]
+        parent_unit = parent_folders[depth] if depth < len(parent_folders) else parent_name
+        child_unit = child_folders[depth] if depth < len(child_folders) else child_name
+        graphs[scope][parent_unit].add(child_unit)
+        graphs[scope].setdefault(child_unit, set())
+        lifted_edges[scope].append((parent_unit, child_unit, parent_id, child_id))
 
+    found: list[tuple[tuple[str, ...], set[str], list[str]]] = []
     for scope, graph in graphs.items():
         cycles = _cyclic_unit_sets(graph)
         cycle_of_unit = {unit: index for index, members in enumerate(cycles) for unit in members}
         edges_by_cycle: dict[int, list[str]] = defaultdict(list)
-        for parent_unit, child_unit, parent_node_id, node_id in model_edges[scope]:
+        for parent_unit, child_unit, parent_id, child_id in lifted_edges[scope]:
             cycle_index = cycle_of_unit.get(parent_unit)
             if cycle_index is not None and cycle_of_unit.get(child_unit) == cycle_index:
-                edges_by_cycle[cycle_index].append(f"{parent_node_id} -> {node_id}")
-        for cycle_index, members in enumerate(cycles):
-            unit_names = sorted(members)
-            edges = sorted(edges_by_cycle[cycle_index])
-            logger.warning(
-                "The folder TaskGroups %s depend on each other in a cycle through these dbt dependencies: %s. "
-                "The dbt graph is acyclic, but Airflow orders TaskGroups as units: Airflow 3.3.1 and 3.3.2 fail to "
-                "render the Grid and Graph views, Airflow 3.4 renders them with a DAG warning, and Airflow 3.5 is "
-                "expected to reject the DAG at parse time. Move these models so the folder task groups no longer "
-                "depend on each other in a cycle, or disable RenderConfig.group_nodes_by_folder. "
-                "See https://github.com/astronomer/astronomer-cosmos/issues/3082.",
-                ", ".join(unit_names),
-                "; ".join(edges),
+                edges_by_cycle[cycle_index].append(f"{parent_id} -> {child_id}")
+        found.extend((scope, members, sorted(edges_by_cycle[index])) for index, members in enumerate(cycles))
+    return found
+
+
+def _is_rendered_as_task(node: DbtNode, render_config: RenderConfig, nodes: dict[str, DbtNode]) -> bool:
+    """Mirror the cases where ``generate_task_or_group`` renders no task for a node (node converters excluded)."""
+    if node.resource_type == DbtResourceType.TEST:
+        return False
+    if node.resource_type == DbtResourceType.SEED:
+        return render_config.seed_rendering_behavior != SeedRenderingBehavior.NONE
+    if node.resource_type != DbtResourceType.SOURCE:
+        return True
+    behavior = render_config.source_rendering_behavior
+    if behavior == SourceRenderingBehavior.NONE:
+        return False
+    if behavior == SourceRenderingBehavior.WITH_TESTS_OR_FRESHNESS and not (node.has_freshness or node.has_test):
+        return False
+    return not (render_config.source_pruning and not _is_source_used_by_filtered_nodes(node, nodes))
+
+
+def _merge_cyclic_folders(
+    nodes: dict[str, DbtNode], render_config: RenderConfig, use_hierarchical_naming: bool
+) -> dict[str, tuple[str, ...]]:
+    """
+    Return the folders each node is grouped under once cyclic folders are merged into their closest shared parent.
+
+    Folders mirror ``create_task_groups_based_on_folder``, including the legacy collapse of same-named folders. Nodes
+    that render no task get no folders. One pass is enough, since merging a cycle cannot create one a level up.
+    """
+
+    rendered = {node_id for node_id, node in nodes.items() if _is_rendered_as_task(node, render_config, nodes)}
+    folders: dict[str, tuple[str, ...]] = {}
+    group_folders: dict[str, tuple[str, ...]] = {}
+    for node_id, node in nodes.items():
+        if node_id not in rendered:
+            folders[node_id] = ()
+            continue
+        folder_path: tuple[str, ...] = ()
+        cumulative_path = ""
+        for part in Path(node.original_file_path).parts[:-1]:
+            cumulative_path = f"{cumulative_path}/{part}" if cumulative_path else part
+            cache_key = cumulative_path if use_hierarchical_naming else part
+            folder_path = group_folders.setdefault(cache_key, (*folder_path, part))
+        folders[node_id] = folder_path
+
+    edges = [
+        (parent_id, node_id, folders[parent_id], folders[node_id], parent_id, node_id)
+        for node_id, node in nodes.items()
+        if node_id in rendered
+        for parent_id in node.depends_on
+        if parent_id in rendered
+    ]
+    for scope, units, cycle_edges in _find_folder_cycles(edges):
+        logger.info(
+            "Merging %s into <%s> because they depend on each other in a cycle through these dbt dependencies: %s.",
+            ", ".join(sorted(units)),
+            "/".join(scope) or "the root",
+            "; ".join(cycle_edges),
+        )
+        for node_id, node_folders in folders.items():
+            if (
+                node_folders[: len(scope)] == scope
+                and node_folders[len(scope) : len(scope) + 1]
+                and (node_folders[len(scope)] in units)
+            ):
+                folders[node_id] = scope
+    return folders
+
+
+def handle_folder_task_group_cycles(
+    nodes: dict[str, DbtNode],
+    tasks_map: dict[str, TaskGroup | BaseOperator],
+    behavior: FolderTaskGroupCycleBehavior = FolderTaskGroupCycleBehavior.WARN,
+) -> None:
+    """
+    Warn about, or raise for, every set of folder TaskGroups whose dependencies form a cycle.
+
+    ``RenderConfig.group_nodes_by_folder`` creates one TaskGroup per folder, so models that reference each other
+    across folders in both directions can make the groups cyclic even though the dbt graph is acyclic.
+    With ``FolderTaskGroupCycleBehavior.MERGE`` the cyclic folders were already merged, so any cycle left is only
+    warned about.
+    """
+    edges: list[FolderEdge] = []
+    for node_id, node in nodes.items():
+        for parent_node_id in node.depends_on:
+            if node_id in tasks_map and parent_node_id in tasks_map:
+                parent, child = tasks_map[parent_node_id], tasks_map[node_id]
+                edges.append(
+                    (
+                        parent_node_id,
+                        node_id,
+                        tuple(_folder_task_group_path(parent)),
+                        tuple(_folder_task_group_path(child)),
+                        _task_or_group_id(parent),
+                        _task_or_group_id(child),
+                    )
+                )
+    for _, units, cycle_edges in _find_folder_cycles(edges):
+        message = (
+            f"The folder TaskGroups {', '.join(sorted(units))} depend on each other in a cycle through these dbt "
+            f"dependencies: {'; '.join(cycle_edges)}. "
+            "The dbt graph is acyclic, but Airflow orders TaskGroups as units: Airflow 3.3.1 and 3.3.2 fail to "
+            "render the Grid and Graph views, Airflow 3.4 renders them with a DAG warning, and Airflow 3.5 is "
+            "expected to reject the DAG at parse time. "
+        )
+        if behavior == FolderTaskGroupCycleBehavior.RAISE:
+            raise CosmosValueError(
+                message + "Move these models so the folder task groups no longer depend on each other in a cycle, "
+                "or set RenderConfig.folder_task_group_cycle_behavior to FolderTaskGroupCycleBehavior.MERGE. "
+                "See https://github.com/astronomer/astronomer-cosmos/issues/3082."
             )
+        if behavior == FolderTaskGroupCycleBehavior.MERGE:
+            hint = "The folder merge did not resolve this cycle."
+        else:
+            hint = (
+                "Move these models so the folder task groups no longer depend on each other in a cycle, "
+                "set RenderConfig.folder_task_group_cycle_behavior to FolderTaskGroupCycleBehavior.MERGE, "
+                "or disable RenderConfig.group_nodes_by_folder."
+            )
+        logger.warning(message + hint + " See https://github.com/astronomer/astronomer-cosmos/issues/3082.")
 
 
 def create_airflow_task_dependencies(

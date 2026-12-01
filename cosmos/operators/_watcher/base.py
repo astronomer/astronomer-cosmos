@@ -915,7 +915,7 @@ class BaseConsumerSensor(BaseSensorOperator):
         """
         # The cluster policy moves only retries to the retry queue, so leave the build to the retry, if one will come.
         retry_queue = settings.watcher_dbt_retry_queue
-        if retry_queue and self.queue != retry_queue and ti.try_number <= self.retries:
+        if retry_queue and self.queue != retry_queue and ti.try_number <= (self.retries or 0):
             return False
         if self.is_test_sensor:
             # dbt never runs a model's tests when the model did not succeed.

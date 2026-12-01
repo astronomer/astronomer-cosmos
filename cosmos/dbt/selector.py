@@ -47,32 +47,12 @@ def _is_supported_config_selector(selector: str) -> bool:
     return key in SUPPORTED_CONFIG or key.startswith(f"{CONFIG_META_PATH}.")
 
 
-def _node_fqn_str(node: DbtNode) -> str | None:
-    """
-    Return the node's fully qualified name as a string (e.g. 'jaffle_shop.marts.customers').
-    FQN is project name, path segments, and file name without extension, joined by periods.
-    Returns None when node.fqn is not set.
-    See https://docs.getdbt.com/reference/node-selection/methods#fqn
-    """
-    if node.fqn:
-        return ".".join(node.fqn)
-    return None
-
-
 def _is_matched_by_fqn_method(node: DbtNode) -> bool:
     """
     dbt's fqn method (the ``fqn:`` selector and a bare token such as ``staging``) never matches sources, even though
     a source's fqn includes the folder of its YAML file. Sources are selected with ``source:``.
     """
     return node.resource_type != DbtResourceType.SOURCE
-
-
-def _fqn_matches(node_fqn: str, fqn_selector_value: str) -> bool:
-    """
-    Return True if the node's fully qualified name exactly equals the selector value.
-    FQN is a fully qualified name (e.g. project.folder.model_name); no wildcards or partial matching.
-    """
-    return node_fqn == fqn_selector_value
 
 
 def _fqn_selector_matches(fqn: list[str], selector: str, is_versioned: bool) -> bool:
@@ -96,21 +76,32 @@ def _fqn_selector_matches(fqn: list[str], selector: str, is_versioned: bool) -> 
     return all(flat_fqn[index] == part for index, part in enumerate(selector_parts))
 
 
+def _fqn_method_matches(node: DbtNode, selector: str) -> bool:
+    """
+    Port of dbt's fqn method (``QualifiedNameSelectorMethod.node_is_match``), used by ``fqn:<value>`` and by a bare
+    token: apply dbt's fqn selector against both the fqn and the package-less fqn, so the package, an fqn-prefix
+    folder, the model name, versioned names and the full fqn all match, but a middle folder segment does not.
+    Sources and nodes without an fqn never match.
+    """
+    if not node.fqn or not _is_matched_by_fqn_method(node):
+        return False
+    is_versioned = node.resource_type == DbtResourceType.MODEL and "." in node.resource_name
+    return _fqn_selector_matches(node.fqn, selector, is_versioned) or _fqn_selector_matches(
+        node.fqn[1:], selector, is_versioned
+    )
+
+
 def _node_matches_bare_identifier(node: DbtNode, identifier: str) -> bool:
     """
-    True if a bare token matches the node the dbt way. With an fqn (DBT_MANIFEST, DBT_LS), apply dbt's
-    fqn selector against both the fqn and the package-less fqn (so package, an fqn-prefix folder, the
-    model name, and versioned names all match, but a middle folder segment does not). Without an fqn
+    True if a bare token matches the node the dbt way. With an fqn (DBT_MANIFEST, DBT_LS), apply
+    :func:`_fqn_method_matches`, as dbt does since fqn is its default method. Without an fqn
     (e.g. LoadMode.CUSTOM), match package name, the patched task name (a dotted token maps to the
     dot-to-underscore node name), or a project-relative folder segment (directories only, not the file name).
     """
     if not _is_matched_by_fqn_method(node):
         return False
     if node.fqn:
-        is_versioned = node.resource_type == DbtResourceType.MODEL and "." in node.resource_name
-        return _fqn_selector_matches(node.fqn, identifier, is_versioned) or _fqn_selector_matches(
-            node.fqn[1:], identifier, is_versioned
-        )
+        return _fqn_method_matches(node, identifier)
     return (
         (node.package_name or "") == identifier
         or node.name == identifier.replace(".", "_")
@@ -313,10 +304,7 @@ class GraphSelector:
 
         elif FQN_SELECTOR in self.node_name:
             fqn_pattern = self.node_name[len(FQN_SELECTOR) :].strip()
-            for node_id, node in nodes.items():
-                node_fqn = _node_fqn_str(node)
-                if node_fqn and _is_matched_by_fqn_method(node) and _fqn_matches(node_fqn, fqn_pattern):
-                    root_nodes.add(node_id)
+            root_nodes.update(node_id for node_id, node in nodes.items() if _fqn_method_matches(node, fqn_pattern))
 
         elif SOURCE_SELECTOR in self.node_name:
             source_selection = self.node_name[len(SOURCE_SELECTOR) :]
@@ -766,11 +754,8 @@ class NodeSelector:
         return True
 
     def _is_fqn_matching(self, node: DbtNode) -> bool:
-        """Checks if the node's fully qualified name exactly matches any of the config's fqn selector values."""
-        node_fqn = _node_fqn_str(node)
-        if node_fqn is None or not _is_matched_by_fqn_method(node):
-            return False
-        return any(_fqn_matches(node_fqn, fqn_value) for fqn_value in self.config.fqns)
+        """Checks if any of the config's fqn selector values matches the node the way dbt's fqn method does."""
+        return any(_fqn_method_matches(node, fqn_value) for fqn_value in self.config.fqns)
 
     def _is_resource_type_matching(self, node: DbtNode) -> bool:
         """Checks if the node's resource type is a subset of the config's resource type."""

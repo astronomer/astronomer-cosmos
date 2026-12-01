@@ -184,6 +184,50 @@ If your Airflow DAG includes multiple stages or integrations (e.g., data ingesti
     :align: center
 
 
+.. _watcher-dbt-fusion-oss:
+
+Use with dbt Fusion and dbt OSS
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``ExecutionMode.WATCHER`` works with dbt Core 1.x and with both distributions of dbt 2: :ref:`dbt Fusion <dbt_fusion>` and :ref:`dbt OSS <dbt_oss>`.
+
+dbt Fusion
+++++++++++
+
+Cosmos CI has run ``ExecutionMode.WATCHER`` with dbt Fusion since Cosmos 1.14.0. Set ``dbt_executable_path`` to the dbt Fusion binary and ``invocation_mode`` to ``InvocationMode.SUBPROCESS``:
+
+.. code-block:: python
+
+    from cosmos import DbtDag, ExecutionConfig, RenderConfig
+    from cosmos.constants import ExecutionMode, InvocationMode
+
+    DBT_FUSION_BINARY = "/home/astro/.local/bin/dbt"
+
+    DbtDag(
+        ...,
+        render_config=RenderConfig(
+            dbt_executable_path=DBT_FUSION_BINARY,
+            invocation_mode=InvocationMode.SUBPROCESS,
+        ),
+        execution_config=ExecutionConfig(
+            execution_mode=ExecutionMode.WATCHER,
+            dbt_executable_path=DBT_FUSION_BINARY,
+            invocation_mode=InvocationMode.SUBPROCESS,
+        ),
+    )
+
+Set ``invocation_mode`` explicitly. Cosmos chooses it from the Python environment that Airflow runs in, not from ``dbt_executable_path``: if dbt Core 1.x can be imported there, the producer runs that dbt in-process instead of the dbt Fusion binary. The ``RenderConfig`` values only matter when Cosmos runs ``dbt ls`` to render the DAG (``LoadMode.DBT_LS``).
+
+Cosmos CI runs this configuration against BigQuery. ``ExecutionMode.WATCHER_KUBERNETES`` is not tested with dbt Fusion.
+
+dbt OSS
++++++++
+
+.. versionadded:: 1.16.0
+
+With :ref:`dbt OSS <dbt_oss>`, which Cosmos supports experimentally, use ``ExecutionMode.WATCHER`` as usual. The ``dbtRunner`` of dbt OSS has no event callbacks, so the producer always runs dbt in a subprocess, and setting ``InvocationMode.DBT_RUNNER`` for it raises ``CosmosValueError``. Cosmos CI runs the watcher example DAGs against dbt OSS on BigQuery, for ``ExecutionMode.WATCHER`` and ``ExecutionMode.WATCHER_KUBERNETES``. See :ref:`dbt_oss` for the other differences from dbt Core 1.x.
+
+
 Additional details
 ~~~~~~~~~~~~~~~~~~
 
@@ -562,6 +606,36 @@ When ``depends_on_past=True`` is used together with concurrent DAG runs, a race 
 As a workaround, set ``max_active_runs=1`` on the DAG.
 
 For details, see `#2596 <https://github.com/astronomer/astronomer-cosmos/issues/2596>`_.
+
+Per-node profile overrides
+++++++++++++++++++++++++++
+
+The producer ``DbtProducerWatcherOperator`` builds every node in a single dbt command, using the ``profile_config`` given to ``DbtDag`` or ``DbtTaskGroup``. It does not apply the per-node ``meta.cosmos.profile_config`` overrides described in :ref:`profile-customise-per-node`.
+
+Model, seed and snapshot consumer tasks carry the override, so it takes effect only when one of them falls back to running dbt itself, for example on a retry or a manual clear. Test tasks under ``TestBehavior.AFTER_EACH`` use the profile of the model they test, unless ``should_detach_multiple_parents_tests`` gives a test a task of its own. The same model can therefore run under different connections, depending on which task ran it. When it renders the DAG, Cosmos logs a warning that lists up to ten of the overridden nodes.
+
+As a workaround, split the project into one ``DbtTaskGroup`` per profile, each with its own ``ProfileConfig`` and a ``RenderConfig`` ``select`` or ``exclude`` that picks its nodes. dbt does not resolve dependencies across the groups, so set the dependencies between them in Airflow:
+
+.. code-block:: python
+
+    with DAG(...):
+        default_models = DbtTaskGroup(
+            group_id="default_models",
+            project_config=project_config,
+            profile_config=default_profile_config,
+            execution_config=ExecutionConfig(execution_mode=ExecutionMode.WATCHER),
+            render_config=RenderConfig(exclude=["tag:restricted"]),
+        )
+        restricted_models = DbtTaskGroup(
+            group_id="restricted_models",
+            project_config=project_config,
+            profile_config=restricted_profile_config,
+            execution_config=ExecutionConfig(execution_mode=ExecutionMode.WATCHER),
+            render_config=RenderConfig(select=["tag:restricted"]),
+        )
+        default_models >> restricted_models
+
+For details, see `#3196 <https://github.com/astronomer/astronomer-cosmos/issues/3196>`_.
 
 
 Advanced config

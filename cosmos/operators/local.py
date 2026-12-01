@@ -10,7 +10,9 @@ import time
 import warnings
 import zlib
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
+from copy import deepcopy
+from dataclasses import replace
 from functools import cached_property
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
@@ -60,6 +62,7 @@ from cosmos.dataset import get_dataset_alias_name, make_dataset_uri_builder
 from cosmos.dbt.project import (
     copy_dbt_packages,
     copy_manifest_file_if_exists,
+    environ,
     get_partial_parse_path,
     has_non_empty_dependencies_file,
     remove_dags_folder_from_pythonpath,
@@ -125,8 +128,27 @@ from cosmos.operators.base import (
     _sanitize_xcom_key,
     resolve_templated_bool,
 )
+from cosmos.profiles.base import is_jinja_template
 
 logger = get_logger(__name__)
+
+
+def render_templated_conn_id(operator: BaseOperator, profile_config: ProfileConfig, context: Context) -> ProfileConfig:
+    profile_mapping = profile_config.profile_mapping
+    if profile_mapping is None or not is_jinja_template(profile_mapping.conn_id):
+        return profile_config
+    # Always render to a string: render_template_as_native_obj would turn IDs such as "1e3" into numbers.
+    dag = operator.get_dag()
+    jinja_env = dag.get_template_env(force_sandboxed=True) if dag else operator.get_template_env()
+    rendered_conn_id = jinja_env.from_string(profile_mapping.conn_id).render(context).strip()
+    if not rendered_conn_id:
+        raise CosmosValueError(
+            f"conn_id {profile_mapping.conn_id!r} rendered to an empty string in task {operator.task_id!r}. "
+            "Check that every variable in the template is defined."
+        )
+    rendered_profile_mapping = deepcopy(profile_mapping)
+    rendered_profile_mapping.conn_id = rendered_conn_id
+    return replace(profile_config, profile_mapping=rendered_profile_mapping)
 
 
 def _read_target_sources_json(project_root: Path) -> dict[str, Any] | None:
@@ -588,7 +610,23 @@ class AbstractDbtLocalBase(AbstractDbtBase):
                 self.log.debug("Checking for the %s dependencies file.", str(filename))
                 self.log.debug("Contents of the <%s> dependencies file:\n %s", str(filepath), str(filepath.read_text()))
 
-        self.invoke_dbt(command=deps_command, env=env, cwd=tmp_dir_path)
+        result = self.invoke_dbt(command=deps_command, env=env, cwd=tmp_dir_path)
+        self._handle_dbt_deps_result(result)
+
+    def _handle_dbt_deps_result(self, result: FullOutputSubprocessResult | dbtRunnerResult) -> None:
+        """Fail on any ``dbt deps`` error, ignoring ``skip_exit_code``, so dbt never runs with outdated packages."""
+        if isinstance(result, FullOutputSubprocessResult):
+            if result.exit_code == 0:
+                return
+            self.log.error("\n".join(result.full_output))
+            message = f"dbt deps failed with exit code {result.exit_code}, so the dbt command was not run."
+            failure_details = extract_dbt_failure_details(result.full_output)
+            if failure_details:
+                message += " Details:\n" + "\n".join(failure_details)
+            raise AirflowException(message)
+        if not result.success:
+            cause = f": {result.exception}" if result.exception else "."
+            raise CosmosDbtRunError(f"dbt deps failed, so the dbt command was not run{cause}")
 
     @staticmethod
     def _mock_dbt_adapter(async_context: dict[str, Any] | None) -> None:
@@ -786,7 +824,8 @@ class AbstractDbtLocalBase(AbstractDbtBase):
             tmp_dir_path = Path(tmp_project_dir)
             env = {k: str(v) for k, v in env.items()}
 
-            self._clone_project(tmp_dir_path)
+            with environ(env):
+                self._clone_project(tmp_dir_path)
 
             if self.partial_parse:
                 self._handle_partial_parse(tmp_dir_path)
@@ -1158,6 +1197,19 @@ class DbtLocalBaseOperator(AbstractDbtLocalBase, BaseOperator):
         if "task_id" in operator_kwargs:
             operator_kwargs.pop("task_id")
         BaseOperator.__init__(self, task_id=self.task_id, **operator_kwargs)
+
+    def _do_render_template_fields(
+        self,
+        parent: Any,
+        template_fields: Iterable[str],
+        context: Context,
+        jinja_env: jinja2.Environment,
+        seen_oids: set[int],
+    ) -> None:
+        # Mapped tasks render through this method, not through render_template_fields.
+        super()._do_render_template_fields(parent, template_fields, context, jinja_env, seen_oids)
+        if parent is self and self.profile_config is not None:
+            self.profile_config = render_templated_conn_id(self, self.profile_config, context)
 
 
 class DbtBuildLocalOperator(DbtBuildMixin, DbtLocalBaseOperator):

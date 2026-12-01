@@ -119,23 +119,41 @@ def _node_matches_bare_identifier(node: DbtNode, identifier: str) -> bool:
     )
 
 
+def _source_selector_parts(selector: str) -> tuple[str, str, str] | None:
+    """
+    Split a ``source:`` value into ``(package, source, table)`` patterns as dbt's ``SourceSelectorMethod`` does, or
+    return None for more than three parts, which dbt rejects as an invalid source selector.
+    """
+    parts = selector.split(".")
+    if len(parts) == 1:
+        return "*", parts[0], "*"
+    if len(parts) == 2:
+        return "*", parts[0], parts[1]
+    if len(parts) == 3:
+        return parts[0], parts[1], parts[2]
+    return None
+
+
+def _warn_if_invalid_source_selector(selector: str) -> None:
+    """Log a warning for a ``source:`` value that dbt rejects, so a typo does not silently select nothing."""
+    if _source_selector_parts(selector) is None:
+        logger.warning(
+            "Invalid source selector value %s selects nothing. Sources must be of the form <source_name>, "
+            "<source_name>.<table_name> or <package_name>.<source_name>.<table_name>.",
+            selector,
+        )
+
+
 def _source_selector_matches(node: DbtNode, selector: str) -> bool:
     """
     Port of dbt's ``SourceSelectorMethod``: ``source:<source>`` matches every table of the source,
     ``source:<source>.<table>`` one table and ``source:<package>.<source>.<table>`` also checks the
     package. Each part accepts ``*`` wildcards.
     """
-    if node.resource_type != DbtResourceType.SOURCE:
+    patterns = _source_selector_parts(selector)
+    if node.resource_type != DbtResourceType.SOURCE or patterns is None:
         return False
-    parts = selector.split(".")
-    if len(parts) == 1:
-        package, source, table = "*", parts[0], "*"
-    elif len(parts) == 2:
-        package, source, table = "*", parts[0], parts[1]
-    elif len(parts) == 3:
-        package, source, table = parts
-    else:
-        return False
+    package, source, table = patterns
     source_name, _, table_name = node.resource_name.partition(".")
     return fnmatch(node.package_name or "", package) and fnmatch(source_name, source) and fnmatch(table_name, table)
 
@@ -342,7 +360,7 @@ class GraphSelector:
 
         elif SOURCE_SELECTOR in self.node_name:
             source_selection = self.node_name[len(SOURCE_SELECTOR) :]
-
+            _warn_if_invalid_source_selector(source_selection)
             root_nodes.update(
                 {node_id for node_id, node in nodes.items() if _source_selector_matches(node, source_selection)}
             )
@@ -676,6 +694,9 @@ class NodeSelector:
         """
         if self.config.is_empty:
             return set(self.nodes.keys())
+
+        for source_selection in self.config.sources:
+            _warn_if_invalid_source_selector(source_selection)
 
         selected_nodes: set[str] = set()
         self.visited_nodes: set[str] = set()

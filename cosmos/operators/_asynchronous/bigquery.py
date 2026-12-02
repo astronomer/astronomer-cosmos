@@ -3,6 +3,8 @@ from __future__ import annotations
 import base64
 import time
 import zlib
+
+import yaml
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -171,11 +173,26 @@ class DbtRunAirflowAsyncBigqueryOperator(BigQueryInsertJobOperator, AbstractDbtL
     def base_cmd(self) -> list[str]:
         return ["run"]
 
+    def _get_compiled_sql_relative_path(self, file_path: Path | str) -> str:
+        project_dir = Path(self.project_dir)  # type: ignore[arg-type]
+        project_name = project_dir.name
+        dbt_project_yml = project_dir / "dbt_project.yml"
+        if dbt_project_yml.is_file():
+            with dbt_project_yml.open() as fp:
+                cfg = yaml.safe_load(fp) or {}
+            if isinstance(cfg, dict) and isinstance(cfg.get("name"), str) and cfg["name"]:
+                project_name = cfg["name"]
+        try:
+            rel_path = Path(file_path).relative_to(project_dir).as_posix()
+            return f"{project_name}/{rel_path}"
+        except ValueError:
+            project_dir_parent = str(project_dir.parent)
+            return str(file_path).replace(project_dir_parent, "").lstrip("/")
+
     def get_sql_from_xcom(self, context: Context) -> str:
         start_time = time.time()
         file_path = self.async_context["dbt_node_config"]["file_path"]
-        project_dir_parent = str(Path(self.project_dir).parent)
-        sql_model_path = str(file_path).replace(project_dir_parent, "").lstrip("/")
+        sql_model_path = self._get_compiled_sql_relative_path(file_path)
         compressed_b64_sql = context["ti"].xcom_pull(
             task_ids=self.producer_task_id, key=_sanitize_xcom_key(sql_model_path)
         )
@@ -203,8 +220,7 @@ class DbtRunAirflowAsyncBigqueryOperator(BigQueryInsertJobOperator, AbstractDbtL
         if TYPE_CHECKING:  # pragma: no cover
             assert self.project_dir is not None
 
-        project_dir_parent = str(Path(self.project_dir).parent)
-        relative_file_path = str(file_path).replace(project_dir_parent, "").lstrip("/")
+        relative_file_path = self._get_compiled_sql_relative_path(file_path)
         remote_model_path = (
             f"{remote_target_path_str}/{dbt_dag_task_group_identifier}/{run_id}/run/{relative_file_path}"
         )

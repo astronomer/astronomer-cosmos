@@ -485,6 +485,88 @@ class WatcherK8sCallback(KubernetesPodOperatorCallback):  # type: ignore[misc]
         )
 
 
+def prepare_producer_for_reentry(operator: Any, context: Context) -> None:
+    """Restore the state ``execute_watcher_producer`` sets up, for a producer resumed from deferral.
+
+    The XCom backup buffer / Variable key live on the TaskInstance object, which is new after a deferral,
+    so they must be re-initialised for ``safe_xcom_push`` and the on-failure flush to keep working.
+    """
+    from cosmos import settings
+
+    _init_xcom_backup(context, persist=settings.enable_watcher_reliable_retry)
+    _populate_producer_model_outlet_uris(operator)
+    operator._upstream_failure_skipped_ids.clear()
+    operator._context_holder[CONTEXT_KEY] = context
+
+
+def finalize_producer_reentry(context: Context) -> None:
+    """Delete the XCom backup Variable once a resumed producer finished successfully.
+
+    Mirrors the tail of ``execute_watcher_producer``, which never reaches that point when the task defers.
+    On failure the provider raises before this is called, so the on-failure callback still flushes the backup.
+    """
+    from cosmos import settings
+
+    if settings.enable_watcher_reliable_retry:
+        _delete_xcom_backup(context)
+
+
+def replay_pod_logs_through_callbacks(
+    operator: Any,
+    pod: Any,
+    *,
+    follow: bool = False,
+    since_time: Any = None,
+) -> None:
+    """Replay the producer pod's log through the operator's callbacks, one line at a time.
+
+    In deferrable mode the provider's ``trigger_reentry`` calls ``operator._write_logs`` which logs every
+    line at INFO and never invokes ``progress_callback``. As a result dbt severities are lost and
+    ``WatcherK8sCallback`` never publishes per-model status XCom. This mirrors what the pod manager does
+    on the synchronous path: each line goes to ``progress_callback`` (which logs it at dbt's own level
+    and pushes status XCom).
+    """
+    import datetime
+    import math
+
+    from airflow.providers.cncf.kubernetes.callbacks import ExecutionMode
+    from kubernetes.client.exceptions import ApiException
+    from urllib3.exceptions import HTTPError
+
+    try:
+        since_seconds = (
+            math.ceil((datetime.datetime.now(tz=datetime.UTC) - since_time).total_seconds()) if since_time else None
+        )
+        raw_logs = operator.client.read_namespaced_pod_log(
+            name=pod.metadata.name,
+            namespace=pod.metadata.namespace,
+            container=operator.base_container_name,
+            follow=follow,
+            timestamps=False,
+            since_seconds=since_seconds,
+            _preload_content=False,
+        )
+        for raw_line in raw_logs:
+            line = raw_line.decode("utf-8", errors="backslashreplace").rstrip("\n")
+            if not line:
+                continue
+            for callback in operator.callbacks:
+                callback.progress_callback(
+                    line=line,
+                    client=operator.client,
+                    mode=ExecutionMode.SYNC,
+                    container_name=operator.base_container_name,
+                    timestamp=None,
+                    pod=pod,
+                    **operator.pod_manager._extra_kwargs_for(callback),
+                )
+    except (HTTPError, ApiException) as e:
+        operator.log.warning(
+            "Reading of logs interrupted with error %r; will retry. Set log level to DEBUG for traceback.",
+            e if not isinstance(e, ApiException) else e.reason,
+        )
+
+
 def inject_watcher_callback(kwargs: dict[str, Any]) -> None:
     """Normalize the ``callbacks`` kwarg and append ``WatcherK8sCallback``."""
     existing_callbacks = kwargs.get("callbacks")

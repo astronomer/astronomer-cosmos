@@ -41,6 +41,24 @@ class DbtProducerWatcherKubernetesOperator(DbtBuildKubernetesOperator):
     def pod_manager(self) -> CosmosKubernetesPodManager:
         return _k8s_common.build_watcher_pod_manager(self)
 
+    def trigger_reentry(self, context: Context, event: dict[str, Any]) -> Any:
+        """Resume after deferral on a fresh operator instance, where ``execute()`` has not run.
+
+        ``execute()`` is what normally publishes the context and per-model outlet URIs that the log-parsing
+        callback relies on, so restore them here before the provider replays the pod log.
+        """
+        _k8s_common.prepare_producer_for_reentry(self, context)
+        result = super().trigger_reentry(context, event)
+        _k8s_common.finalize_producer_reentry(context)
+        return result
+
+    def _write_logs(self, pod: Any, follow: bool = False, since_time: Any = None) -> None:
+        """Replace the provider's INFO-only replay (used by ``trigger_reentry`` in deferrable mode).
+
+        See ``_k8s_common.replay_pod_logs_through_callbacks``.
+        """
+        _k8s_common.replay_pod_logs_through_callbacks(self, pod, follow=follow, since_time=since_time)
+
     def execute(self, context: Context, **kwargs: Any) -> Any:
         # Bind before passing, because bare super() doesn't work inside lambdas or when called outside this method.
         parent_execute = super().execute

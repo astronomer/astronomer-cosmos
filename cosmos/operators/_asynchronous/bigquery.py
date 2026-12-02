@@ -3,13 +3,12 @@ from __future__ import annotations
 import base64
 import time
 import zlib
-
-import yaml
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import jinja2
+import yaml
 
 from cosmos.operators.base import _sanitize_xcom_key, resolve_templated_bool
 

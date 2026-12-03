@@ -18,6 +18,7 @@ except ImportError:
     from airflow.utils.task_group import TaskGroup
 
 import cosmos.dbt.runner as dbt_runner
+from cosmos import settings
 from cosmos.airflow.compatibility import AirflowSkipException
 from cosmos.config import ProfileConfig
 from cosmos.constants import (
@@ -236,7 +237,7 @@ class DbtProducerWatcherOperator(DbtBuildMixin, DbtLocalBaseOperator):
         self.test_results_per_model: ResultsTestsPerModel = {}
         self._check_source_freshness: bool = kwargs.pop("_check_source_freshness", False)
         self._should_generate_model_uris: bool = kwargs.pop(
-            "_should_generate_model_uris", kwargs.get("emit_datasets", True)
+            "_should_generate_model_uris", kwargs.get("emit_datasets", settings.emit_datasets)
         )
         self._freshness_callback: Callable[
             [Context, Any, TaskGroup | None, dict[str, DbtNode] | None, dict[str, Any] | None],

@@ -59,7 +59,7 @@ class RenderConfig:
     Class for setting general Cosmos config.
 
     :param emit_datasets: If enabled model nodes emit Airflow Datasets for downstream cross-DAG
-    dependencies. Defaults to True
+    dependencies. Defaults to the ``[cosmos] emit_datasets`` Airflow setting (``True`` unless configured)
     :param test_behavior: The behavior for running tests. Defaults to after each (model)
     :param load_method: The parsing method for loading the dbt model. Defaults to AUTOMATIC
     :param invocation_mode: If `LoadMode.DBT_LS` is used, define how dbt ls should be run: using dbtRunner (default) or Python subprocess.
@@ -87,7 +87,7 @@ class RenderConfig:
     :param ephemeral_models_as_empty_operator: A boolean that controls how ephemeral models are rendered. Ephemeral models are inlined as CTEs into downstream models and never written to the warehouse, so running them via a dbt operator is effectively a no-op. When True (default), they are rendered as ``EmptyOperator`` tasks, which preserves the dependency chain that passes through them while avoiding wasted dbt invocations and decluttering the DAG. Set to False to render them as regular dbt run tasks.
     """
 
-    emit_datasets: bool = True
+    emit_datasets: bool = settings.emit_datasets
     test_behavior: TestBehavior = TestBehavior.AFTER_EACH
     load_method: LoadMode = LoadMode.AUTOMATIC
     invocation_mode: InvocationMode = InvocationMode.DBT_RUNNER

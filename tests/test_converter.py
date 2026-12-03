@@ -1898,6 +1898,39 @@ def test_operator_args_emit_datasets_overrides_render_config(
     assert task_args["emit_datasets"] == expected_emit_datasets
 
 
+@pytest.mark.parametrize(
+    "render_config_kwargs, operator_args, expected_emit_datasets",
+    [
+        ({"emit_datasets": False}, {}, False),
+        ({"emit_datasets": True}, {"emit_datasets": False}, False),
+        ({"emit_datasets": False}, {"emit_datasets": True}, True),
+    ],
+)
+@patch("cosmos.converter.DbtGraph.filtered_nodes", nodes)
+@patch("cosmos.converter.DbtGraph.load")
+@patch("cosmos.converter.build_airflow_graph")
+def test_emit_datasets_operator_args_take_precedence_over_render_config(
+    mock_build_airflow_graph, mock_load_dbt_graph, render_config_kwargs, operator_args, expected_emit_datasets
+):
+    """Operator args win over ``RenderConfig.emit_datasets`` in both directions."""
+    DbtToAirflowConverter(
+        dag=DAG("sample_dag", start_date=datetime(2024, 4, 16)),
+        nodes=nodes,
+        project_config=ProjectConfig(dbt_project_path=SAMPLE_DBT_PROJECT),
+        profile_config=ProfileConfig(
+            profile_name="my_profile_name",
+            target_name="my_target_name",
+            profiles_yml_filepath=SAMPLE_PROFILE_YML,
+        ),
+        execution_config=ExecutionConfig(execution_mode=ExecutionMode.LOCAL),
+        render_config=RenderConfig(**render_config_kwargs),
+        operator_args=operator_args,
+    )
+
+    task_args = mock_build_airflow_graph.call_args.kwargs["task_args"]
+    assert task_args["emit_datasets"] == expected_emit_datasets
+
+
 def _convert_with_ai_config(execution_mode, *, ai_config=None, operator_args=None, emit_datasets=True):
     dag = DAG("sample_dag", start_date=datetime(2024, 4, 16))
     DbtToAirflowConverter(

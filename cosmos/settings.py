@@ -38,6 +38,7 @@ if _suspicious_project_hash_excluded_dirs:
         UserWarning,
     )
 project_hash_excluded_dirs: frozenset[str] = DEFAULT_PROJECT_HASH_EXCLUDED_DIRS | _project_hash_excluded_dirs_extra
+emit_datasets = conf.getboolean("cosmos", "emit_datasets", fallback=True)
 enable_dataset_alias = conf.getboolean("cosmos", "enable_dataset_alias", fallback=True)
 enable_uri_xcom = conf.getboolean("cosmos", "enable_uri_xcom", fallback=False)
 use_dataset_airflow3_uri_standard = conf.getboolean(

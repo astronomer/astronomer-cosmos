@@ -38,6 +38,18 @@ def test_enable_hierarchical_naming_for_group_nodes_by_folder_defaults_to_false(
     assert settings.enable_hierarchical_naming_for_group_nodes_by_folder is False
 
 
+@patch.dict(os.environ, {"AIRFLOW__COSMOS__EMIT_DATASETS": "False"}, clear=True)
+def test_emit_datasets_env_var():
+    reload(settings)
+    assert settings.emit_datasets is False
+
+
+@patch.dict(os.environ, {}, clear=True)
+def test_emit_datasets_defaults_to_true():
+    reload(settings)
+    assert settings.emit_datasets is True
+
+
 @patch.dict(os.environ, {"AIRFLOW__COSMOS__ENABLE_DEBUG_MODE": "True"}, clear=True)
 def test_enable_debug_mode_env_var():
     reload(settings)

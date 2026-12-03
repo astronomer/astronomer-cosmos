@@ -357,6 +357,17 @@ This page lists all available `Apache Airflow® <https://airflow.apache.org/>`_ 
     - Default: ``False``
     - Environment Variable: ``AIRFLOW__COSMOS__USE_DATASET_AIRFLOW3_URI_STANDARD``
 
+.. _emit_datasets:
+
+`emit_datasets`_:
+    (Introduced in Cosmos 1.17.0): Default for whether Cosmos operators emit Airflow Datasets (Assets in Airflow 3). Set it to
+    ``False`` to turn off dataset emission across a whole deployment without changing each DAG. A value set on the
+    operator (``emit_datasets`` or ``operator_args``) takes precedence, followed by ``RenderConfig(emit_datasets=...)``,
+    then this setting.
+
+    - Default: ``True``
+    - Environment Variable: ``AIRFLOW__COSMOS__EMIT_DATASETS``
+
 .. _enable_dataset_alias:
 
 `enable_dataset_alias`_:

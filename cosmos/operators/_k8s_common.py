@@ -25,6 +25,7 @@ try:
 except ImportError:
     from airflow.utils.context import context_merge
 
+from cosmos import settings
 from cosmos.airflow._override import CosmosKubernetesPodManager
 from cosmos.airflow.compatibility import AirflowSkipException
 from cosmos.config import ProfileConfig
@@ -596,7 +597,9 @@ def init_watcher_producer(operator: Any, kwargs: dict[str, Any]) -> str:
     # Whether the producer should compute per-model outlet URIs. The producer never emits datasets
     # itself (the consumer sensors do), but it must build the URI map so each consumer can. Wired as
     # an explicit flag by _add_watcher_producer_task.
-    operator._should_generate_model_uris = kwargs.pop("_should_generate_model_uris", kwargs.get("emit_datasets", True))
+    operator._should_generate_model_uris = kwargs.pop(
+        "_should_generate_model_uris", kwargs.get("emit_datasets", settings.emit_datasets)
+    )
     # manifest_filepath is threaded through task_args by cosmos.converter (from
     # ProjectConfig.manifest_path). The pod's own target/manifest.json lives inside the container and
     # is not reachable from the scheduler, so this scheduler-side manifest is the only practical

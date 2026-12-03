@@ -1221,7 +1221,7 @@ class DbtLocalBaseOperator(AbstractDbtLocalBase, BaseOperator):
 
         AbstractDbtLocalBase.__init__(self, **base_kwargs)
         if AIRFLOW_VERSION.major < _AIRFLOW3_MAJOR_VERSION:
-            if kwargs.get("emit_datasets", True) and settings.enable_dataset_alias:
+            if kwargs.get("emit_datasets", settings.emit_datasets) and settings.enable_dataset_alias:
                 from airflow.datasets import Dataset, DatasetAlias
                 from airflow.models.dataset import DatasetAliasModel
 

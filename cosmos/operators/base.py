@@ -74,6 +74,7 @@ class AbstractDbtBase(metaclass=ABCMeta):
         the dbt_project.yml file ('require-dbt-version')
     :param emit_datasets: Enable emitting inlets and outlets during task execution. Accepts an Airflow
         Jinja-templated string (e.g. ``"{{ dag_run.run_type != 'backfill' }}"``) to decide per DAG run.
+        Defaults to the ``[cosmos] emit_datasets`` Airflow setting (``True`` unless configured).
     :param fail_fast: dbt optional argument to make dbt exit immediately if a single resource fails to build.
     :param quiet: dbt optional argument to show only error logs in stdout
     :param warn_error: dbt optional argument to convert dbt warnings into errors
@@ -143,7 +144,7 @@ class AbstractDbtBase(metaclass=ABCMeta):
         selector: str | None = None,
         vars: dict[str, str] | None = None,
         models: str | None = None,
-        emit_datasets: bool | str = True,
+        emit_datasets: bool | str = settings.emit_datasets,
         indirect_selection: str | None = None,
         cache_selected_only: bool = False,
         no_version_check: bool = False,

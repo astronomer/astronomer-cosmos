@@ -1,6 +1,7 @@
 import base64
 import json
 import logging
+import mimetypes
 import os
 import shutil
 import subprocess
@@ -8,10 +9,12 @@ import sys
 import tempfile
 import threading
 import zlib
+from importlib.metadata import PackageNotFoundError
 from pathlib import Path
 from unittest.mock import ANY, MagicMock, PropertyMock, call, mock_open, patch
 from urllib.parse import urlparse
 
+import jinja2
 import pytest
 from airflow import DAG
 from airflow import __version__ as airflow_version
@@ -35,7 +38,7 @@ from pendulum import datetime
 import cosmos.dbt.runner as dbt_runner
 from cosmos import DbtDag, DbtTaskGroup, ProjectConfig, RenderConfig, cache
 from cosmos.config import AIConfig, ProfileConfig
-from cosmos.constants import PARTIALLY_SUPPORTED_AIRFLOW_VERSIONS, InvocationMode
+from cosmos.constants import InvocationMode
 from cosmos.dbt.parser.output import (
     parse_number_of_warnings_subprocess,
 )
@@ -60,6 +63,7 @@ from cosmos.operators.local import (
     DbtTestLocalOperator,
     _read_target_sources_json,
 )
+from cosmos.operators.watcher import DbtConsumerWatcherSensor
 from cosmos.profiles import PostgresUserPasswordProfileMapping
 from tests.conftest import make_task_instance
 from tests.utils import new_test_dag
@@ -242,8 +246,7 @@ def test_dbt_base_operator_add_global_flags() -> None:
         "--select",
         "my_first_model my_second_model",
         "--vars",
-        "end_time: '{{ data_interval_end.strftime(''%Y%m%d%H%M%S'') }}'\n"
-        "start_time: '{{ data_interval_start.strftime(''%Y%m%d%H%M%S'') }}'\n",
+        "{end_time: '{{ data_interval_end.strftime(''%Y%m%d%H%M%S'') }}', start_time: '{{ data_interval_start.strftime(''%Y%m%d%H%M%S'') }}'}",
         "--no-version-check",
     ]
 
@@ -567,65 +570,22 @@ def test_dbt_test_local_operator_invocation_mode_methods(mock_extract_log_issues
     assert operator.parse_number_of_warnings == dbt_runner.parse_number_of_warnings
 
 
-@pytest.mark.skipif(
-    version.parse(airflow_version) >= version.parse("2.10")
-    or version.parse(airflow_version) in PARTIALLY_SUPPORTED_AIRFLOW_VERSIONS,
-    reason="Airflow inlets and outlets do not work by default in Airflow 2.9.0 and 2.9.1. \n"
-    "From Airflow 2.10 onwards, we started using DatasetAlias, which changed this behaviour.",
-)
+def _emitted_dataset_alias_names() -> set[str]:
+    """Names of the dataset aliases attached to a dataset in the Airflow 2 metadata database."""
+    from airflow.models.dataset import DatasetModel
+    from airflow.utils.session import create_session
+
+    with create_session() as session:
+        return {alias.name for dataset in session.query(DatasetModel).all() for alias in dataset.aliases}
+
+
+@pytest.mark.skipif(version.parse(airflow_version).major >= 3, reason="This test is specific for Airflow 2")
 @pytest.mark.integration
-def test_run_operator_dataset_inlets_and_outlets(caplog):
-    from airflow.datasets import Dataset
-
-    project_dir = Path(__file__).parent.parent.parent / "dev/dags/dbt/altered_jaffle_shop"
-
-    with DAG("test-id-1", start_date=datetime(2022, 1, 1)) as dag:
-        seed_operator = DbtSeedLocalOperator(
-            profile_config=real_profile_config,
-            project_dir=project_dir,
-            task_id="seed",
-            dbt_cmd_flags=["--select", "raw_customers"],
-            install_deps=True,
-            append_env=True,
-        )
-        run_operator = DbtRunLocalOperator(
-            profile_config=real_profile_config,
-            project_dir=project_dir,
-            task_id="run",
-            dbt_cmd_flags=["--models", "stg_customers"],
-            install_deps=True,
-            append_env=True,
-        )
-        test_operator = DbtTestLocalOperator(
-            profile_config=real_profile_config,
-            project_dir=project_dir,
-            task_id="test",
-            dbt_cmd_flags=["--models", "stg_customers"],
-            install_deps=True,
-            append_env=True,
-        )
-        seed_operator >> run_operator >> test_operator
-
-    run_test_dag(dag)
-
-    assert run_operator.inlets == [Dataset(uri="postgres://0.0.0.0:5432/postgres.public.raw_customers", extra=None)]
-    assert run_operator.outlets == [Dataset(uri="postgres://0.0.0.0:5432/postgres.public.stg_customers", extra=None)]
-    assert test_operator.inlets == [Dataset(uri="postgres://0.0.0.0:5432/postgres.public.stg_customers", extra=None)]
-    assert test_operator.outlets == []
-
-
-@pytest.mark.skipif(version.parse(airflow_version).major >= 3, reason="This test is specific for Airflow 2.10 and 2.11")
-@pytest.mark.skipif(
-    version.parse(airflow_version) < version.parse("2.10"),
-    reason="From Airflow 2.10 onwards, we started using DatasetAlias, which changed this behaviour.",
-)
-@pytest.mark.integration
-def test_run_operator_dataset_inlets_and_outlets_airflow_210(caplog):
+def test_run_operator_dataset_inlets_and_outlets_airflow2(caplog):
     try:
         from airflow.models.asset import AssetAliasModel
     except ModuleNotFoundError:
         from airflow.models.dataset import DatasetAliasModel as AssetAliasModel
-    from sqlalchemy.orm.exc import FlushError
 
     with DAG("test_id_1", start_date=datetime(2022, 1, 1)) as dag:
         seed_operator = DbtSeedLocalOperator(
@@ -662,31 +622,20 @@ def test_run_operator_dataset_inlets_and_outlets_airflow_210(caplog):
     assert run_operator.outlets == [AssetAliasModel(name="test_id_1__run")]
     assert test_operator.outlets == [AssetAliasModel(name="test_id_1__test")]
 
-    with pytest.raises(FlushError):
-        run_test_dag(dag, custom_tester=True)
-        # This is a known limitation of Airflow 2.10.0 and 2.10.1
-        # https://github.com/apache/airflow/issues/42495
+    # On Airflow 2, dag.test() does not sync the DAG, so the DatasetAlias of the tasks has no row in the database yet
+    # and the first dataset a task emits fails to flush (https://github.com/apache/airflow/issues/42495).
+    dag.sync_to_db()
+    new_test_dag(dag)
 
-        # When this is solved, we can uncomment the following:
-        # dag_run, session = run_test_dag(dag)
-
-        # Once this issue is solved, we should do some type of check on the actual datasets being emitted,
-        # so we guarantee Cosmos is backwards compatible via tests using something along the lines or an alternative,
-        # based on the resolution of the issue logged in Airflow:
-        # dataset_model = session.scalars(select(DatasetModel).where(DatasetModel.uri == "<something>"))
-        # assert dataset_model == 1
+    # Only the run task emits a dataset: dbt test produces no model to track.
+    assert "test_id_1__run" in _emitted_dataset_alias_names()
 
 
-@pytest.mark.skipif(version.parse(airflow_version).major >= 3, reason="This test is specific for Airflow 2.10 and 2.11")
-@pytest.mark.skipif(
-    version.parse(airflow_version) < version.parse("2.10"),
-    reason="Outlets are only overridden in Airflow 2.10 and 2.11 in DbtLocalBaseOperator.",
-)
+@pytest.mark.skipif(version.parse(airflow_version).major >= 3, reason="This test is specific for Airflow 2")
 @pytest.mark.integration
-def test_run_operator_dataset_manual_outlets_airflow_210(caplog):
+def test_run_operator_dataset_manual_outlets_airflow2(caplog):
     from airflow.datasets import Dataset, DatasetAlias
     from airflow.models.dataset import DatasetAliasModel
-    from sqlalchemy.orm.exc import FlushError
 
     with DAG("test_id_1", start_date=datetime(2022, 1, 1)) as dag:
         seed_operator = DbtSeedLocalOperator(
@@ -772,19 +721,19 @@ def test_run_operator_dataset_manual_outlets_airflow_210(caplog):
 
     assert test_operator.outlets == [DatasetAlias(name="test_id_1__test")]
 
-    with pytest.raises(FlushError):
-        run_test_dag(dag, custom_tester=True)
-        # This is a known limitation of Airflow 2.10.0 and 2.10.1
-        # https://github.com/apache/airflow/issues/42495
+    # On Airflow 2, dag.test() does not sync the DAG, so the DatasetAlias of the tasks has no row in the database yet
+    # and the first dataset a task emits fails to flush (https://github.com/apache/airflow/issues/42495).
+    dag.sync_to_db()
+    new_test_dag(dag)
 
-        # When this is solved, we can uncomment the following:
-        # dag_run, session = run_test_dag(dag)
-
-        # Once this issue is solved, we should do some type of check on the actual datasets being emitted,
-        # so we guarantee Cosmos is backwards compatible via tests using something along the lines or an alternative,
-        # based on the resolution of the issue logged in Airflow:
-        # dataset_model = session.scalars(select(DatasetModel).where(DatasetModel.uri == "<something>"))
-        # assert dataset_model == 1
+    assert {
+        "manual_outlet__run_dataset",
+        "manual_outlet__run_alias",
+        "manual_outlet__run_alias_model",
+        "test_id_1__run_operator_dataset",
+        "test_id_1__run_operator_alias",
+        "test_id_1__run_operator_alias_model",
+    } <= _emitted_dataset_alias_names()
 
 
 @pytest.mark.skipif(
@@ -834,6 +783,12 @@ def test_run_operator_dataset_inlets_and_outlets_airflow_3_onwards(caplog):
     conn = urlparse(os.environ.get("AIRFLOW_CONN_EXAMPLE_CONN", "postgres://user:pass@0.0.0.0:5432/postgres"))
     db_name = conn.path.lstrip("/") or "postgres"
     expected_asset = f"postgres://{conn.hostname}:{conn.port or 5432}/{db_name}/public/stg_customers"
+    if "tests.dbt_oss_plugin" in os.getenv("PYTEST_PLUGINS", ""):
+        # The dbt-oss job runs the Postgres profile mapping above on BigQuery (tests/dbt_oss_plugin.py).
+        from tests.dbt_oss_plugin import DEFAULT_BIGQUERY_PROJECT
+
+        bigquery_project = os.getenv("COSMOS_TEST_BIGQUERY_PROJECT", DEFAULT_BIGQUERY_PROJECT)
+        expected_asset = f"bigquery/{bigquery_project}/{os.environ['COSMOS_TEST_BIGQUERY_DATASET']}/stg_customers"
     assert f"Outlets: [Asset(name='{expected_asset}', uri='{expected_asset}'" in caplog.text
 
 
@@ -936,12 +891,8 @@ def test_run_operator_dataset_with_airflow_3_and_enabled_dataset_alias_false_fai
 
 
 @patch("cosmos.settings.enable_dataset_alias", 0)
-@pytest.mark.skipif(
-    version.parse(airflow_version) < version.parse("2.10"),
-    reason="From Airflow 2.10 onwards, we started using DatasetAlias, which changed this behaviour.",
-)
 @pytest.mark.integration
-def test_run_operator_dataset_inlets_and_outlets_airflow_210_onwards_disabled_via_envvar(caplog):
+def test_run_operator_dataset_inlets_and_outlets_disabled_via_envvar(caplog):
     with DAG("test_id_2", start_date=datetime(2022, 1, 1)) as dag:
         run_operator = DbtRunLocalOperator(
             profile_config=real_profile_config,
@@ -955,45 +906,6 @@ def test_run_operator_dataset_inlets_and_outlets_airflow_210_onwards_disabled_vi
     assert run_operator.outlets == []
 
 
-@pytest.mark.skipif(
-    version.parse(airflow_version) not in PARTIALLY_SUPPORTED_AIRFLOW_VERSIONS,
-    reason="Airflow 2.9.0 and 2.9.1 have a breaking change in Dataset URIs",
-    # https://github.com/apache/airflow/issues/39486
-)
-@pytest.mark.integration
-def test_run_operator_dataset_emission_is_skipped(caplog):
-    with DAG("test-id-1", start_date=datetime(2022, 1, 1)) as dag:
-        seed_operator = DbtSeedLocalOperator(
-            profile_config=real_profile_config,
-            project_dir=DBT_PROJ_DIR,
-            task_id="seed",
-            dbt_cmd_flags=["--select", "raw_customers"],
-            install_deps=True,
-            append_env=True,
-            emit_datasets=False,
-        )
-        run_operator = DbtRunLocalOperator(
-            profile_config=real_profile_config,
-            project_dir=DBT_PROJ_DIR,
-            task_id="run",
-            dbt_cmd_flags=["--models", "stg_customers"],
-            install_deps=True,
-            append_env=True,
-            emit_datasets=False,
-        )
-
-        seed_operator >> run_operator
-
-    run_test_dag(dag)
-
-    assert run_operator.inlets == []
-    assert run_operator.outlets == []
-
-
-@pytest.mark.skipif(
-    version.parse(airflow_version) in PARTIALLY_SUPPORTED_AIRFLOW_VERSIONS,
-    reason="Airflow inlets and outlets do not work by default in Airflow 2.9.0 and 2.9.1",
-)
 @pytest.mark.skipif(
     version.parse(airflow_version) >= version.parse("3"),
     reason="We do not support emitting assets with Airflow 3.0 without dataset alias.",
@@ -1028,10 +940,6 @@ def test_run_operator_dataset_url_encoded_names_in_airflow2(caplog):
     ]
 
 
-@pytest.mark.skipif(
-    version.parse(airflow_version) in PARTIALLY_SUPPORTED_AIRFLOW_VERSIONS,
-    reason="Airflow inlets and outlets do not work by default in Airflow 2.9.0 and 2.9.1",
-)
 @pytest.mark.skipif(
     version.parse(airflow_version) >= version.parse("3"),
     reason="We do not support emitting assets with Airflow 3.0 without dataset alias.",
@@ -1269,7 +1177,10 @@ def test_run_test_operator_subprocess_failure_exposes_failing_tests(failing_erro
 
     assert raised, "dbt test was expected to fail"
     assert "accepted_values_mini_orders_status__placed" in raised[0]
-    assert "Got " in raised[0] and "results, configured to fail if" in raised[0]
+    if dbt_runner.is_dbt_v2():
+        assert "failed row(s)" in raised[0]
+    else:
+        assert "Got " in raised[0] and "results, configured to fail if" in raised[0]
 
 
 @pytest.mark.integration
@@ -1549,7 +1460,7 @@ def test_store_compiled_sql_airflow3(tmp_path: Path) -> None:
             {
                 "context": {},
                 "env": {},
-                "cmd_flags": ["run-operation", "bla", "--args", "days: 7\ndry_run: true\n"],
+                "cmd_flags": ["run-operation", "bla", "--args", "{days: 7, dry_run: true}"],
                 "run_as_async": False,
                 "async_context": None,
                 "push_run_results_to_xcom": False,
@@ -1622,6 +1533,149 @@ def test_calculate_openlineage_events_completes_openlineage_errors(mock_get_proc
 
     assert instance.parse.called
     assert "Unable to parse OpenLineage events" in caplog.text
+
+
+def _write_run_results(path: Path, args: dict | None) -> None:
+    path.write_text(json.dumps({"metadata": {}, "results": [], "args": args} if args is not None else {"results": []}))
+
+
+@pytest.mark.parametrize(
+    "dbt_command_line, env, expected",
+    [
+        (["dbt", "build", "--profiles-dir", "/tmp/profiles"], {}, "/tmp/profiles"),
+        (["dbt", "build", "--profiles-dir=/tmp/profiles"], {}, "/tmp/profiles"),
+        (["dbt", "build"], {"DBT_PROFILES_DIR": "/from/env"}, "/from/env"),
+        (["dbt", "build", "--profiles-dir", "/from/command"], {"DBT_PROFILES_DIR": "/from/env"}, "/from/command"),
+        (["dbt", "build", "--profiles-dir", "/a", "--profiles-dir=/b"], {}, "/b"),
+        # The executable and the directory can be ``Path`` objects, as in the command of the watcher producer.
+        ([Path("/usr/bin/dbt"), "build", "--profiles-dir", Path("/tmp/profiles")], {}, "/tmp/profiles"),
+    ],
+)
+def test_add_missing_profiles_dir_to_run_results(tmp_path, dbt_command_line, env, expected):
+    """dbt 2 (dbt-oss) does not write ``args.profiles_dir``, which openlineage-integration-common reads."""
+    run_results = tmp_path / "run_results.json"
+    _write_run_results(run_results, {"command": "build", "which": "build"})
+
+    with patch.dict(os.environ, env):
+        DbtLocalBaseOperator._add_missing_profiles_dir_to_run_results(run_results, dbt_command_line)
+
+    args = json.loads(run_results.read_text())["args"]
+    assert args == {"command": "build", "which": "build", "profiles_dir": expected}
+
+
+@pytest.mark.parametrize(
+    "content, dbt_command_line",
+    [
+        pytest.param(
+            json.dumps({"args": {"which": "run", "profiles_dir": "/written/by/dbt"}}),
+            ["dbt", "run", "--profiles-dir", "/x"],
+            id="keeps_the_value_dbt_wrote",
+        ),
+        pytest.param(None, ["dbt", "run", "--profiles-dir", "/x"], id="missing_file"),
+        pytest.param("not json", ["dbt", "run", "--profiles-dir", "/x"], id="invalid_json"),
+        pytest.param(json.dumps({"results": []}), ["dbt", "run", "--profiles-dir", "/x"], id="no_args"),
+        pytest.param(json.dumps({"args": "text"}), ["dbt", "run", "--profiles-dir", "/x"], id="args_not_a_dict"),
+        pytest.param(json.dumps({"args": {"which": "run"}}), ["dbt", "run"], id="no_profiles_dir_to_add"),
+    ],
+)
+def test_add_missing_profiles_dir_to_run_results_leaves_the_file_alone(
+    tmp_path, monkeypatch, content, dbt_command_line
+):
+    run_results = tmp_path / "run_results.json"
+    if content is not None:
+        run_results.write_text(content)
+
+    monkeypatch.delenv("DBT_PROFILES_DIR", raising=False)
+    DbtLocalBaseOperator._add_missing_profiles_dir_to_run_results(run_results, dbt_command_line)
+
+    assert (run_results.read_text() if content is not None else None) == content
+
+
+def test_add_missing_profiles_dir_to_run_results_without_a_path():
+    DbtLocalBaseOperator._add_missing_profiles_dir_to_run_results(None, ["dbt", "run", "--profiles-dir", "/x"])
+
+
+@patch(
+    "cosmos.operators.local.DbtLocalBaseOperator._openlineage_requires_profiles_dir_in_run_results", return_value=True
+)
+@patch("cosmos.dbt.runner.is_dbt_v2", return_value=True)
+@patch("cosmos.operators.local.DbtLocalBaseOperator._add_missing_profiles_dir_to_run_results")
+@patch("cosmos.operators.local.DbtLocalBaseOperator._get_dbt_local_artifact_processor")
+def test_calculate_openlineage_events_completes_adds_the_profiles_dir_before_parsing(
+    mock_get_processor, mock_add_profiles_dir, mock_is_dbt_v2, mock_requires_profiles_dir
+):
+    instance = mock_get_processor.return_value.return_value
+    instance.run_result_path = "/project/target/run_results.json"
+
+    def parse():
+        mock_add_profiles_dir.assert_called_once()  # the key is expected before the library reads the file
+        return MagicMock(completes=[])
+
+    instance.parse.side_effect = parse
+    dbt_base_operator = ConcreteDbtLocalBaseOperator(
+        profile_config=profile_config, task_id="my-task", project_dir=DBT_PROJ_DIR, should_store_compiled_sql=False
+    )
+    command = ["dbt", "run", "--profiles-dir", "/profiles"]
+
+    dbt_base_operator.calculate_openlineage_events_completes(env={}, project_dir=DBT_PROJ_DIR, dbt_command_line=command)
+
+    mock_add_profiles_dir.assert_called_once_with("/project/target/run_results.json", command)
+    assert instance.parse.called
+
+
+@pytest.mark.parametrize(
+    "is_dbt_v2, library_requires_it, expected_call",
+    [
+        pytest.param(True, True, True, id="dbt_2_and_library_needs_it"),
+        # dbt Fusion used with a dbt 1.x environment: no change.
+        pytest.param(False, True, False, id="not_dbt_2"),
+        # openlineage-integration-common 1.44.0 and later use the --profiles-dir lookup themselves.
+        pytest.param(True, False, False, id="library_does_not_need_it"),
+    ],
+)
+@patch("cosmos.operators.local.DbtLocalBaseOperator._add_missing_profiles_dir_to_run_results")
+@patch("cosmos.operators.local.DbtLocalBaseOperator._get_dbt_local_artifact_processor")
+def test_calculate_openlineage_events_completes_adds_the_profiles_dir_only_when_needed(
+    mock_get_processor, mock_add_profiles_dir, is_dbt_v2, library_requires_it, expected_call
+):
+    instance = mock_get_processor.return_value.return_value
+    instance.run_result_path = "/project/target/run_results.json"
+    instance.parse.return_value = MagicMock(completes=[])
+    dbt_base_operator = ConcreteDbtLocalBaseOperator(
+        profile_config=profile_config, task_id="my-task", project_dir=DBT_PROJ_DIR, should_store_compiled_sql=False
+    )
+    command = ["dbt", "run", "--profiles-dir", "/profiles"]
+
+    with (
+        patch("cosmos.dbt.runner.is_dbt_v2", return_value=is_dbt_v2),
+        patch(
+            "cosmos.operators.local.DbtLocalBaseOperator._openlineage_requires_profiles_dir_in_run_results",
+            return_value=library_requires_it,
+        ),
+    ):
+        dbt_base_operator.calculate_openlineage_events_completes(
+            env={}, project_dir=DBT_PROJ_DIR, dbt_command_line=command
+        )
+
+    if expected_call:
+        mock_add_profiles_dir.assert_called_once_with("/project/target/run_results.json", command)
+    else:
+        mock_add_profiles_dir.assert_not_called()
+    assert instance.parse.called
+
+
+@pytest.mark.parametrize(
+    "installed_version, expected",
+    [("1.40.0", True), ("1.43.0", True), ("1.44.0", False), ("1.54.0", False), ("not a version", True)],
+)
+def test_openlineage_requires_profiles_dir_in_run_results(installed_version, expected):
+    with patch("cosmos.operators.local.version", return_value=installed_version):
+        assert DbtLocalBaseOperator._openlineage_requires_profiles_dir_in_run_results() is expected
+
+
+def test_openlineage_requires_profiles_dir_in_run_results_when_the_library_is_not_found():
+    with patch("cosmos.operators.local.version", side_effect=PackageNotFoundError):
+        assert DbtLocalBaseOperator._openlineage_requires_profiles_dir_in_run_results() is True
 
 
 def test_dbt_local_artifact_processor_imported_lazily():
@@ -1890,6 +1944,195 @@ def test_dbt_docs_local_operator_ignores_graph_gpickle():
         dbt_cmd_global_flags=["--no-write-json"],
     )
     assert operator.required_files == ["index.html", "manifest.json", "catalog.json"]
+
+
+# mimetypes also reads the host's mime.types files, so a host that knows parquet reports its own type for it.
+PARQUET_CONTENT_TYPE = mimetypes.guess_type("x.parquet")[0] or "application/octet-stream"
+
+
+def _docs_target_dir(tmp_path, dbt_oss: bool) -> str:
+    """A project dir whose target/ holds the docs written by dbt 1 or by dbt-oss."""
+    target = tmp_path / "target"
+    if dbt_oss:
+        files = ["index.html", "manifest.json", "run_results.json", "assets/app.js", "assets/styles/site.css"]
+        files += ["assets/styles/theme.css"]
+        files += ["info_schema/v1/dbt.models.parquet", "private/index/x.parquet"]
+    else:
+        files = ["index.html", "manifest.json", "catalog.json", "run_results.json"]
+    for name in files:
+        (target / name).parent.mkdir(parents=True, exist_ok=True)
+        (target / name).write_text("x")
+    return tmp_path.as_posix()
+
+
+def _docs_operator(operator_class, **kwargs):
+    return operator_class(
+        task_id="fake-task",
+        project_dir="fake-dir",
+        profile_config=profile_config,
+        connection_id="fake-conn",
+        bucket_name="fake-bucket",
+        **kwargs,
+    )
+
+
+def test_dbt_docs_files_to_upload_is_required_files_for_dbt_1(tmp_path):
+    operator = DbtDocsLocalOperator(task_id="fake-task", project_dir="fake-dir", profile_config=profile_config)
+    target_dir = _docs_target_dir(tmp_path, dbt_oss=False) + "/target"
+    assert operator._files_to_upload(target_dir) == ["index.html", "manifest.json", "catalog.json"]
+
+
+def test_dbt_docs_files_to_upload_is_required_files_when_target_is_missing():
+    operator = DbtDocsLocalOperator(task_id="fake-task", project_dir="fake-dir", profile_config=profile_config)
+    assert operator._files_to_upload("fake-dir/target") == ["index.html", "manifest.json", "catalog.json"]
+
+
+def test_dbt_docs_files_to_upload_is_the_site_for_dbt_oss(tmp_path):
+    operator = DbtDocsLocalOperator(task_id="fake-task", project_dir="fake-dir", profile_config=profile_config)
+    target_dir = _docs_target_dir(tmp_path, dbt_oss=True) + "/target"
+    # The site only: not run_results.json nor the private/ state that dbt-oss also writes to target/.
+    assert operator._files_to_upload(target_dir) == [
+        "index.html",
+        "manifest.json",
+        "assets/app.js",
+        "assets/styles/site.css",
+        "assets/styles/theme.css",
+        "info_schema/v1/dbt.models.parquet",
+    ]
+
+
+def test_dbt_docs_files_to_upload_is_sorted_whatever_the_order_of_the_filesystem(tmp_path):
+    operator = DbtDocsLocalOperator(task_id="fake-task", project_dir="fake-dir", profile_config=profile_config)
+    target_dir = _docs_target_dir(tmp_path, dbt_oss=True) + "/target"
+    rglob = Path.rglob
+
+    def reversed_rglob(self, pattern):
+        return iter(sorted(rglob(self, pattern), reverse=True))
+
+    with patch.object(Path, "rglob", reversed_rglob):
+        files = operator._files_to_upload(target_dir)
+
+    assert files == [
+        "index.html",
+        "manifest.json",
+        "assets/app.js",
+        "assets/styles/site.css",
+        "assets/styles/theme.css",
+        "info_schema/v1/dbt.models.parquet",
+    ]
+
+
+def test_dbt_docs_keeps_dbt_1_files_when_catalog_json_is_present(tmp_path):
+    operator = DbtDocsLocalOperator(task_id="fake-task", project_dir="fake-dir", profile_config=profile_config)
+    target_dir = _docs_target_dir(tmp_path, dbt_oss=True) + "/target"
+    (tmp_path / "target" / "catalog.json").write_text("x")
+    assert operator._files_to_upload(target_dir) == ["index.html", "manifest.json", "catalog.json"]
+
+
+def test_dbt_docs_gcs_local_operator_uploads_the_dbt_oss_site(tmp_path):
+    project_dir = _docs_target_dir(tmp_path, dbt_oss=True)
+    mock_gcs = MagicMock()
+    with patch.dict(sys.modules, {"airflow.providers.google.cloud.hooks.gcs": mock_gcs}):
+        operator = _docs_operator(DbtDocsGCSLocalOperator, folder_dir="docs")
+        operator.upload_to_cloud_storage(project_dir)
+
+    calls = mock_gcs.GCSHook.return_value.upload.call_args_list
+    # GCSHook.upload would send application/octet-stream for all of them without a mime_type.
+    assert [(c.kwargs["object_name"], c.kwargs["mime_type"]) for c in calls] == [
+        ("docs/index.html", "text/html"),
+        ("docs/manifest.json", "application/json"),
+        ("docs/assets/app.js", mimetypes.guess_type("app.js")[0]),
+        ("docs/assets/styles/site.css", "text/css"),
+        ("docs/assets/styles/theme.css", "text/css"),
+        ("docs/info_schema/v1/dbt.models.parquet", PARQUET_CONTENT_TYPE),
+    ]
+
+
+def test_dbt_docs_gcs_local_operator_sets_no_mime_type_for_dbt_1(tmp_path):
+    project_dir = _docs_target_dir(tmp_path, dbt_oss=False)
+    mock_gcs = MagicMock()
+    with patch.dict(sys.modules, {"airflow.providers.google.cloud.hooks.gcs": mock_gcs}):
+        operator = _docs_operator(DbtDocsGCSLocalOperator)
+        operator.upload_to_cloud_storage(project_dir)
+
+    calls = mock_gcs.GCSHook.return_value.upload.call_args_list
+    assert [c.kwargs["object_name"] for c in calls] == ["index.html", "manifest.json", "catalog.json"]
+    assert all("mime_type" not in c.kwargs for c in calls)
+
+
+def test_dbt_docs_s3_local_operator_uploads_dbt_1_files_as_html(tmp_path):
+    project_dir = _docs_target_dir(tmp_path, dbt_oss=False)
+    mock_s3 = MagicMock()
+    with patch.dict(sys.modules, {"airflow.providers.amazon.aws.hooks.s3": mock_s3}):
+        operator = _docs_operator(DbtDocsS3LocalOperator)
+        operator.upload_to_cloud_storage(project_dir)
+
+    mock_s3.S3Hook.assert_called_once_with("fake-conn", extra_args={"ContentType": "text/html"})
+    keys = [c.kwargs["key"] for c in mock_s3.S3Hook.return_value.load_file.call_args_list]
+    assert keys == ["index.html", "manifest.json", "catalog.json"]
+
+
+def test_dbt_docs_s3_local_operator_uploads_the_dbt_oss_site_with_content_types(tmp_path):
+    project_dir = _docs_target_dir(tmp_path, dbt_oss=True)
+    uploads = []
+
+    def make_hook(connection_id, extra_args):
+        hook = MagicMock()
+        hook.load_file.side_effect = lambda **kwargs: uploads.append((kwargs["key"], extra_args["ContentType"]))
+        return hook
+
+    mock_s3 = MagicMock()
+    mock_s3.S3Hook.side_effect = make_hook
+    with patch.dict(sys.modules, {"airflow.providers.amazon.aws.hooks.s3": mock_s3}):
+        operator = _docs_operator(DbtDocsS3LocalOperator, folder_dir="docs")
+        operator.upload_to_cloud_storage(project_dir)
+
+    assert uploads == [
+        ("docs/index.html", "text/html"),
+        ("docs/manifest.json", "application/json"),
+        ("docs/assets/app.js", mimetypes.guess_type("app.js")[0]),
+        ("docs/assets/styles/site.css", "text/css"),
+        ("docs/assets/styles/theme.css", "text/css"),
+        ("docs/info_schema/v1/dbt.models.parquet", PARQUET_CONTENT_TYPE),
+    ]
+    # One hook per content type, not one per file: six files, one of the five types is shared by two of them.
+    assert mock_s3.S3Hook.call_count == 5
+
+
+def test_dbt_docs_azure_local_operator_uploads_the_dbt_oss_site_with_content_types(tmp_path):
+    project_dir = _docs_target_dir(tmp_path, dbt_oss=True)
+    mock_wasb = MagicMock()
+    mock_blob = MagicMock()
+    mock_blob.ContentSettings.side_effect = lambda content_type: content_type
+    modules = {
+        "airflow.providers.microsoft.azure.hooks.wasb": mock_wasb,
+        "azure.storage.blob": mock_blob,
+    }
+    with patch.dict(sys.modules, modules):
+        operator = _docs_operator(DbtDocsAzureStorageLocalOperator)
+        operator.upload_to_cloud_storage(project_dir)
+
+    calls = mock_wasb.WasbHook.return_value.load_file.call_args_list
+    assert [(c.kwargs["blob_name"], c.kwargs["content_settings"]) for c in calls] == [
+        ("index.html", "text/html"),
+        ("manifest.json", "application/json"),
+        ("assets/app.js", mimetypes.guess_type("app.js")[0]),
+        ("assets/styles/site.css", "text/css"),
+        ("assets/styles/theme.css", "text/css"),
+        ("info_schema/v1/dbt.models.parquet", PARQUET_CONTENT_TYPE),
+    ]
+
+
+def test_dbt_docs_azure_local_operator_sets_no_content_settings_for_dbt_1(tmp_path):
+    project_dir = _docs_target_dir(tmp_path, dbt_oss=False)
+    mock_wasb = MagicMock()
+    with patch.dict(sys.modules, {"airflow.providers.microsoft.azure.hooks.wasb": mock_wasb}):
+        operator = _docs_operator(DbtDocsAzureStorageLocalOperator)
+        operator.upload_to_cloud_storage(project_dir)
+
+    calls = mock_wasb.WasbHook.return_value.load_file.call_args_list
+    assert [c.kwargs["blob_name"] for c in calls] == ["index.html", "manifest.json", "catalog.json"]
+    assert all("content_settings" not in c.kwargs for c in calls)
 
 
 @patch("cosmos.hooks.subprocess.FullOutputSubprocessHook.send_sigint")
@@ -2407,6 +2650,195 @@ def test_test_clone_project(create_symlinks_mock, copy_dbt_packages_mock, caplog
     assert "Completed copying dbt packages to temporary folder." in caplog.text
 
 
+@pytest.mark.parametrize(
+    "invocation_mode, runner_attr, failed_result, expected_exception, expected_message",
+    [
+        (
+            InvocationMode.SUBPROCESS,
+            "run_subprocess",
+            FullOutputSubprocessResult(exit_code=2, output="error", full_output=["error"]),
+            AirflowException,
+            r"^dbt deps failed with exit code 2, so the dbt command was not run\.$",
+        ),
+        (
+            InvocationMode.DBT_RUNNER,
+            "run_dbt_runner",
+            MagicMock(success=False, exception=OSError("Cannot call rmtree on a symbolic link")),
+            CosmosDbtRunError,
+            r"^dbt deps failed, so the dbt command was not run: Cannot call rmtree on a symbolic link$",
+        ),
+    ],
+)
+def test_install_dependencies_raises_when_dbt_deps_fails(
+    invocation_mode, runner_attr, failed_result, expected_exception, expected_message, tmp_path
+):
+    """A failed ``dbt deps`` must fail the task instead of letting the main command run with stale packages."""
+    operator = ConcreteDbtLocalBaseOperator(
+        profile_config=profile_config, task_id="my-task", project_dir=DBT_PROJ_DIR, invocation_mode=invocation_mode
+    )
+    with patch.object(DbtLocalBaseOperator, runner_attr, return_value=failed_result) as runner_mock:
+        with pytest.raises(expected_exception, match=expected_message):
+            operator._install_dependencies(tmp_path, [], {})
+    assert runner_mock.call_args.kwargs["command"][1] == "deps"
+
+
+def test_install_dependencies_adds_dbt_failure_details_to_the_error(tmp_path):
+    operator = ConcreteDbtLocalBaseOperator(
+        profile_config=profile_config,
+        task_id="my-task",
+        project_dir=DBT_PROJ_DIR,
+        invocation_mode=InvocationMode.SUBPROCESS,
+    )
+    output = ["[error] [PackageError (dbt1301)]: could not resolve package dbt_utils"]
+    failed_result = FullOutputSubprocessResult(exit_code=1, output=output[0], full_output=output)
+    with patch.object(DbtLocalBaseOperator, "run_subprocess", return_value=failed_result):
+        with pytest.raises(AirflowException) as exc_info:
+            operator._install_dependencies(tmp_path, [], {})
+    assert str(exc_info.value) == (
+        "dbt deps failed with exit code 1, so the dbt command was not run. Details:\n"
+        "PackageError (dbt1301): could not resolve package dbt_utils"
+    )
+
+
+def test_install_dependencies_fails_instead_of_skipping_on_skip_exit_code(tmp_path):
+    """``skip_exit_code`` is meant for the dbt command, so a ``dbt deps`` exiting with it still fails the task."""
+    operator = ConcreteDbtLocalBaseOperator(
+        profile_config=profile_config,
+        task_id="my-task",
+        project_dir=DBT_PROJ_DIR,
+        invocation_mode=InvocationMode.SUBPROCESS,
+        skip_exit_code=1,
+    )
+    failed_result = FullOutputSubprocessResult(exit_code=1, output="error", full_output=["error"])
+    with patch.object(DbtLocalBaseOperator, "run_subprocess", return_value=failed_result):
+        with pytest.raises(AirflowException, match="dbt deps failed with exit code 1") as exc_info:
+            operator._install_dependencies(tmp_path, [], {})
+    assert not isinstance(exc_info.value, AirflowSkipException)
+
+
+def test_install_dependencies_raises_when_dbt_runner_deps_fails_without_exception(tmp_path):
+    operator = ConcreteDbtLocalBaseOperator(
+        profile_config=profile_config,
+        task_id="my-task",
+        project_dir=DBT_PROJ_DIR,
+        invocation_mode=InvocationMode.DBT_RUNNER,
+    )
+    with patch.object(DbtLocalBaseOperator, "run_dbt_runner", return_value=MagicMock(success=False, exception=None)):
+        with pytest.raises(CosmosDbtRunError, match=r"^dbt deps failed, so the dbt command was not run\.$"):
+            operator._install_dependencies(tmp_path, [], {})
+
+
+def test_install_dependencies_succeeds_when_dbt_deps_succeeds(tmp_path):
+    operator = ConcreteDbtLocalBaseOperator(
+        profile_config=profile_config,
+        task_id="my-task",
+        project_dir=DBT_PROJ_DIR,
+        invocation_mode=InvocationMode.SUBPROCESS,
+    )
+    ok_result = FullOutputSubprocessResult(exit_code=0, output="", full_output=[])
+    with patch.object(DbtLocalBaseOperator, "run_subprocess", return_value=ok_result) as runner_mock:
+        operator._install_dependencies(tmp_path, [], {})
+    runner_mock.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "invocation_mode, runner_attr, failed_deps_result, expected_exception",
+    [
+        (
+            InvocationMode.SUBPROCESS,
+            "run_subprocess",
+            FullOutputSubprocessResult(exit_code=2, output="error", full_output=["error"]),
+            AirflowException,
+        ),
+        (
+            InvocationMode.DBT_RUNNER,
+            "run_dbt_runner",
+            MagicMock(success=False, exception=OSError("Cannot call rmtree on a symbolic link")),
+            CosmosDbtRunError,
+        ),
+    ],
+)
+@patch("cosmos.config.ProfileConfig.ensure_profile")
+def test_run_command_does_not_run_dbt_command_after_dbt_deps_fails(
+    mock_ensure_profile, invocation_mode, runner_attr, failed_deps_result, expected_exception, tmp_path
+):
+    project_dir = tmp_path / "project"
+    project_dir.mkdir()
+    (project_dir / "packages.yml").write_text("packages:\n  - package: dbt-labs/dbt_utils\n    version: 1.1.1\n")
+    (project_dir / "dbt_project.yml").write_text("name: project\n")
+    mock_ensure_profile.return_value.__enter__.return_value = (Path("/path/to/profile"), {})
+    operator = ConcreteDbtLocalBaseOperator(
+        profile_config=profile_config,
+        task_id="my-task",
+        project_dir=project_dir,
+        install_deps=True,
+        emit_datasets=False,
+        invocation_mode=invocation_mode,
+    )
+    invoked_commands = []
+
+    def fake_runner(command, env, cwd, **kwargs):
+        invoked_commands.append(command[1])
+        return failed_deps_result
+
+    with (
+        patch.object(DbtLocalBaseOperator, runner_attr, side_effect=fake_runner),
+        patch.object(DbtLocalBaseOperator, "_handle_post_execution") as post_execution_mock,
+        pytest.raises(expected_exception, match="dbt deps failed"),
+    ):
+        operator.run_command(
+            cmd=["dbt", "run"],
+            env={},
+            context={"run_id": "test_run_id", "task_instance": MagicMock()},
+        )
+
+    assert invoked_commands == ["deps"]
+    post_execution_mock.assert_not_called()
+
+
+@patch("cosmos.config.ProfileConfig.ensure_profile")
+def test_run_command_resolves_packages_path_with_operator_env(mock_ensure_profile, tmp_path, monkeypatch):
+    """The temp project must not contain a symlink to the packages folder that ``dbt deps`` will recreate,
+    when ``packages-install-path`` depends on a variable that is only set in the operator ``env``."""
+    monkeypatch.delenv("dbt_packages_suffix", raising=False)
+    project_dir = tmp_path / "project"
+    (project_dir / "dbt_packages_RB").mkdir(parents=True)
+    (project_dir / "packages.yml").write_text("packages:\n  - package: dbt-labs/dbt_utils\n    version: 1.1.1\n")
+    (project_dir / "dbt_project.yml").write_text(
+        "name: project\n"
+        'packages-install-path: \'dbt_packages{{ "_" + env_var("dbt_packages_suffix","") '
+        'if env_var("dbt_packages_suffix","")!="" }}\'\n'
+    )
+    mock_ensure_profile.return_value.__enter__.return_value = (Path("/path/to/profile"), {})
+    operator = ConcreteDbtLocalBaseOperator(
+        profile_config=profile_config,
+        task_id="my-task",
+        project_dir=project_dir,
+        install_deps=True,
+        emit_datasets=False,
+        invocation_mode=InvocationMode.SUBPROCESS,
+    )
+    packages_folder_was_symlinked = []
+
+    def fake_run_subprocess(command, env, cwd, **kwargs):
+        if command[1] == "deps":
+            packages_folder_was_symlinked.append(os.path.lexists(Path(cwd) / "dbt_packages_RB"))
+        return FullOutputSubprocessResult(exit_code=0, output="", full_output=[])
+
+    with (
+        patch.object(DbtLocalBaseOperator, "run_subprocess", side_effect=fake_run_subprocess),
+        patch.object(DbtLocalBaseOperator, "_handle_post_execution"),
+        patch.object(DbtLocalBaseOperator, "calculate_openlineage_events_completes", return_value=False),
+    ):
+        operator.run_command(
+            cmd=["dbt", "run"],
+            env={"dbt_packages_suffix": "RB"},
+            context={"run_id": "test_run_id", "task_instance": MagicMock()},
+        )
+
+    assert packages_folder_was_symlinked == [False]
+
+
 @patch("cosmos.operators.local.AbstractDbtLocalBase.store_freshness_json")
 @patch("cosmos.operators.local.AbstractDbtLocalBase.store_compiled_sql")
 @patch("cosmos.operators.local.AbstractDbtLocalBase._override_rtif")
@@ -2517,18 +2949,24 @@ def test_delete_sql_files_directory_not_exists(mock_object_storage_path, mock_co
     mock_path.rmdir.assert_not_called()
 
 
-@pytest.mark.integration
-def test_generate_dbt_flags_appends_no_static_parser(tmp_path):
+@pytest.mark.parametrize(
+    "is_dbt_v2, expect_flag",
+    [
+        pytest.param(False, True, marks=pytest.mark.integration, id="dbt-core"),
+        # dbt 2 has no static parser: it warns about the flag on every command and ``--warn-error`` fails on the warning
+        pytest.param(True, False, id="dbt-v2"),
+    ],
+)
+def test_generate_dbt_flags_no_static_parser(is_dbt_v2, expect_flag, tmp_path):
     operator = ConcreteDbtLocalBaseOperator(
         profile_config=profile_config,
         task_id="test-task",
         project_dir=tmp_path,
     )
     operator.invocation_mode = InvocationMode.DBT_RUNNER
-    tmp_project_dir = str(tmp_path)
-    profile_path = tmp_path / "profiles.yml"
-    flags = operator._generate_dbt_flags(tmp_project_dir, profile_path)
-    assert "--no-static-parser" in flags
+    with patch("cosmos.dbt.runner.is_dbt_v2", return_value=is_dbt_v2):
+        flags = operator._generate_dbt_flags(str(tmp_path), tmp_path / "profiles.yml")
+    assert ("--no-static-parser" in flags) is expect_flag
 
 
 def test_generate_dbt_flags_does_not_append_no_static_parser_in_subprocess(tmp_path):
@@ -3564,3 +4002,143 @@ def test_run_command_does_not_diagnose_the_source_freshness_check(
         )
 
     mock_diagnose.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "conn_id_template",
+    ["{{ params.conn_id }}", "{% if params.conn_id %}{{ params.conn_id }}{% endif %}"],
+)
+def test_render_template_fields_renders_templated_conn_id_on_a_copy(conn_id_template):
+    templated_profile_config = ProfileConfig(
+        profile_name="default",
+        target_name="dev",
+        profile_mapping=PostgresUserPasswordProfileMapping(
+            conn_id=conn_id_template,
+            profile_args={"schema": "public"},
+        ),
+    )
+    operator = DbtRunLocalOperator(
+        task_id="run",
+        project_dir="my/dir",
+        profile_config=templated_profile_config,
+    )
+
+    operator.render_template_fields({"params": {"conn_id": "rendered_conn"}})
+
+    assert operator.profile_config.profile_mapping.conn_id == "rendered_conn"
+    assert templated_profile_config.profile_mapping.conn_id == conn_id_template
+
+
+def test_render_template_fields_twice_keeps_the_rendered_conn_id():
+    operator = DbtRunLocalOperator(
+        task_id="run",
+        project_dir="my/dir",
+        profile_config=ProfileConfig(
+            profile_name="default",
+            target_name="dev",
+            profile_mapping=PostgresUserPasswordProfileMapping(
+                conn_id="{{ params.conn_id }}",
+                profile_args={"schema": "public"},
+            ),
+        ),
+    )
+    context = {"params": {"conn_id": "rendered_conn"}}
+
+    operator.render_template_fields(context)
+    operator.render_template_fields(context)
+
+    assert operator.profile_config.profile_mapping.conn_id == "rendered_conn"
+
+
+@pytest.mark.parametrize("params", [{}, {"conn_id": " "}])
+def test_render_template_fields_rejects_a_conn_id_that_renders_empty(params):
+    operator = DbtRunLocalOperator(
+        task_id="run",
+        project_dir="my/dir",
+        profile_config=ProfileConfig(
+            profile_name="default",
+            target_name="dev",
+            profile_mapping=PostgresUserPasswordProfileMapping(
+                conn_id="{{ params.conn_id }}",
+                profile_args={"schema": "public"},
+            ),
+        ),
+    )
+
+    with pytest.raises(CosmosValueError, match="rendered to an empty string in task 'run'"):
+        operator.render_template_fields({"params": params})
+
+
+def test_render_template_fields_applies_the_dag_template_undefined():
+    with DAG("test-strict-conn-id", start_date=datetime(2024, 1, 1), template_undefined=jinja2.StrictUndefined):
+        operator = DbtRunLocalOperator(
+            task_id="run",
+            project_dir="my/dir",
+            profile_config=ProfileConfig(
+                profile_name="default",
+                target_name="dev",
+                profile_mapping=PostgresUserPasswordProfileMapping(
+                    conn_id="{{ params.conn_id }}",
+                    profile_args={"schema": "public"},
+                ),
+            ),
+        )
+
+    with pytest.raises(jinja2.UndefinedError):
+        operator.render_template_fields({"params": {}})
+
+
+def test_render_template_fields_without_profile_config():
+    sensor = DbtConsumerWatcherSensor(task_id="model_run", project_dir="my/dir", profile_config=None)
+
+    sensor.render_template_fields({"params": {}})
+
+    assert sensor.profile_config is None
+
+
+@pytest.mark.parametrize("conn_id", ["123", "1e3", "000"])
+def test_render_template_fields_keeps_conn_id_a_string_with_native_rendering(conn_id):
+    with DAG("test-native-conn-id", start_date=datetime(2024, 1, 1), render_template_as_native_obj=True):
+        operator = DbtRunLocalOperator(
+            task_id="run",
+            project_dir="my/dir",
+            profile_config=ProfileConfig(
+                profile_name="default",
+                target_name="dev",
+                profile_mapping=PostgresUserPasswordProfileMapping(
+                    conn_id="{{ params.conn_id }}",
+                    profile_args={"schema": "public"},
+                ),
+            ),
+        )
+
+    operator.render_template_fields({"params": {"conn_id": conn_id}})
+
+    assert operator.profile_config.profile_mapping.conn_id == conn_id
+
+
+def test_mapped_task_renders_templated_conn_id():
+    with DAG("test-mapped-conn-id", start_date=datetime(2024, 1, 1), params={"conn_id": "rendered_conn"}) as dag:
+        mapped_operator = DbtRunLocalOperator.partial(
+            task_id="run",
+            project_dir="my/dir",
+            profile_config=ProfileConfig(
+                profile_name="default",
+                target_name="dev",
+                profile_mapping=PostgresUserPasswordProfileMapping(
+                    conn_id="{{ params.conn_id }}",
+                    profile_args={"schema": "public"},
+                ),
+            ),
+        ).expand(select=["model_a", "model_b"])
+    context = {
+        "ti": MagicMock(map_index=1),
+        "dag": dag,
+        "dag_run": MagicMock(conf={}),
+        "params": dag.params,
+        "run_id": "manual__test",
+    }
+
+    mapped_operator.render_template_fields(context)
+
+    assert context["task"].profile_config.profile_mapping.conn_id == "rendered_conn"

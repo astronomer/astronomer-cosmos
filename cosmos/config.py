@@ -26,6 +26,7 @@ from cosmos.constants import (
     FILE_SCHEME_AIRFLOW_DEFAULT_CONN_ID_MAP,
     DbtResourceType,
     ExecutionMode,
+    FolderTaskGroupCycleBehavior,
     InvocationMode,
     LoadMode,
     SeedRenderingBehavior,
@@ -75,6 +76,7 @@ class RenderConfig:
     :param dbt_ls_path: Configures the location of an output of ``dbt ls``. Required when using ``load_method=LoadMode.DBT_LS_FILE``.
     :param enable_mock_profile: Allows to enable/disable mocking profile. Enabled by default. Mock profiles are useful for parsing Cosmos DAGs in the CI, but should be disabled to benefit from partial parsing (since Cosmos 1.4).
     :param group_nodes_by_folder: When enabled, groups nodes by folder structure, creating a ``TaskGroup`` per resource type and folder. Disabled by default.
+    :param folder_task_group_cycle_behavior: Determines what happens when ``group_nodes_by_folder`` creates folder ``TaskGroup`` objects that depend on each other in a cycle (WARN, MERGE, RAISE). Defaults to "WARN", which only logs on Airflow 3.3.1 and later. MERGE moves the models of the cyclic folders into their closest shared parent folder, which changes their task ids. MERGE and RAISE apply on every Airflow version.
     :param source_rendering_behavior: Determines how source nodes are rendered when using cosmos default source node rendering (ALL, NONE, WITH_TESTS_OR_FRESHNESS). Defaults to "NONE" (since Cosmos 1.6).
     :param source_pruning: Determines if source nodes without a corresponding downstream task should be removed or not. Default is False
     :param seed_rendering_behavior: Determines how seed nodes are rendered and run (ALWAYS, WHEN_SEED_CHANGES, RENDER_ONLY, NONE). Defaults to "ALWAYS", preserving the original Cosmos behaviour of always rendering and running seeds. WHEN_SEED_CHANGES is only supported for ExecutionMode.LOCAL, ExecutionMode.VIRTUALENV and ExecutionMode.AIRFLOW_ASYNC, and is incompatible with TestBehavior.BUILD. Under ExecutionMode.WATCHER, only ALWAYS is meaningful: a single dbt build runs seeds regardless of this setting.
@@ -104,6 +106,7 @@ class RenderConfig:
     project_path: Path | None = field(init=False)
     enable_mock_profile: bool = True
     group_nodes_by_folder: bool = False
+    folder_task_group_cycle_behavior: FolderTaskGroupCycleBehavior = FolderTaskGroupCycleBehavior.WARN
     source_rendering_behavior: SourceRenderingBehavior = SourceRenderingBehavior.NONE
     source_pruning: bool = False
     seed_rendering_behavior: SeedRenderingBehavior = SeedRenderingBehavior.ALWAYS
@@ -116,6 +119,13 @@ class RenderConfig:
     ephemeral_models_as_empty_operator: bool = True
 
     def __post_init__(self, dbt_project_path: str | Path | None) -> None:
+        try:
+            self.folder_task_group_cycle_behavior = FolderTaskGroupCycleBehavior(self.folder_task_group_cycle_behavior)
+        except ValueError as exc:
+            raise CosmosValueError(
+                f"Invalid folder_task_group_cycle_behavior {self.folder_task_group_cycle_behavior!r}. "
+                f"Use one of {[behavior.name for behavior in FolderTaskGroupCycleBehavior]}."
+            ) from exc
         if self.env_vars:
             warnings.warn(
                 "RenderConfig.env_vars is deprecated since Cosmos 1.3 and will be removed in Cosmos 2.0. Use ProjectConfig.env_vars instead.",

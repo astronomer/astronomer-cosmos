@@ -18,6 +18,7 @@ Features
 
 Bug Fixes
 
+* Preserve explicit false and zero values from Airflow connection extras in generated dbt profiles.
 * Cosmos now resolves ``env_var()`` in the ``packages-install-path`` of ``dbt_project.yml`` with ``ProjectConfig.env_vars`` and the operator ``env`` before the worker environment, as dbt does. Previously a path that depended on a variable set only there was resolved to the wrong folder, so Cosmos symlinked the real packages folder into the temporary project and ``dbt deps`` failed with ``Cannot call rmtree on a symbolic link``. See #3172.
 
 1.16.1 (Unreleased)

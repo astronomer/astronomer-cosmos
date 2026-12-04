@@ -10,6 +10,7 @@ import os
 import platform
 import time
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 from warnings import warn
 
@@ -302,6 +303,56 @@ def override_configuration(
             operator_args["install_deps"] = project_config.install_dbt_deps
         if "copy_dbt_packages" not in operator_args:
             operator_args["copy_dbt_packages"] = project_config.copy_dbt_packages
+
+
+def load_dbt_graph(
+    project_config: ProjectConfig,
+    render_config: RenderConfig | None = None,
+    execution_config: ExecutionConfig | None = None,
+    profile_config: ProfileConfig | None = None,
+    dbt_vars: dict[str, str] | None = None,
+    cache_dir: Path | None = None,
+    cache_identifier: str = "",
+) -> DbtGraph:
+    """
+    Load and filter a dbt project's node graph the same way :class:`DbtToAirflowConverter` does internally,
+    without building any Airflow tasks. Useful for callers that render a dbt project to something other than
+    an Airflow DAG/TaskGroup -- they still get Cosmos's own project parsing, dbt selector handling, and
+    (optionally, via ``cache_dir``/``cache_identifier``) its dbt ls caching, instead of having to reimplement it.
+
+    :param project_config: The dbt project configuration
+    :param render_config: Configuration related to how to filter/select the dbt project's nodes
+    :param execution_config: Only consulted here to resolve ``ExecutionConfig.dbt_project_path``/
+        ``install_dbt_deps`` overrides via :func:`override_configuration`; no dbt task is executed
+    :param profile_config: Optional dbt profile configuration, only required when ``render_config.load_method``
+        resolves to ``LoadMode.DBT_LS``
+    :param dbt_vars: dbt ``--vars`` to pass through to the loader; falls back to ``project_config.dbt_vars``
+    :param cache_dir: Enables Cosmos's dbt ls cache when set, same as ``DbtToAirflowConverter``'s ``cache_dir``
+    :param cache_identifier: Required alongside ``cache_dir`` to enable caching
+    """
+    render_config = copy.deepcopy(render_config) if render_config is not None else RenderConfig()
+    execution_config = copy.deepcopy(execution_config) if execution_config is not None else ExecutionConfig()
+    operator_args: dict[str, Any] = {}
+
+    project_config.validate_project()
+    if project_config.dbt_project_path and (render_config.project_path or execution_config.project_path):
+        raise CosmosValueError(
+            "ProjectConfig.dbt_project_path is mutually exclusive with RenderConfig.dbt_project_path and "
+            "ExecutionConfig.dbt_project_path."
+        )
+    override_configuration(project_config, render_config, execution_config, operator_args)
+
+    dbt_graph = DbtGraph(
+        project=project_config,
+        render_config=render_config,
+        execution_config=execution_config,
+        profile_config=profile_config,
+        cache_dir=cache_dir,
+        cache_identifier=cache_identifier,
+        dbt_vars=dbt_vars or project_config.dbt_vars,
+    )
+    dbt_graph.load(method=render_config.load_method, execution_mode=execution_config.execution_mode)
+    return dbt_graph
 
 
 class DbtToAirflowConverter:

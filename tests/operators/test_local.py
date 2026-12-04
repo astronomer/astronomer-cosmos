@@ -11,9 +11,11 @@ import threading
 import zlib
 from importlib.metadata import PackageNotFoundError
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import ANY, MagicMock, PropertyMock, call, mock_open, patch
 from urllib.parse import urlparse
 
+import attrs
 import jinja2
 import pytest
 from airflow import DAG
@@ -1234,7 +1236,7 @@ def test_run_operator_emits_events_without_openlineage_events_completes(caplog):
 @patch("cosmos.dataset.AIRFLOW_VERSION", new=version.Version("3.0.0"))
 @patch("cosmos.dataset.settings")
 def test_get_datasets_warns_uri_migration_once(mock_settings, caplog):
-    """get_datasets emits the Airflow 3 URI migration warning once, not once per dataset (#2778)."""
+    """get_datasets creates each Asset once, and emits the Airflow 3 URI migration warning once (#2778)."""
     mock_settings.use_dataset_airflow3_uri_standard = False
 
     class MockOutput:
@@ -1243,7 +1245,12 @@ def test_get_datasets_warns_uri_migration_once(mock_settings, caplog):
             self.name = name
 
     class MockEvent:
-        outputs = [MockOutput("db.public.t1"), MockOutput("db.public.t2"), MockOutput("db.public.t3")]
+        outputs = [
+            MockOutput("db.public.t1"),
+            MockOutput("db.public.t2"),
+            MockOutput("db.public.t3"),
+            MockOutput("db.public.t1"),
+        ]
 
     dbt_base_operator = ConcreteDbtLocalBaseOperator(
         profile_config=profile_config,
@@ -1515,24 +1522,245 @@ def test_operator_execute_without_flags(mock_build_and_run_cmd, operator_class):
     mock_build_and_run_cmd.assert_called_once_with(context={}, cmd_flags=[])
 
 
-@patch("cosmos.operators.local.DbtLocalBaseOperator._get_dbt_local_artifact_processor")
-def test_calculate_openlineage_events_completes_openlineage_errors(mock_get_processor, caplog):
-    instance = mock_get_processor.return_value.return_value
-    instance.parse = MagicMock(side_effect=KeyError)
-    caplog.set_level(logging.DEBUG)
-    dbt_base_operator = ConcreteDbtLocalBaseOperator(
+class _OLEvent:
+    """Minimal stand-in for an OpenLineage ``RunEvent``."""
+
+    def __init__(self, inputs=(), outputs=(), run_facets=None, job_facets=None):
+        self.inputs = list(inputs)
+        self.outputs = list(outputs)
+        self.run = SimpleNamespace(facets=run_facets or {})
+        self.job = SimpleNamespace(facets=job_facets or {})
+
+
+def _make_local_operator(**kwargs):
+    return ConcreteDbtLocalBaseOperator(
         profile_config=profile_config,
         task_id="my-task",
         project_dir=DBT_PROJ_DIR,
         should_store_compiled_sql=False,
+        **kwargs,
     )
 
-    dbt_base_operator.calculate_openlineage_events_completes(
-        env={}, project_dir=DBT_PROJ_DIR, dbt_command_line=dbt_base_operator.base_cmd + dbt_base_operator.dbt_cmd_flags
+
+@pytest.mark.parametrize(
+    "parsed, expected",
+    [
+        pytest.param(
+            SimpleNamespace(completes=["complete"], fails=["fail"], aborts=["abort"]),
+            ["complete", "fail", "abort"],
+            id="completes_fails_and_aborts",
+        ),
+        pytest.param(SimpleNamespace(completes=["complete"]), ["complete"], id="older_library_without_fails_or_aborts"),
+        pytest.param(
+            SimpleNamespace(completes=["complete"], fails=None, aborts=["abort"]),
+            ["complete", "abort"],
+            id="fails_is_none",
+        ),
+        pytest.param(SimpleNamespace(completes=[], fails=[], aborts=[]), [], id="no_events"),
+    ],
+)
+@patch("cosmos.operators.local.DbtLocalBaseOperator._get_dbt_local_artifact_processor")
+def test_calculate_openlineage_events_completes_stores_all_events(mock_get_processor, parsed, expected):
+    """COMPLETE, FAIL (failed tests) and ABORT (skipped tests) events are all stored, whatever the library version."""
+    mock_get_processor.return_value.return_value.parse.return_value = parsed
+    operator = _make_local_operator()
+
+    assert operator.calculate_openlineage_events_completes(env={}, project_dir=DBT_PROJ_DIR) is True
+
+    assert operator.openlineage_events_completes == expected
+
+
+@pytest.mark.parametrize(
+    "failure, expected_level",
+    [
+        pytest.param("loading", logging.WARNING, id="unexpected_error_loading_the_processor"),
+        pytest.param("construction", logging.WARNING, id="unexpected_error_building_the_processor"),
+        pytest.param("parse", logging.WARNING, id="unexpected_error_parsing"),
+        pytest.param("parse_result_without_completes", logging.WARNING, id="unexpected_parse_result"),
+        pytest.param("profiles_dir", logging.WARNING, id="unexpected_error_adding_the_profiles_dir"),
+        pytest.param("expected_error", logging.DEBUG, id="expected_error"),
+    ],
+)
+@patch("cosmos.operators.local.DbtLocalBaseOperator._get_dbt_local_artifact_processor")
+def test_calculate_openlineage_events_completes_never_raises(
+    mock_get_processor, failure, expected_level, caplog, monkeypatch
+):
+    """Any error while extracting lineage is logged, drops the stored events and restores the env: the task goes on."""
+    processor_class = mock_get_processor.return_value
+    if failure == "loading":
+        mock_get_processor.side_effect = RuntimeError("boom")
+    elif failure == "construction":
+        processor_class.side_effect = RuntimeError("boom")
+    elif failure == "parse":
+        processor_class.return_value.parse.side_effect = RuntimeError("boom")
+    elif failure == "parse_result_without_completes":
+        processor_class.return_value.parse.return_value = SimpleNamespace()
+    elif failure == "profiles_dir":
+        monkeypatch.setattr("cosmos.dbt.runner.is_dbt_v2", lambda: True)
+        monkeypatch.setattr(
+            DbtLocalBaseOperator, "_openlineage_requires_profiles_dir_in_run_results", staticmethod(lambda: True)
+        )
+        monkeypatch.setattr(
+            DbtLocalBaseOperator,
+            "_add_missing_profiles_dir_to_run_results",
+            staticmethod(MagicMock(side_effect=OSError("boom"))),
+        )
+    else:  # e.g. a command that doesn't produce the artifacts the processor needs
+        processor_class.return_value.parse.side_effect = KeyError("boom")
+    monkeypatch.delenv("COSMOS_TEST_OL_ENV", raising=False)
+    operator = _make_local_operator()
+    operator.openlineage_events_completes = [_OLEvent()]  # stale events of a previous run
+    caplog.set_level(logging.DEBUG)
+
+    result = operator.calculate_openlineage_events_completes(env={"COSMOS_TEST_OL_ENV": "x"}, project_dir=DBT_PROJ_DIR)
+
+    assert result is True
+    assert operator.openlineage_events_completes == []
+    assert "COSMOS_TEST_OL_ENV" not in os.environ
+    [record] = [r for r in caplog.records if r.getMessage() == "Unable to parse OpenLineage events"]
+    assert record.levelno == expected_level
+    assert record.exc_info is not None
+
+
+@patch("cosmos.operators.local.DbtLocalBaseOperator._get_dbt_local_artifact_processor")
+def test_calculate_openlineage_events_completes_sets_env_only_while_parsing(mock_get_processor, monkeypatch):
+    """The processor reads the dbt env vars from ``os.environ`` when built and when parsing; they're removed after."""
+    monkeypatch.delenv("COSMOS_TEST_OL_ENV", raising=False)
+    seen = []
+
+    def build_processor(**kwargs):
+        seen.append(os.environ.get("COSMOS_TEST_OL_ENV"))
+        processor = MagicMock()
+        processor.parse.side_effect = lambda: seen.append(os.environ.get("COSMOS_TEST_OL_ENV")) or SimpleNamespace(
+            completes=[]
+        )
+        return processor
+
+    mock_get_processor.return_value.side_effect = build_processor
+
+    _make_local_operator().calculate_openlineage_events_completes(
+        env={"COSMOS_TEST_OL_ENV": "value"}, project_dir=DBT_PROJ_DIR
     )
 
-    assert instance.parse.called
-    assert "Unable to parse OpenLineage events" in caplog.text
+    assert seen == ["value", "value"]
+    assert "COSMOS_TEST_OL_ENV" not in os.environ
+
+
+@pytest.mark.parametrize("stored_on", ["operator", "task_instance"])
+def test_get_openlineage_facets_on_complete_merges_all_stored_events(stored_on):
+    """Each dataset is reported once with the facets of all events (e.g. a model and its failed tests)."""
+    from openlineage.client.event_v2 import InputDataset, OutputDataset
+    from openlineage.client.facet_v2 import data_quality_assertions_dataset
+
+    namespace = "postgres://host:5432"
+    assertions = data_quality_assertions_dataset.DataQualityAssertionsDatasetFacet(
+        assertions=[data_quality_assertions_dataset.Assertion(assertion="not_null", success=False)]
+    )
+    source = InputDataset(namespace=namespace, name="db.public.source")
+    model = OutputDataset(namespace=namespace, name="db.public.model")
+    tested_model = InputDataset(
+        namespace=namespace, name="db.public.model", facets={"dataQualityAssertions": assertions}
+    )
+    events = [
+        _OLEvent(inputs=[source], outputs=[model], run_facets={"run": 1}, job_facets={"job": 1}),  # the model
+        _OLEvent(inputs=[source], outputs=[model]),  # e.g. a snapshot of it
+        _OLEvent(inputs=[tested_model], run_facets={"test_run": 2}, job_facets={"test_job": 2}),  # its failed tests
+    ]
+    operator = _make_local_operator()
+    task_instance = SimpleNamespace()
+    if stored_on == "operator":
+        operator.openlineage_events_completes = events
+    else:  # Airflow 2 stores the events on the task instance
+        delattr(operator, "openlineage_events_completes")
+        task_instance.openlineage_events_completes = events
+
+    facets = operator.get_openlineage_facets_on_complete(task_instance)
+
+    assert facets.inputs == [source, tested_model]
+    assert facets.outputs == [model]
+    assert facets.run_facets == {"run": 1, "test_run": 2}
+    assert facets.job_facets == {"job": 1, "test_job": 2}
+
+
+def test_get_openlineage_facets_on_complete_merges_test_run_facets():
+    """The ``test`` facets of several singular tests are merged instead of the last one overwriting the others."""
+
+    @attrs.define
+    class TestRunFacet:
+        tests: list
+
+    operator = _make_local_operator()
+    operator.openlineage_events_completes = [
+        _OLEvent(run_facets={"test": TestRunFacet(tests=["passed"]), "sql": "select 1"}),
+        _OLEvent(run_facets={"test": TestRunFacet(tests=["failed"])}),
+    ]
+
+    facets = operator.get_openlineage_facets_on_complete(operator)
+
+    assert facets.run_facets == {"test": TestRunFacet(tests=["passed", "failed"]), "sql": "select 1"}
+
+
+@pytest.mark.parametrize("test_status", ["pass", "fail", "skipped"])
+def test_calculate_openlineage_events_completes_with_the_real_processor(test_status, tmp_path):
+    """The real processor's events of a model and its tests reach the task's lineage, whatever the test result.
+
+    With openlineage-integration-common >= 1.47.0, failed and skipped tests are FAIL events (skipped tests will be
+    ABORT events once OpenLineage/OpenLineage#5214 is released, which this test can't check yet).
+    """
+    model, test = "model.proj.orders", "test.proj.not_null_orders_id"
+    node = {
+        "database": "db",
+        "schema": "public",
+        "description": "",
+        "config": {},
+        "columns": {},
+        "tags": [],
+        "meta": {},
+    }
+    manifest = {
+        "metadata": {"dbt_schema_version": "https://schemas.getdbt.com/dbt/manifest/v12.json"},
+        "nodes": {
+            model: {**node, "unique_id": model, "resource_type": "model", "name": "orders", "alias": "orders"},
+            test: {
+                **node,
+                "unique_id": test,
+                "resource_type": "test",
+                "name": "not_null_orders_id",
+                "attached_node": model,
+                "test_metadata": {"name": "not_null", "kwargs": {"column_name": "id"}},
+            },
+        },
+        "sources": {},
+        "parent_map": {model: [], test: [model]},
+    }
+    timing = [{"name": "execute", "started_at": "2026-01-01T00:00:00Z", "completed_at": "2026-01-01T00:00:01Z"}]
+    run_results = {
+        "metadata": {"dbt_schema_version": "https://schemas.getdbt.com/dbt/run-results/v6.json"},
+        "args": {"which": "build"},
+        "results": [
+            {"unique_id": unique_id, "status": status, "timing": timing, "failures": None}
+            for unique_id, status in ((model, "success"), (test, test_status))
+        ],
+    }
+    profile = {"type": "postgres", "host": "host", "port": 5432, "dbname": "db"}
+    (tmp_path / "dbt_project.yml").write_text("name: proj\nversion: '1.0'\nprofile: proj\n")
+    operator = _make_local_operator()
+
+    with patch(
+        "openlineage.common.provider.dbt.local.DbtLocalArtifactProcessor.get_dbt_metadata",
+        return_value=(manifest, run_results, profile, None),
+    ):
+        assert operator.calculate_openlineage_events_completes(env={}, project_dir=tmp_path) is True
+    facets = operator.get_openlineage_facets_on_complete(operator)
+
+    assert [dataset.name for dataset in facets.outputs] == ["db.public.orders"]
+    [orders] = [dataset for dataset in facets.inputs if dataset.name == "db.public.orders"]
+    [assertion] = orders.facets["dataQualityAssertions"].assertions
+    assert assertion.success is (test_status == "pass")
+    # The tested model is an outlet of the model run and an inlet of its tests
+    assert [asset.uri for asset in operator.get_datasets("inputs")] == [
+        asset.uri for asset in operator.get_datasets("outputs")
+    ]
 
 
 def _write_run_results(path: Path, args: dict | None) -> None:

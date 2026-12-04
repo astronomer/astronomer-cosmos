@@ -229,7 +229,7 @@ def environ(env_vars: dict[str, Any]) -> Generator[None, None, None]:
     finally:
         for key, value in original_env.items():
             if value is None:
-                del os.environ[key]
+                os.environ.pop(key, None)
             else:
                 os.environ[key] = value
 

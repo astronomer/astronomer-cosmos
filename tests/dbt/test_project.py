@@ -250,6 +250,13 @@ def test_environ_stringifies_values(monkeypatch):
     assert "COSMOS_TEST_INT_VAR" not in os.environ
 
 
+def test_environ_does_not_fail_when_a_new_variable_was_removed_inside(monkeypatch):
+    monkeypatch.delenv("COSMOS_TEST_NEW_VAR", raising=False)
+    with environ({"COSMOS_TEST_NEW_VAR": "value"}):
+        del os.environ["COSMOS_TEST_NEW_VAR"]
+    assert "COSMOS_TEST_NEW_VAR" not in os.environ
+
+
 @patch("os.chdir")
 def test_change_working_directory(mock_chdir):
     """Tests that the working directory is changed and then restored correctly."""

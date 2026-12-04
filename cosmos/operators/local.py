@@ -966,26 +966,26 @@ class AbstractDbtLocalBase(AbstractDbtBase):
         processor is available (parsing was attempted; individual parse failures are caught and logged), and ``False``
         without doing any work when ``openlineage-integration-common`` is unavailable.
         """
-        DbtLocalArtifactProcessor = self._get_dbt_local_artifact_processor()
-        if DbtLocalArtifactProcessor is None:  # pragma: no cover
-            # Reached only when ``openlineage-integration-common`` is unavailable, which CI always installs.
-            self.log.debug("openlineage-integration-common is unavailable; skipping OpenLineage event parsing.")
-            return False
-
-        processor_kwargs: dict[str, Any] = dict(
-            producer=OPENLINEAGE_PRODUCER,
-            job_namespace=settings.LINEAGE_NAMESPACE,
-            project_dir=project_dir,
-            profile_name=self.profile_config.profile_name,
-            target=self.profile_config.target_name,
-        )
-        sig = inspect.signature(DbtLocalArtifactProcessor.__init__)
-        if "dbt_command_line" in sig.parameters and dbt_command_line is not None:
-            processor_kwargs["dbt_command_line"] = dbt_command_line
         self.openlineage_events_completes = []
-        # DbtLocalArtifactProcessor reads environment variables only from ``os.environ``, so set them while parsing.
-        with environ(env):
-            try:
+        try:
+            DbtLocalArtifactProcessor = self._get_dbt_local_artifact_processor()
+            if DbtLocalArtifactProcessor is None:  # pragma: no cover
+                # Reached only when ``openlineage-integration-common`` is unavailable, which CI always installs.
+                self.log.debug("openlineage-integration-common is unavailable; skipping OpenLineage event parsing.")
+                return False
+
+            processor_kwargs: dict[str, Any] = dict(
+                producer=OPENLINEAGE_PRODUCER,
+                job_namespace=settings.LINEAGE_NAMESPACE,
+                project_dir=project_dir,
+                profile_name=self.profile_config.profile_name,
+                target=self.profile_config.target_name,
+            )
+            sig = inspect.signature(DbtLocalArtifactProcessor.__init__)
+            if "dbt_command_line" in sig.parameters and dbt_command_line is not None:
+                processor_kwargs["dbt_command_line"] = dbt_command_line
+            # DbtLocalArtifactProcessor reads environment variables only from ``os.environ``, so set them while parsing.
+            with environ(env):
                 openlineage_processor = DbtLocalArtifactProcessor(**processor_kwargs)
                 # Do not raise exception if a command is unsupported, following the openlineage-dbt processor:
                 # https://github.com/OpenLineage/OpenLineage/blob/bdcaf828ebc117e0e5ffc5fab44ff8886eb7836b/integration/common/openlineage/common/provider/dbt/processor.py#L141
@@ -995,19 +995,19 @@ class AbstractDbtLocalBase(AbstractDbtBase):
                         getattr(openlineage_processor, "run_result_path", None), dbt_command_line
                     )
                 events = openlineage_processor.parse()
-                # Failed and skipped dbt tests are FAIL and ABORT events; older versions may lack these attributes.
-                parsed_events = [
-                    *events.completes,
-                    *(getattr(events, "fails", None) or []),
-                    *(getattr(events, "aborts", None) or []),
-                ]
-            except (FileNotFoundError, NotImplementedError, ValueError, KeyError, jinja2.exceptions.UndefinedError):
-                self.log.debug("Unable to parse OpenLineage events", exc_info=True)
-            except Exception:
-                # Lineage must never fail the task.
-                self.log.warning("Unable to parse OpenLineage events", exc_info=True)
-            else:
-                self.openlineage_events_completes = parsed_events
+            # Failed and skipped dbt tests are FAIL and ABORT events; older versions may lack these attributes.
+            parsed_events = [
+                *events.completes,
+                *(getattr(events, "fails", None) or []),
+                *(getattr(events, "aborts", None) or []),
+            ]
+        except (FileNotFoundError, NotImplementedError, ValueError, KeyError, jinja2.exceptions.UndefinedError):
+            self.log.debug("Unable to parse OpenLineage events", exc_info=True)
+        except Exception:
+            # Lineage must never fail the task.
+            self.log.warning("Unable to parse OpenLineage events", exc_info=True)
+        else:
+            self.openlineage_events_completes = parsed_events
         return True
 
     def get_datasets(self, source: Literal["inputs", "outputs"]) -> list[Asset]:
@@ -1030,7 +1030,8 @@ class AbstractDbtLocalBase(AbstractDbtBase):
                 uris.append(build_uri(output.namespace, output.name))
         self.log.debug("URIs to be converted to Asset: %s", uris)
 
-        assets = [Asset(uri) for uri in uris]
+        # Several dbt nodes can share a dataset, and the Assets carry only the URI: create each one once.
+        assets = [Asset(uri) for uri in dict.fromkeys(uris)]
 
         return assets
 

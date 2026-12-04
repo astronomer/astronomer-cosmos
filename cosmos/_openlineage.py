@@ -31,13 +31,15 @@ def _merge_dataset(dataset: Any, other: Any) -> Any:
     """Merge two occurrences of the same OpenLineage input or output dataset into one."""
     if dataset == other or not attrs.has(type(dataset)):
         return dataset
+    # Keep the more specific type (e.g. an ``InputDataset`` over a plain ``Dataset``), so no facet field is dropped.
+    base = other if issubclass(type(other), type(dataset)) else dataset
     facet_fields = ("facets", "inputFacets", "outputFacets")
     changes = {
-        field: _merge_dataset_facets(getattr(dataset, field), getattr(other, field, None))
+        field: _merge_dataset_facets(getattr(dataset, field, None), getattr(other, field, None))
         for field in facet_fields
-        if hasattr(dataset, field)
+        if hasattr(base, field)
     }
-    return attrs.evolve(dataset, **changes)
+    return attrs.evolve(base, **changes)
 
 
 def merge_datasets(datasets: Iterable[Any]) -> list[Any]:

@@ -2,7 +2,7 @@ from types import SimpleNamespace
 
 import attrs
 import pytest
-from openlineage.client.event_v2 import InputDataset, OutputDataset
+from openlineage.client.event_v2 import Dataset, InputDataset, OutputDataset
 from openlineage.client.facet_v2 import data_quality_assertions_dataset, documentation_dataset
 
 from cosmos._openlineage import merge_datasets, merge_test_run_facets
@@ -97,15 +97,20 @@ def test_merge_datasets_deduplicates(datasets, expected):
 
 
 @pytest.mark.parametrize(
-    "dataset_class, own_facets_field",
-    [(InputDataset, "inputFacets"), (OutputDataset, "outputFacets")],
+    "first_class, dataset_class, own_facets_field",
+    [
+        pytest.param(InputDataset, InputDataset, "inputFacets", id="input"),
+        pytest.param(OutputDataset, OutputDataset, "outputFacets", id="output"),
+        # A model run event reads a plain ``Dataset``; a test event on it is an ``InputDataset`` with ``inputFacets``
+        pytest.param(Dataset, InputDataset, "inputFacets", id="plain_dataset_first"),
+    ],
 )
-def test_merge_datasets_merges_facets(dataset_class, own_facets_field):
+def test_merge_datasets_merges_facets(first_class, dataset_class, own_facets_field):
     """Facets only in later occurrences are added; for a facet in several, the first occurrence wins."""
     first_docs = documentation_dataset.DocumentationDatasetFacet(description="first")
     other_docs = documentation_dataset.DocumentationDatasetFacet(description="other")
     datasets = [
-        dataset_class(namespace=NAMESPACE, name="db.public.a", facets={"documentation": first_docs}),
+        first_class(namespace=NAMESPACE, name="db.public.a", facets={"documentation": first_docs}),
         dataset_class(namespace=NAMESPACE, name="db.public.a", facets=None, **{own_facets_field: None}),
         dataset_class(
             namespace=NAMESPACE,

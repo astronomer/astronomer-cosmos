@@ -1236,7 +1236,7 @@ def test_run_operator_emits_events_without_openlineage_events_completes(caplog):
 @patch("cosmos.dataset.AIRFLOW_VERSION", new=version.Version("3.0.0"))
 @patch("cosmos.dataset.settings")
 def test_get_datasets_warns_uri_migration_once(mock_settings, caplog):
-    """get_datasets emits the Airflow 3 URI migration warning once, not once per dataset (#2778)."""
+    """get_datasets creates each Asset once, and emits the Airflow 3 URI migration warning once (#2778)."""
     mock_settings.use_dataset_airflow3_uri_standard = False
 
     class MockOutput:
@@ -1245,7 +1245,12 @@ def test_get_datasets_warns_uri_migration_once(mock_settings, caplog):
             self.name = name
 
     class MockEvent:
-        outputs = [MockOutput("db.public.t1"), MockOutput("db.public.t2"), MockOutput("db.public.t3")]
+        outputs = [
+            MockOutput("db.public.t1"),
+            MockOutput("db.public.t2"),
+            MockOutput("db.public.t3"),
+            MockOutput("db.public.t1"),
+        ]
 
     dbt_base_operator = ConcreteDbtLocalBaseOperator(
         profile_config=profile_config,
@@ -1568,6 +1573,7 @@ def test_calculate_openlineage_events_completes_stores_all_events(mock_get_proce
 @pytest.mark.parametrize(
     "failure, expected_level",
     [
+        pytest.param("loading", logging.WARNING, id="unexpected_error_loading_the_processor"),
         pytest.param("construction", logging.WARNING, id="unexpected_error_building_the_processor"),
         pytest.param("parse", logging.WARNING, id="unexpected_error_parsing"),
         pytest.param("parse_result_without_completes", logging.WARNING, id="unexpected_parse_result"),
@@ -1581,7 +1587,9 @@ def test_calculate_openlineage_events_completes_never_raises(
 ):
     """Any error while extracting lineage is logged, drops the stored events and restores the env: the task goes on."""
     processor_class = mock_get_processor.return_value
-    if failure == "construction":
+    if failure == "loading":
+        mock_get_processor.side_effect = RuntimeError("boom")
+    elif failure == "construction":
         processor_class.side_effect = RuntimeError("boom")
     elif failure == "parse":
         processor_class.return_value.parse.side_effect = RuntimeError("boom")

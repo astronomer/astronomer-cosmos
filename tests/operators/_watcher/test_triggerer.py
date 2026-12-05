@@ -569,6 +569,16 @@ class TestBuildSuccessEvent:
             "failed_tests": [],
         }
 
+    def test_with_source_warning(self):
+        self.trigger._source_warning = {
+            "test_names": ["raw.orders"],
+            "test_results": ["WARN freshness of raw.orders"],
+        }
+        event = self.trigger._build_success_event(compiled_sql=None)
+        assert event["status"] == "success"
+        assert event["warning"]["test_names"] == ["raw.orders"]
+        assert event["warning"]["test_results"] == ["WARN freshness of raw.orders"]
+
     def test_with_compiled_sql_and_outlet_uris(self):
         self.trigger._outlet_uris = ["uri://dataset1"]
         event = self.trigger._build_success_event(compiled_sql="SELECT 1")

@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 from airflow.exceptions import AirflowException
 
-from cosmos.operators._watcher.aggregation import ResultsTestsPerModel, TestsPerModel
+from cosmos.operators._watcher.aggregation import ResultsTestsPerModel, TestsPerModel, TestWarningsPerModel
 
 try:
     # Airflow 3.1 onwards
@@ -78,6 +78,32 @@ except ImportError:  # pragma: no cover
     from airflow.models.abstractoperator import DEFAULT_QUEUE  # type: ignore[no-redef]
 
 logger = get_logger(__name__)
+
+
+def _freshness_warning_payload(result: dict[str, Any]) -> dict[str, list[str]] | None:
+    """``test_names`` / ``test_results`` for a source freshness result whose status is ``warn``.
+
+    ``sources.json`` (dbt 1.9 ``SourceFreshnessOutput``) has no message. The text dbt prints is
+    ``WARN freshness of <source>``, which is what the callback receives. A ``message`` field is
+    used when a dbt version writes one. dbt 2 reports the status as ``Warn``.
+    """
+    if normalize_dbt_node_status(result.get("status")) != DbtNodeStatus.WARN:
+        return None
+    unique_id = result.get("unique_id")
+    name = ""
+    if isinstance(unique_id, str) and unique_id:
+        try:
+            name = DbtNode.get_resource_name_from_unique_id(unique_id)
+        except ValueError:
+            name = unique_id
+    raw_message = result.get("message")
+    if isinstance(raw_message, str) and raw_message.strip():
+        message = raw_message.strip()
+    elif name:
+        message = f"WARN freshness of {name}"
+    else:
+        message = "warn"
+    return {"test_names": [name or "source"], "test_results": [message]}
 
 
 def _default_freshness_callback(
@@ -234,6 +260,7 @@ class DbtProducerWatcherOperator(DbtBuildMixin, DbtLocalBaseOperator):
         task_id = kwargs.pop("task_id", PRODUCER_WATCHER_TASK_ID)
         self.tests_per_model: TestsPerModel = kwargs.pop("tests_per_model", {})
         self.test_results_per_model: ResultsTestsPerModel = {}
+        self.test_warnings_per_model: TestWarningsPerModel = {}
         self._check_source_freshness: bool = kwargs.pop("_check_source_freshness", False)
         self._should_generate_model_uris: bool = kwargs.pop(
             "_should_generate_model_uris", kwargs.get("emit_datasets", True)
@@ -280,6 +307,7 @@ class DbtProducerWatcherOperator(DbtBuildMixin, DbtLocalBaseOperator):
             store_dbt_resource_status_from_log,
             tests_per_model=self.tests_per_model,
             test_results_per_model=self.test_results_per_model,
+            test_warnings_per_model=self.test_warnings_per_model,
             model_outlet_uris=self._model_outlet_uris,
             dataset_namespace=self._dataset_namespace,
             should_generate_model_uris=self._should_generate_model_uris,
@@ -446,10 +474,14 @@ class DbtProducerWatcherOperator(DbtBuildMixin, DbtLocalBaseOperator):
             status = result.get("status")
             if unique_id and status:
                 uid_key = unique_id.replace(".", "__")
+                value: dict[str, Any] = {"status": status, "outlet_uris": []}
+                warning = _freshness_warning_payload(result)
+                if warning is not None:
+                    value["warning"] = warning
                 safe_xcom_push(
                     task_instance=ti,
                     key=f"{uid_key}_status",
-                    value={"status": status, "outlet_uris": []},
+                    value=value,
                 )
 
     def _apply_source_freshness(self, context: Context) -> None:
@@ -668,8 +700,12 @@ class DbtTestWatcherOperator(DbtConsumerWatcherSensor):
     and up to ``MAX_FAILED_TESTS_IN_SUMMARY`` ``failed_tests`` unique_ids.
 
     This sensor polls that key, logs the summary and:
-    * returns success when ``status`` is ``"pass"``,
+    * returns success when ``status`` is ``"pass"`` (a ``warn`` test counts as a pass),
     * raises ``AirflowException`` when ``status`` is ``"fail"``.
+
+    When the aggregate includes warned tests and ``on_warning_callback`` is set, the callback is
+    invoked with ``test_names`` and ``test_results`` before the sensor succeeds. The same happens
+    on the deferred ``execute_complete`` path.
 
     Deferral is fully supported: the ``WatcherTrigger`` receives
     ``is_test_sensor=True`` and polls the correct aggregated key.

@@ -417,7 +417,8 @@ CONTEXT_KEY = "context"
 # read/write it. ``init_watcher_producer`` seeds that state; the operator carries the following
 # contract (typed ``Any`` in the helpers, mirroring ``compose_watcher_backup_callbacks``, because
 # the state is populated dynamically rather than declared on the concrete operator classes):
-#   _tests_per_model, _test_results_per_model, _context_holder, _upstream_failure_skipped_ids,
+#   _tests_per_model, _test_results_per_model, _test_warnings_per_model, _context_holder,
+#   _upstream_failure_skipped_ids,
 #   _should_generate_model_uris, _dataset_namespace, _model_outlet_uris, manifest_filepath,
 #   dbt_cmd_flags, profile_config, client, callbacks, log.
 
@@ -425,8 +426,8 @@ CONTEXT_KEY = "context"
 class WatcherK8sCallback(KubernetesPodOperatorCallback):  # type: ignore[misc]
     """K8s pod log callback that parses dbt JSON output and pushes per-model XCom status.
 
-    ``tests_per_model``, ``test_results_per_model``, ``context_holder``, and
-    ``upstream_failure_skipped_ids`` are forwarded by ``CosmosKubernetesPodManager``
+    ``tests_per_model``, ``test_results_per_model``, ``test_warnings_per_model``, ``context_holder``,
+    and ``upstream_failure_skipped_ids`` are forwarded by ``CosmosKubernetesPodManager``
     via its ``callback_extra_kwargs`` and arrive in ``progress_callback`` as ``**kwargs``.
     The ``receives_cosmos_callback_kwargs`` marker opts this callback in to receiving
     them; user-supplied callbacks without the marker are not given these Cosmos-only
@@ -476,6 +477,7 @@ class WatcherK8sCallback(KubernetesPodOperatorCallback):  # type: ignore[misc]
             extra_kwargs,
             tests_per_model=kwargs.get("tests_per_model"),
             test_results_per_model=kwargs.get("test_results_per_model"),
+            test_warnings_per_model=kwargs.get("test_warnings_per_model"),
             # The producer pre-populates model_outlet_uris from the scheduler-side manifest
             # (the pod's manifest isn't reachable from here), so the parser's lazy fill --
             # which needs project_dir -- is a no-op and dataset_namespace is left unset.
@@ -513,6 +515,7 @@ def init_watcher_producer(operator: Any, kwargs: dict[str, Any]) -> str:
     task_id: str = kwargs.pop("task_id", PRODUCER_WATCHER_TASK_ID)
     operator._tests_per_model = kwargs.pop("tests_per_model", {})
     operator._test_results_per_model = {}
+    operator._test_warnings_per_model = {}
     # Whether the producer should compute per-model outlet URIs. The producer never emits datasets
     # itself (the consumer sensors do), but it must build the URI map so each consumer can. Wired as
     # an explicit flag by _add_watcher_producer_task.
@@ -576,6 +579,7 @@ def build_watcher_pod_manager(operator: Any) -> CosmosKubernetesPodManager:
         callback_extra_kwargs={
             "tests_per_model": operator._tests_per_model,
             "test_results_per_model": operator._test_results_per_model,
+            "test_warnings_per_model": operator._test_warnings_per_model,
             CONTEXT_HOLDER_KEY: operator._context_holder,
             "upstream_failure_skipped_ids": operator._upstream_failure_skipped_ids,
             # _model_outlet_uris is a dict shared by reference; execute_watcher_producer fills

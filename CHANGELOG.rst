@@ -14,6 +14,8 @@ Behaviour Changes
 
 Features
 
+* ``on_warning_callback`` now runs for ``TestBehavior.AFTER_EACH`` test warnings and source freshness warnings in ``ExecutionMode.WATCHER``, ``WATCHER_KUBERNETES`` and ``WATCHER_GCP_GKE``. The consumer task still succeeds. ``TestBehavior.BUILD`` is unchanged, because watcher mode has no build consumer. See #2979.
+
 * Accept a Jinja template as the profile mapping ``conn_id``, rendered when each task runs, so the connection can come from a DAG param or ``dag_run.conf``. Supported with ``ExecutionMode.LOCAL``, ``VIRTUALENV`` and ``WATCHER``, and with ``AIRFLOW_ASYNC`` on BigQuery, by @tatiana in #3198
 
 Bug Fixes

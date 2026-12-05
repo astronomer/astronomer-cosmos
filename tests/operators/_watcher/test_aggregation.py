@@ -89,6 +89,23 @@ class TestTestResultSummaryClass:
     def test_from_dict_defaults_skipped_count_for_older_payloads(self):
         summary = TestResultSummary.from_dict({"status": "pass", "passed_count": 1, "total_count": 1})
         assert summary.skipped_count == 0
+        assert summary.warned_tests == ()
+        assert summary.warned_results == ()
+
+    def test_to_dict_includes_warned_tests_when_present(self):
+        summary = TestResultSummary(
+            status=DbtTestStatus.PASS,
+            passed_count=1,
+            failed_count=0,
+            total_count=1,
+            failed_tests=(),
+            warned_tests=("not_null_orders_id",),
+            warned_results=("Got 1 result, configured to warn if != 0",),
+        )
+        payload = summary.to_dict()
+        assert payload["warned_tests"] == ["not_null_orders_id"]
+        assert payload["warned_results"] == ["Got 1 result, configured to warn if != 0"]
+        assert TestResultSummary.from_dict(payload) == summary
 
     def test_from_dict_raises_on_invalid_status(self):
         with pytest.raises(ValueError, match="Invalid TestResultSummary status"):
@@ -264,6 +281,32 @@ class TestGetAggregatedTestStatus:
         assert summary.failed_count == len(test_ids)
         assert summary.failed_tests == tuple(test_ids[:MAX_FAILED_TESTS_IN_SUMMARY])
 
+    def test_warn_counts_as_pass_and_keeps_the_warning_text(self):
+        results: ResultsTestsPerModel = {
+            "model.pkg.orders": {"test.pkg.not_null_orders_id": "warn", "test.pkg.unique_orders_id": "pass"}
+        }
+        warnings = {
+            "model.pkg.orders": {
+                "test.pkg.not_null_orders_id": ("not_null_orders_id", "Got 1 result, configured to warn if != 0", True)
+            }
+        }
+        summary = get_aggregated_test_status("model.pkg.orders", TESTS_PER_MODEL, results, warnings)
+        assert summary is not None
+        assert summary.status == DbtTestStatus.PASS
+        assert summary.passed_count == 2
+        assert summary.failed_count == 0
+        assert summary.warned_tests == ("not_null_orders_id",)
+        assert summary.warned_results == ("Got 1 result, configured to warn if != 0",)
+
+    def test_dbt2_warn_status_is_recorded_without_a_stored_message(self):
+        """dbt 2 reports ``Warn``. With no captured message the callback still receives the test."""
+        results: ResultsTestsPerModel = {"model.pkg.customers": {"test.pkg.not_null_customers_id": "Warn"}}
+        summary = get_aggregated_test_status("model.pkg.customers", TESTS_PER_MODEL, results)
+        assert summary is not None
+        assert summary.status == DbtTestStatus.PASS
+        assert summary.warned_tests == ("test.pkg.not_null_customers_id",)
+        assert summary.warned_results == ("warn",)
+
     def test_treats_success_status_as_pass(self):
         """'success' is used by models; tests use 'pass' — both should be treated as success."""
         results: ResultsTestsPerModel = {
@@ -377,6 +420,38 @@ class TestPushTestResultOrAggregate:
         value = mock_xcom_push.call_args[1]["value"]
         assert value["status"] == DbtTestStatus.PASS
         assert value["total_count"] == 2
+
+    @patch("cosmos.operators._watcher.aggregation.safe_xcom_push")
+    def test_run_result_message_replaces_the_progress_line(self, mock_xcom_push: MagicMock):
+        """LogTestResult arrives first; NodeFinished then supplies run_result.message and re-pushes."""
+        results: ResultsTestsPerModel = {}
+        warnings: dict[str, dict[str, tuple[str, str, bool]]] = {}
+        ti = MagicMock()
+        push_test_result_or_aggregate(
+            "test.pkg.not_null_customers_id",
+            "warn",
+            TESTS_PER_MODEL,
+            results,
+            ti,
+            warning=("not_null_customers_id", "1 of 1 WARN 1 not_null_customers_id", False),
+            test_warnings_per_model=warnings,
+        )
+        assert mock_xcom_push.call_args.kwargs["value"]["warned_results"] == ["1 of 1 WARN 1 not_null_customers_id"]
+
+        push_test_result_or_aggregate(
+            "test.pkg.not_null_customers_id",
+            "warn",
+            TESTS_PER_MODEL,
+            results,
+            ti,
+            warning=("not_null_customers_id", "Got 1 result, configured to warn if != 0", True),
+            test_warnings_per_model=warnings,
+        )
+        assert mock_xcom_push.call_count == 2
+        assert mock_xcom_push.call_args.kwargs["value"]["warned_results"] == [
+            "Got 1 result, configured to warn if != 0"
+        ]
+        assert mock_xcom_push.call_args.kwargs["value"]["status"] == DbtTestStatus.PASS
 
 
 class TestPushTestResultOrAggregateConcurrency:

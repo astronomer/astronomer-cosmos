@@ -2791,3 +2791,30 @@ def test_exclude_drops_the_tests_of_an_excluded_parent_but_keeps_its_other_paren
 
     assert sorted(selected) == ["model.p.plain"]
     assert nodes["test.p.shared_test"].tags == []
+
+
+@pytest.mark.parametrize(
+    "statement, graph_statement, tag",
+    [
+        ("@parent,tag:has_child", "@parent", "has_child"),
+        ("@tag:is_child", None, None),
+        ("parent,tag:has_child", "parent", "has_child"),
+        ("parent+,tag:is_child", "parent+", "is_child"),
+    ],
+)
+def test_select_nodes_validates_each_item_of_an_intersection(statement, graph_statement, tag):
+    """Only the first item of a comma-separated filter used to be validated, so valid intersections were rejected."""
+    selected = select_nodes(project_dir=SAMPLE_PROJ_PATH, nodes=sample_nodes, select=[statement])
+    if graph_statement is None:
+        # @tag:is_child: the tagged nodes, their descendants, and the ancestors of all of those
+        expected = {parent_node.unique_id, child_node.unique_id, grandparent_node.unique_id}
+        assert expected <= set(selected)
+    else:
+        by_graph = select_nodes(project_dir=SAMPLE_PROJ_PATH, nodes=sample_nodes, select=[graph_statement])
+        assert set(selected) == {k for k, node in by_graph.items() if tag in node.tags}
+        assert parent_node.unique_id in selected
+
+
+def test_select_nodes_rejects_unsupported_item_in_an_intersection():
+    with pytest.raises(CosmosValueError, match="Invalid select filter: tag:has_child,unsupported:filter"):
+        select_nodes(project_dir=SAMPLE_PROJ_PATH, nodes=sample_nodes, select=["tag:has_child,unsupported:filter"])

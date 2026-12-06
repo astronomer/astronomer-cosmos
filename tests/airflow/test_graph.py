@@ -1,5 +1,6 @@
 import logging
 import os
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import MagicMock, Mock, patch
@@ -7,8 +8,6 @@ from unittest.mock import MagicMock, Mock, patch
 import pytest
 from airflow.models import DAG
 from packaging.version import Version
-
-from cosmos.operators.watcher import DbtProducerWatcherOperator, DbtTestWatcherOperator
 
 try:
     # Airflow 3.1 onwards
@@ -25,9 +24,10 @@ from cosmos.airflow.graph import (
     _add_teardown_task,
     _add_watcher_producer_task,
     _convert_list_to_str,
+    _has_profile_override,
     _honor_on_warning_callback,
+    _prepare_watcher_profile_overrides,
     _snake_case_to_camelcase,
-    _warn_about_profile_overrides_ignored_by_watcher_producer,
     build_airflow_graph,
     calculate_detached_node_name,
     calculate_leaves,
@@ -56,8 +56,10 @@ from cosmos.operators.local import (
     DbtBuildLocalOperator,
     DbtRunLocalOperator,
     DbtSeedLocalOperator,
+    DbtSourceLocalOperator,
     DbtTestLocalOperator,
 )
+from cosmos.operators.watcher import DbtProducerWatcherOperator, DbtRunWatcherOperator, DbtTestWatcherOperator
 from cosmos.profiles import PostgresUserPasswordProfileMapping
 
 SAMPLE_PROJ_PATH = Path("/home/user/path/dbt-proj/")
@@ -120,6 +122,29 @@ child2_node = DbtNode(
 
 sample_nodes_list = [parent_seed, parent_node, test_parent_node, child_node, child2_node]
 sample_nodes = {node.unique_id: node for node in sample_nodes_list}
+
+
+def _nodes_without_profile_overrides(nodes):
+    """Copy ``nodes`` without ``meta.cosmos.profile_config``.
+
+    ``sample_nodes`` gives the parent seed a profile override. Under WATCHER that now pulls the seed
+    and everything downstream out of the producer, which tests of the default watcher path must not hit.
+    """
+    cleaned = {}
+    for node_id, node in nodes.items():
+        config = dict(node.config)
+        meta = config.get("meta")
+        if isinstance(meta, dict) and isinstance(meta.get("cosmos"), dict) and "profile_config" in meta["cosmos"]:
+            cosmos_meta = {key: value for key, value in meta["cosmos"].items() if key != "profile_config"}
+            meta = dict(meta)
+            if cosmos_meta:
+                meta["cosmos"] = cosmos_meta
+            else:
+                meta.pop("cosmos")
+            config["meta"] = meta
+            node = replace(node, config=config)
+        cleaned[node_id] = node
+    return cleaned
 
 
 def test_calculate_datached_node_name_under_is_under_250():
@@ -2112,7 +2137,7 @@ def test_watcher_producer_uses_resource_type_flag_to_exclude_tests(test_behavior
         render_config = RenderConfig(test_behavior=test_behavior, selector=selector)
 
     build_airflow_graph(
-        nodes=sample_nodes,
+        nodes=_nodes_without_profile_overrides(sample_nodes),
         dag=dag,
         execution_mode=ExecutionMode.WATCHER,
         test_indirect_selection=TestIndirectSelection.EAGER,
@@ -2267,42 +2292,52 @@ def nodes_with_profile_overrides():
     }
 
 
-PROFILE_OVERRIDE_WARNING = "which ignores their meta.cosmos.profile_config"
+def _profile_task_args():
+    return {
+        "project_dir": SAMPLE_PROJ_PATH,
+        "profile_config": ProfileConfig(
+            profile_name="default",
+            target_name="default",
+            profile_mapping=PostgresUserPasswordProfileMapping(conn_id="fake_conn", profile_args={"schema": "public"}),
+        ),
+    }
 
 
-def _get_profile_override_warning(caplog):
-    warnings = [message for message in caplog.messages if PROFILE_OVERRIDE_WARNING in message]
-    assert warnings, f"No profile override warning in: {caplog.messages}"
-    return warnings[0]
-
-
-def _render_with_profile_overrides(nodes, execution_mode, test_behavior, should_detach_multiple_parents_tests=False):
+def _render_with_profile_overrides(
+    nodes,
+    execution_mode,
+    test_behavior,
+    should_detach_multiple_parents_tests=False,
+    selector=None,
+    source_rendering_behavior=SourceRenderingBehavior.NONE,
+    exclude=None,
+    task_args=None,
+):
     with DAG("test-profile-overrides", start_date=datetime(2022, 1, 1)) as dag:
         build_airflow_graph(
             nodes=nodes,
             dag=dag,
             execution_mode=execution_mode,
             test_indirect_selection=TestIndirectSelection.EAGER,
-            task_args={
-                "project_dir": SAMPLE_PROJ_PATH,
-                "profile_config": ProfileConfig(
-                    profile_name="default",
-                    target_name="default",
-                    profile_mapping=PostgresUserPasswordProfileMapping(
-                        conn_id="fake_conn", profile_args={"schema": "public"}
-                    ),
-                ),
-            },
+            task_args=task_args or _profile_task_args(),
             render_config=RenderConfig(
                 test_behavior=test_behavior,
                 should_detach_multiple_parents_tests=should_detach_multiple_parents_tests,
+                selector=selector,
+                source_rendering_behavior=source_rendering_behavior,
+                exclude=exclude or [],
             ),
             dbt_project_name="astro_shop",
         )
+    return dag
+
+
+def _producer(dag):
+    return dag.task_dict["dbt_producer_watcher"]
 
 
 @pytest.mark.parametrize(
-    "test_behavior,should_detach_multiple_parents_tests,is_detached_test_listed",
+    "test_behavior,should_detach_multiple_parents_tests,excludes_detached_test",
     [
         (TestBehavior.AFTER_EACH, True, True),
         (TestBehavior.AFTER_EACH, False, False),
@@ -2310,21 +2345,143 @@ def _render_with_profile_overrides(nodes, execution_mode, test_behavior, should_
         (TestBehavior.AFTER_ALL, True, False),
     ],
 )
-def test_watcher_warns_about_profile_overrides_ignored_by_the_producer(
-    caplog, nodes_with_profile_overrides, test_behavior, should_detach_multiple_parents_tests, is_detached_test_listed
+def test_watcher_excludes_profile_overrides_from_the_producer(
+    nodes_with_profile_overrides, test_behavior, should_detach_multiple_parents_tests, excludes_detached_test
 ):
-    _render_with_profile_overrides(
+    dag = _render_with_profile_overrides(
         nodes_with_profile_overrides, ExecutionMode.WATCHER, test_behavior, should_detach_multiple_parents_tests
     )
 
-    warning = _get_profile_override_warning(caplog)
-    assert f"{DbtResourceType.MODEL.value}.{SAMPLE_PROJ_PATH.stem}.restricted_model" in warning
-    assert "default_model" not in warning
-    assert "restricted_test" not in warning
-    assert ("restricted_multi_parent_test" in warning) is is_detached_test_listed
+    exclude = _producer(dag).exclude or ""
+    assert "restricted_model+" in exclude
+    assert "default_model" not in exclude
+    assert "restricted_test" not in exclude
+    assert ("restricted_multi_parent_test+" in exclude) is excludes_detached_test
+    restricted = dag.task_dict["restricted_model_run"]
+    assert isinstance(restricted, DbtRunLocalOperator)
+    assert restricted.profile_config.target_name == "restricted"
+    # The model without an override stays a consumer, including when a detached test of it is overridden.
+    # AFTER_EACH groups the model with its test, so the run task id is ``default_model.run``.
+    default_task_id = "default_model.run" if test_behavior == TestBehavior.AFTER_EACH else "default_model_run"
+    assert isinstance(dag.task_dict[default_task_id], DbtRunWatcherOperator)
+    assert dag.task_dict[default_task_id].profile_config.target_name == "default"
+    if excludes_detached_test:
+        detached = dag.task_dict["restricted_multi_parent_test_test"]
+        assert isinstance(detached, DbtTestLocalOperator)
+        assert detached.profile_config.target_name == "restricted"
 
 
-def test_watcher_warning_lists_at_most_ten_overridden_nodes(caplog):
+def test_watcher_runs_downstream_of_an_override_outside_the_producer_with_the_group_profile():
+    """Downstream nodes lose the watcher speedup, but only the node that declares the override changes profile."""
+    parent = DbtNode(
+        unique_id=f"{DbtResourceType.MODEL.value}.{SAMPLE_PROJ_PATH.stem}.restricted_model",
+        resource_type=DbtResourceType.MODEL,
+        depends_on=[],
+        path_base=SAMPLE_PROJ_PATH,
+        original_file_path=Path("models/restricted_model.sql"),
+        config={"materialized": "table", "meta": {"cosmos": {"profile_config": {"target_name": "restricted"}}}},
+        has_test=True,
+        has_non_detached_test=True,
+    )
+    child = DbtNode(
+        unique_id=f"{DbtResourceType.MODEL.value}.{SAMPLE_PROJ_PATH.stem}.child_model",
+        resource_type=DbtResourceType.MODEL,
+        depends_on=[parent.unique_id],
+        path_base=SAMPLE_PROJ_PATH,
+        original_file_path=Path("models/child_model.sql"),
+        config={"materialized": "table"},
+    )
+    task_args = _profile_task_args()
+    dag = _render_with_profile_overrides(
+        {parent.unique_id: parent, child.unique_id: child},
+        ExecutionMode.WATCHER,
+        TestBehavior.AFTER_EACH,
+        task_args=task_args,
+    )
+
+    assert _producer(dag).exclude == "restricted_model+"
+    assert isinstance(dag.task_dict["restricted_model.run"], DbtRunLocalOperator)
+    assert isinstance(dag.task_dict["restricted_model.test"], DbtTestLocalOperator)
+    assert dag.task_dict["restricted_model.test"].profile_config.target_name == "restricted"
+    assert isinstance(dag.task_dict["child_model_run"], DbtRunLocalOperator)
+    assert dag.task_dict["child_model_run"].profile_config.target_name == "default"
+    # The group's profile is copied before the override is applied.
+    assert task_args["profile_config"].target_name == "default"
+    assert "dbt_producer_watcher" not in dag.task_dict["restricted_model.run"].upstream_task_ids
+
+
+def test_watcher_dbt_dag_does_not_gate_overridden_roots_on_the_producer():
+    """Concrete tasks use dbt edges for ordering. Consumer roots still start with the producer."""
+
+    class RenderDbtDag(DAG):
+        pass
+
+    overridden = DbtNode(
+        unique_id=f"{DbtResourceType.MODEL.value}.{SAMPLE_PROJ_PATH.stem}.restricted_model",
+        resource_type=DbtResourceType.MODEL,
+        depends_on=[],
+        path_base=SAMPLE_PROJ_PATH,
+        original_file_path=Path("models/restricted_model.sql"),
+        config={"materialized": "table", "meta": {"cosmos": {"profile_config": {"target_name": "restricted"}}}},
+    )
+    plain = DbtNode(
+        unique_id=f"{DbtResourceType.MODEL.value}.{SAMPLE_PROJ_PATH.stem}.plain_model",
+        resource_type=DbtResourceType.MODEL,
+        depends_on=[],
+        path_base=SAMPLE_PROJ_PATH,
+        original_file_path=Path("models/plain_model.sql"),
+        config={"materialized": "table"},
+    )
+    with RenderDbtDag("test-profile-overrides", start_date=datetime(2022, 1, 1)) as dag:
+        build_airflow_graph(
+            nodes={overridden.unique_id: overridden, plain.unique_id: plain},
+            dag=dag,
+            execution_mode=ExecutionMode.WATCHER,
+            test_indirect_selection=TestIndirectSelection.EAGER,
+            task_args=_profile_task_args(),
+            render_config=RenderConfig(test_behavior=TestBehavior.NONE),
+            dbt_project_name="astro_shop",
+        )
+
+    assert dag.task_dict["restricted_model_run"].upstream_task_ids == set()
+    assert dag.task_dict["restricted_model_run"].trigger_rule == "all_success"
+    assert "dbt_producer_watcher" in dag.task_dict["plain_model_run"].upstream_task_ids
+    assert dag.task_dict["plain_model_run"].trigger_rule == "always"
+    assert not hasattr(dag.task_dict["restricted_model_run"], "producer_task_id")
+    assert dag.task_dict["plain_model_run"].producer_task_id == "dbt_producer_watcher"
+
+
+def test_watcher_profile_override_keeps_render_config_exclude():
+    parent = DbtNode(
+        unique_id=f"{DbtResourceType.MODEL.value}.{SAMPLE_PROJ_PATH.stem}.restricted_model",
+        resource_type=DbtResourceType.MODEL,
+        depends_on=[],
+        path_base=SAMPLE_PROJ_PATH,
+        original_file_path=Path("models/restricted_model.sql"),
+        fqn=["pkg", "restricted_model"],
+        config={"materialized": "table", "meta": {"cosmos": {"profile_config": {"target_name": "restricted"}}}},
+    )
+    dag = _render_with_profile_overrides(
+        {parent.unique_id: parent},
+        ExecutionMode.WATCHER,
+        TestBehavior.NONE,
+        exclude=["tag:nightly"],
+    )
+
+    assert _producer(dag).exclude == "tag:nightly fqn:pkg.restricted_model+"
+
+
+def test_watcher_selector_with_profile_overrides_raises(nodes_with_profile_overrides):
+    with pytest.raises(CosmosValueError, match="RenderConfig.selector"):
+        _render_with_profile_overrides(
+            nodes_with_profile_overrides,
+            ExecutionMode.WATCHER,
+            TestBehavior.NONE,
+            selector="nightly",
+        )
+
+
+def test_watcher_selector_error_lists_at_most_ten_overridden_nodes():
     overridden_models = [
         DbtNode(
             unique_id=f"{DbtResourceType.MODEL.value}.{SAMPLE_PROJ_PATH.stem}.model_{index:02d}",
@@ -2337,18 +2494,21 @@ def test_watcher_warning_lists_at_most_ten_overridden_nodes(caplog):
         for index in range(12)
     ]
 
-    _warn_about_profile_overrides_ignored_by_watcher_producer(
-        {model.unique_id: model for model in overridden_models}, ExecutionMode.WATCHER, RenderConfig()
-    )
+    with pytest.raises(CosmosValueError, match="model_09 and 2 more") as exc_info:
+        _render_with_profile_overrides(
+            {model.unique_id: model for model in overridden_models},
+            ExecutionMode.WATCHER,
+            TestBehavior.NONE,
+            selector="nightly",
+        )
 
-    warning = _get_profile_override_warning(caplog)
-    assert "model_09" in warning
-    assert "model_10" not in warning
-    assert "model_09 and 2 more." in warning
+    message = str(exc_info.value)
+    assert "model_09" in message
+    assert "model_10" not in message
 
 
 @pytest.mark.parametrize(
-    "execution_mode,source_rendering_behavior,has_freshness,is_source_listed",
+    "execution_mode,source_rendering_behavior,has_freshness,is_excluded",
     [
         (ExecutionMode.WATCHER, SourceRenderingBehavior.ALL, True, True),
         (ExecutionMode.WATCHER, SourceRenderingBehavior.ALL, False, False),
@@ -2357,8 +2517,8 @@ def test_watcher_warning_lists_at_most_ten_overridden_nodes(caplog):
         (ExecutionMode.WATCHER_GCP_GKE, SourceRenderingBehavior.ALL, True, False),
     ],
 )
-def test_watcher_warns_about_source_overrides_only_when_the_producer_checks_freshness(
-    caplog, execution_mode, source_rendering_behavior, has_freshness, is_source_listed
+def test_watcher_excludes_source_overrides_only_when_the_producer_checks_freshness(
+    execution_mode, source_rendering_behavior, has_freshness, is_excluded
 ):
     source = DbtNode(
         unique_id=f"{DbtResourceType.SOURCE.value}.{SAMPLE_PROJ_PATH.stem}.raw.orders",
@@ -2370,14 +2530,46 @@ def test_watcher_warns_about_source_overrides_only_when_the_producer_checks_fres
         has_freshness=has_freshness,
     )
 
-    _warn_about_profile_overrides_ignored_by_watcher_producer(
+    excludes, outside = _prepare_watcher_profile_overrides(
         {source.unique_id: source}, execution_mode, RenderConfig(source_rendering_behavior=source_rendering_behavior)
     )
 
-    assert (source.unique_id in caplog.text) is is_source_listed
+    assert (source.unique_id in outside) is is_excluded
+    assert (excludes == ["source:raw.orders+"]) is is_excluded
 
 
-def test_watcher_does_not_validate_overrides_of_tests_the_producer_skips(caplog):
+def test_watcher_source_override_renders_downstream_outside_the_producer():
+    source = DbtNode(
+        unique_id=f"{DbtResourceType.SOURCE.value}.{SAMPLE_PROJ_PATH.stem}.raw.orders",
+        resource_type=DbtResourceType.SOURCE,
+        depends_on=[],
+        path_base=SAMPLE_PROJ_PATH,
+        original_file_path=Path("models/sources.yml"),
+        config={"meta": {"cosmos": {"profile_config": {"target_name": "restricted"}}}},
+        has_freshness=True,
+    )
+    child = DbtNode(
+        unique_id=f"{DbtResourceType.MODEL.value}.{SAMPLE_PROJ_PATH.stem}.orders",
+        resource_type=DbtResourceType.MODEL,
+        depends_on=[source.unique_id],
+        path_base=SAMPLE_PROJ_PATH,
+        original_file_path=Path("models/orders.sql"),
+        config={"materialized": "table"},
+    )
+    dag = _render_with_profile_overrides(
+        {source.unique_id: source, child.unique_id: child},
+        ExecutionMode.WATCHER,
+        TestBehavior.NONE,
+        source_rendering_behavior=SourceRenderingBehavior.ALL,
+    )
+
+    assert isinstance(dag.task_dict["raw_orders_source"], DbtSourceLocalOperator)
+    assert dag.task_dict["raw_orders_source"].profile_config.target_name == "restricted"
+    assert isinstance(dag.task_dict["orders_run"], DbtRunLocalOperator)
+    assert dag.task_dict["orders_run"].profile_config.target_name == "default"
+
+
+def test_watcher_does_not_treat_blank_test_overrides_as_profile_overrides():
     malformed_test = DbtNode(
         unique_id=f"{DbtResourceType.TEST.value}.{SAMPLE_PROJ_PATH.stem}.malformed_test",
         resource_type=DbtResourceType.TEST,
@@ -2387,16 +2579,18 @@ def test_watcher_does_not_validate_overrides_of_tests_the_producer_skips(caplog)
         config={"meta": {"cosmos": {"profile_config": ""}}},
     )
 
-    _warn_about_profile_overrides_ignored_by_watcher_producer(
+    excludes, outside = _prepare_watcher_profile_overrides(
         {malformed_test.unique_id: malformed_test},
         ExecutionMode.WATCHER,
         RenderConfig(test_behavior=TestBehavior.NONE),
     )
 
-    assert PROFILE_OVERRIDE_WARNING not in caplog.text
+    assert excludes == []
+    assert outside == set()
+    assert _has_profile_override(malformed_test) is False
 
 
-def test_watcher_warning_does_not_validate_meta_left_to_task_creation(caplog):
+def test_watcher_does_not_treat_invalid_meta_as_a_profile_override():
     malformed_model = DbtNode(
         unique_id=f"{DbtResourceType.MODEL.value}.{SAMPLE_PROJ_PATH.stem}.malformed_model",
         resource_type=DbtResourceType.MODEL,
@@ -2406,14 +2600,16 @@ def test_watcher_warning_does_not_validate_meta_left_to_task_creation(caplog):
         config={"materialized": "table", "meta": {"cosmos": "not a dict"}},
     )
 
-    _warn_about_profile_overrides_ignored_by_watcher_producer(
+    assert _has_profile_override(malformed_model) is False
+    excludes, outside = _prepare_watcher_profile_overrides(
         {malformed_model.unique_id: malformed_model}, ExecutionMode.WATCHER, RenderConfig()
     )
+    assert excludes == []
+    assert outside == set()
 
-    assert PROFILE_OVERRIDE_WARNING not in caplog.text
 
-
-def test_watcher_does_not_warn_about_ephemeral_model_overrides(caplog):
+def test_watcher_leaves_ephemeral_overrides_in_the_producer():
+    """Ephemeral models never open a warehouse connection, so their profile override is not applied."""
     ephemeral_model = DbtNode(
         unique_id=f"{DbtResourceType.MODEL.value}.{SAMPLE_PROJ_PATH.stem}.ephemeral_model",
         resource_type=DbtResourceType.MODEL,
@@ -2422,18 +2618,56 @@ def test_watcher_does_not_warn_about_ephemeral_model_overrides(caplog):
         original_file_path=Path("models/ephemeral_model.sql"),
         config={"materialized": "ephemeral", "meta": {"cosmos": {"profile_config": {"target_name": "restricted"}}}},
     )
-
-    _warn_about_profile_overrides_ignored_by_watcher_producer(
-        {ephemeral_model.unique_id: ephemeral_model}, ExecutionMode.WATCHER, RenderConfig()
+    child = DbtNode(
+        unique_id=f"{DbtResourceType.MODEL.value}.{SAMPLE_PROJ_PATH.stem}.child_model",
+        resource_type=DbtResourceType.MODEL,
+        depends_on=[ephemeral_model.unique_id],
+        path_base=SAMPLE_PROJ_PATH,
+        original_file_path=Path("models/child_model.sql"),
+        config={"materialized": "table"},
+    )
+    dag = _render_with_profile_overrides(
+        {ephemeral_model.unique_id: ephemeral_model, child.unique_id: child},
+        ExecutionMode.WATCHER,
+        TestBehavior.NONE,
     )
 
-    assert PROFILE_OVERRIDE_WARNING not in caplog.text
+    assert _producer(dag).exclude is None
+    assert isinstance(dag.task_dict["ephemeral_model_run"], EmptyOperator)
+    assert isinstance(dag.task_dict["child_model_run"], DbtRunWatcherOperator)
 
 
-def test_local_does_not_warn_about_profile_overrides(caplog, nodes_with_profile_overrides):
-    _render_with_profile_overrides(nodes_with_profile_overrides, ExecutionMode.LOCAL, TestBehavior.AFTER_EACH)
+def test_local_still_applies_profile_overrides(nodes_with_profile_overrides):
+    dag = _render_with_profile_overrides(nodes_with_profile_overrides, ExecutionMode.LOCAL, TestBehavior.AFTER_EACH)
 
-    assert PROFILE_OVERRIDE_WARNING not in caplog.text
+    assert not any(isinstance(task, DbtProducerWatcherOperator) for task in dag.tasks)
+    assert isinstance(dag.task_dict["restricted_model_run"], DbtRunLocalOperator)
+    assert dag.task_dict["restricted_model_run"].profile_config.target_name == "restricted"
+
+
+def test_watcher_kubernetes_profile_override_uses_the_kubernetes_operator():
+    overridden = DbtNode(
+        unique_id=f"{DbtResourceType.MODEL.value}.{SAMPLE_PROJ_PATH.stem}.restricted_model",
+        resource_type=DbtResourceType.MODEL,
+        depends_on=[],
+        path_base=SAMPLE_PROJ_PATH,
+        original_file_path=Path("models/restricted_model.sql"),
+        config={"materialized": "table", "meta": {"cosmos": {"profile_config": {"target_name": "restricted"}}}},
+    )
+    task_args = _profile_task_args()
+    task_args["image"] = "dbt-image:latest"
+    dag = _render_with_profile_overrides(
+        {overridden.unique_id: overridden},
+        ExecutionMode.WATCHER_KUBERNETES,
+        TestBehavior.NONE,
+        task_args=task_args,
+    )
+
+    from cosmos.operators.kubernetes import DbtRunKubernetesOperator
+
+    assert isinstance(dag.task_dict["restricted_model_run"], DbtRunKubernetesOperator)
+    assert dag.task_dict["restricted_model_run"].profile_config.target_name == "restricted"
+    assert "restricted_model+" in (_producer(dag).exclude or "")
 
 
 def test_custom_meta(hierarchical_naming_disabled):
@@ -3008,7 +3242,7 @@ def test_test_behavior_for_watcher_kubernetes_mode(test_behavior: TestBehavior) 
         }
 
     build_airflow_graph(
-        nodes=sample_nodes,
+        nodes=_nodes_without_profile_overrides(sample_nodes),
         dag=dag,
         execution_mode=ExecutionMode.WATCHER_KUBERNETES,
         test_indirect_selection=TestIndirectSelection.EAGER,

@@ -607,33 +607,20 @@ As a workaround, set ``max_active_runs=1`` on the DAG.
 
 For details, see `#2596 <https://github.com/astronomer/astronomer-cosmos/issues/2596>`_.
 
+.. _watcher-profile-overrides:
+
 Per-node profile overrides
 ++++++++++++++++++++++++++
 
-The producer ``DbtProducerWatcherOperator`` builds every node in a single dbt command, using the ``profile_config`` given to ``DbtDag`` or ``DbtTaskGroup``. It does not apply the per-node ``meta.cosmos.profile_config`` overrides described in :ref:`profile-customise-per-node`.
+A node can set ``meta.cosmos.profile_config`` to use a different connection from the ``ProfileConfig`` on ``DbtDag`` or ``DbtTaskGroup``. See :ref:`profile-customise-per-node`.
 
-Model, seed and snapshot consumer tasks carry the override, so it takes effect only when one of them falls back to running dbt itself, for example on a retry or a manual clear. Test tasks under ``TestBehavior.AFTER_EACH`` use the profile of the model they test, unless ``should_detach_multiple_parents_tests`` gives a test a task of its own. The same model can therefore run under different connections, depending on which task ran it. When it renders the DAG, Cosmos logs a warning that lists up to ten of the overridden nodes.
+The producer runs one ``dbt build`` with the task group's profile, so that command cannot apply the override. Cosmos keeps each overridden node out of the producer by adding ``--exclude <node>+``. The ``+`` also excludes every node downstream of it: otherwise the producer would build those children before the overridden node had run. The excluded nodes are rendered with the concrete operator for this watcher mode (``DbtRunLocalOperator`` for ``ExecutionMode.WATCHER``, and the Kubernetes or GKE operator for the other watcher modes). The override is applied on the node that declares it. Downstream nodes that do not declare an override keep the task group's profile, and they run outside the producer, so they lose the watcher speedup.
 
-As a workaround, split the project into one ``DbtTaskGroup`` per profile, each with its own ``ProfileConfig`` and a ``RenderConfig`` ``select`` or ``exclude`` that picks its nodes. dbt does not resolve dependencies across the groups, so set the dependencies between them in Airflow:
+There is still one producer. ``producer_task_id``, the XCom keys and the producer-done gate stay the same. Airflow edges from the dbt graph order the concrete tasks against the consumer sensors that are still watching the producer.
 
-.. code-block:: python
+``RenderConfig.selector`` cannot be combined with these overrides. dbt ignores ``--exclude`` when ``--selector`` is set, so Cosmos raises while rendering the DAG instead of building the overridden nodes with the group's profile.
 
-    with DAG(...):
-        default_models = DbtTaskGroup(
-            group_id="default_models",
-            project_config=project_config,
-            profile_config=default_profile_config,
-            execution_config=ExecutionConfig(execution_mode=ExecutionMode.WATCHER),
-            render_config=RenderConfig(exclude=["tag:restricted"]),
-        )
-        restricted_models = DbtTaskGroup(
-            group_id="restricted_models",
-            project_config=project_config,
-            profile_config=restricted_profile_config,
-            execution_config=ExecutionConfig(execution_mode=ExecutionMode.WATCHER),
-            render_config=RenderConfig(select=["tag:restricted"]),
-        )
-        default_models >> restricted_models
+``TestBehavior.AFTER_ALL`` is unchanged: the single test task uses the task group's profile, as it does in other execution modes. Ephemeral models are not run by the producer, so an override on an ephemeral model does not pull its downstream nodes out of the producer.
 
 For details, see `#3196 <https://github.com/astronomer/astronomer-cosmos/issues/3196>`_.
 

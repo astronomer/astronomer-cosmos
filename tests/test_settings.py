@@ -5,7 +5,9 @@ from unittest.mock import patch
 
 import pytest
 
+from cosmos import config as cosmos_config
 from cosmos import settings
+from cosmos.operators import base as operators_base
 
 
 @pytest.fixture(autouse=True)
@@ -48,6 +50,41 @@ def test_emit_datasets_env_var():
 def test_emit_datasets_defaults_to_true():
     reload(settings)
     assert settings.emit_datasets is True
+
+
+@pytest.fixture
+def _restore_modules_bound_to_settings():
+    # Unlike ``settings``, these modules define classes, so reloading them again afterwards is not enough:
+    # it would leave new RenderConfig/AbstractDbtBase classes in the modules while other modules and tests
+    # keep the originals, and patches targeting e.g. ``cosmos.operators.base.AbstractDbtBase`` would miss.
+    # Restore the original namespaces instead.
+    modules = [cosmos_config, operators_base]
+    namespaces = [dict(module.__dict__) for module in modules]
+    yield
+    for module, namespace in zip(modules, namespaces):
+        module.__dict__.clear()
+        module.__dict__.update(namespace)
+
+
+@patch.dict(os.environ, {"AIRFLOW__COSMOS__EMIT_DATASETS": "False"}, clear=True)
+def test_emit_datasets_setting_is_the_default_for_render_config_and_operators(_restore_modules_bound_to_settings):
+    """With ``[cosmos] emit_datasets`` set to False, ``RenderConfig()`` and operators should default to False.
+
+    Both defaults are bound when ``cosmos.config`` and ``cosmos.operators.base`` are imported, so the
+    test reloads them after reloading ``cosmos.settings`` under the patched environment.
+    """
+    reload(settings)
+    config = reload(cosmos_config)
+    base = reload(operators_base)
+
+    class _DbtOperator(base.AbstractDbtBase):
+        base_cmd = ["run"]
+
+        def build_and_run_cmd(self, context, cmd_flags, run_as_async=False, async_context=None, **kwargs):
+            pass
+
+    assert config.RenderConfig().emit_datasets is False
+    assert _DbtOperator(task_id="fake_task", project_dir="fake_dir").emit_datasets is False
 
 
 @patch.dict(os.environ, {"AIRFLOW__COSMOS__ENABLE_DEBUG_MODE": "True"}, clear=True)

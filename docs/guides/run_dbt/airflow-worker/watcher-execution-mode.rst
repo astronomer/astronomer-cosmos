@@ -614,11 +614,13 @@ Per-node profile overrides
 
 A node can set ``meta.cosmos.profile_config`` to use a different connection from the ``ProfileConfig`` on ``DbtDag`` or ``DbtTaskGroup``. See :ref:`profile-customise-per-node`.
 
-The producer runs one ``dbt build`` with the task group's profile, so that command cannot apply the override. Cosmos keeps each overridden node out of the producer by adding ``--exclude <node>+``. The ``+`` also excludes every node downstream of it: otherwise the producer would build those children before the overridden node had run. The excluded nodes are rendered with the concrete operator for this watcher mode (``DbtRunLocalOperator`` for ``ExecutionMode.WATCHER``, and the Kubernetes or GKE operator for the other watcher modes). The override is applied on the node that declares it. Downstream nodes that do not declare an override keep the task group's profile, and they run outside the producer, so they lose the watcher speedup.
+The producer runs one ``dbt build`` with the task group's profile, so that command cannot apply the override. Cosmos keeps each overridden node, and every rendered node downstream of it, out of the producer. Downstream includes a node whose only path from the override goes through a model that was not rendered. Each excluded node is named with a selector that matches that node and not a neighbor that merely shares an ``fqn`` prefix (``fqn:`` is a prefix match, so ``fqn:p.orders`` would also drop ``orders/line_items``). The excluded nodes are rendered with the concrete operator for this watcher mode (``DbtRunLocalOperator`` for ``ExecutionMode.WATCHER``, and the Kubernetes or GKE operator for the other watcher modes). The override is applied on the node that declares it. Downstream nodes that do not declare an override keep the task group's profile, and they run outside the producer, so they lose the watcher speedup.
+
+A test that depends on an excluded node and on a node the producer still builds is not left on that node's test sensor. dbt drops the test when any parent is excluded, so the sensor would wait for a status that never arrives. Cosmos runs that test as its own concrete task and removes it from the producer's test list.
 
 There is still one producer. ``producer_task_id``, the XCom keys and the producer-done gate stay the same. Airflow edges from the dbt graph order the concrete tasks against the consumer sensors that are still watching the producer.
 
-``RenderConfig.selector`` cannot be combined with these overrides. dbt ignores ``--exclude`` when ``--selector`` is set, so Cosmos raises while rendering the DAG instead of building the overridden nodes with the group's profile.
+``RenderConfig.selector`` cannot exclude these nodes, because dbt ignores ``--exclude`` when ``--selector`` is set. Cosmos logs a warning and leaves the nodes on the producer, so a DAG that already uses both still imports.
 
 ``TestBehavior.AFTER_ALL`` is unchanged: the single test task uses the task group's profile, as it does in other execution modes. Ephemeral models are not run by the producer, so an override on an ephemeral model does not pull its downstream nodes out of the producer.
 

@@ -89,6 +89,15 @@ PRODUCER_FINAL_STATES = frozenset(
     }
 )
 
+# Producer task states in which no dbt node status will ever be published, so the consumer runs its node itself.
+PRODUCER_NO_DBT_NODE_STATUS_STATES = frozenset(
+    {
+        ProducerTaskState.SKIPPED,
+        ProducerTaskState.UPSTREAM_FAILED,
+        ProducerTaskState.REMOVED,
+    }
+)
+
 
 class DbtTestStatus(str, Enum):
     """Aggregated status of all tests for a given model."""

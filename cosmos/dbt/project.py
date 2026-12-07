@@ -223,13 +223,14 @@ def environ(env_vars: dict[str, Any]) -> Generator[None, None, None]:
     when exiting.
     """
     original_env = {key: os.getenv(key) for key in env_vars}
-    os.environ.update({key: str(value) for key, value in env_vars.items()})
     try:
+        # Inside the ``try``: if a value is rejected (e.g. it contains a null byte), the ones already set are restored.
+        os.environ.update({key: str(value) for key, value in env_vars.items()})
         yield
     finally:
         for key, value in original_env.items():
             if value is None:
-                del os.environ[key]
+                os.environ.pop(key, None)
             else:
                 os.environ[key] = value
 

@@ -281,6 +281,11 @@ and later, the per-node backup uses the Airflow task store instead of a Variable
 - Users may configure ``retries`` freely on the producer task. On any retry attempt (``try_number > 1``),
   the producer gracefully skips execution — it will not re-run the ``dbt build`` command.
 - Retrying the producer (or clearing an entire TaskGroup) is safe and will not cause duplicate dbt builds.
+- The exception is a producer that never ran, because a task upstream of it failed and the producer ended in
+  ``upstream_failed``. Its consumers fall back to running their own models. If you clear only that producer
+  (without its consumers) while they are still running, it runs its first attempt, a full ``dbt build``, and the
+  two can build the same model at the same time. Clear the producer together with its consumers, as the Airflow
+  UI does by default.
 - During the retry of the sensor tasks, they will effectively run the corresponding dbt commands.
 
 The overall retry behavior will be further improved once `#1978 <https://github.com/astronomer/astronomer-cosmos/issues/1978>`_ is implemented.

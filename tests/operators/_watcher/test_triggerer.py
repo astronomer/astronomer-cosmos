@@ -621,7 +621,11 @@ class TestWatcherTriggerProducerSkipped:
                 events.append(event)
 
         assert len(events) == 1
-        assert events[0].payload == {"status": "failed", "reason": WatcherEventReason.PRODUCER_SKIPPED}
+        assert events[0].payload == {
+            "status": "failed",
+            "reason": WatcherEventReason.PRODUCER_SKIPPED,
+            "producer_state": producer_state,
+        }
         assert "ended in state" in caplog.text
 
     @patch("cosmos.operators._watcher.triggerer.WatcherTrigger._get_producer_task_status", new_callable=AsyncMock)

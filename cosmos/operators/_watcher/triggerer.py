@@ -289,7 +289,13 @@ class WatcherTrigger(BaseTrigger):
                     producer_task_state,
                     self.model_unique_id,
                 )
-                yield TriggerEvent({"status": EventStatus.FAILED, "reason": WatcherEventReason.PRODUCER_SKIPPED})  # type: ignore[no-untyped-call]
+                yield TriggerEvent(  # type: ignore[no-untyped-call]
+                    {
+                        "status": EventStatus.FAILED,
+                        "reason": WatcherEventReason.PRODUCER_SKIPPED,
+                        "producer_state": str(producer_task_state),
+                    }
+                )
                 return
             elif producer_task_state == ProducerTaskState.SUCCESS and dbt_node_status is None:
                 logger.info(

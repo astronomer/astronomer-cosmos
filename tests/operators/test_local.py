@@ -1908,7 +1908,6 @@ def test_openlineage_requires_profiles_dir_in_run_results_when_the_library_is_no
 
 def _write_versioned_model_artifacts(project_dir: Path) -> None:
     """Write the dbt artifacts of a ``dbt run`` of a versioned model: ``stg_users`` (versions 1 and 2) reads ``raw.users``."""
-    # Write the dbt project and profiles files
     (project_dir / "dbt_project.yml").write_text("name: my_project\n" "version: '1.0'\n" "profile: my_profile\n")
     (project_dir / "profiles.yml").write_text(
         "my_profile:\n"
@@ -1980,7 +1979,6 @@ def _write_versioned_model_artifacts(project_dir: Path) -> None:
         ],
     }
 
-    # Write the manifest and the run results
     (target / "manifest.json").write_text(json.dumps(manifest))
     (target / "run_results.json").write_text(json.dumps(run_results))
 

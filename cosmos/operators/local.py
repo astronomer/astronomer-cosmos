@@ -944,7 +944,7 @@ class AbstractDbtLocalBase(AbstractDbtBase):
 
             for unique_id, node in manifest.get("nodes", {}).items():
                 if unique_id.startswith(("model.", "seed.", "snapshot.")) and node.get("alias"):
-                    node = {**node, "name": node["alias"]}  # Name after alias
+                    node = {**node, "name": node["alias"]}
 
                 nodes[unique_id] = node
 
@@ -1031,7 +1031,7 @@ class AbstractDbtLocalBase(AbstractDbtBase):
                 # Do not raise exception if a command is unsupported, following the openlineage-dbt processor:
                 # https://github.com/OpenLineage/OpenLineage/blob/bdcaf828ebc117e0e5ffc5fab44ff8886eb7836b/integration/common/openlineage/common/provider/dbt/processor.py#L141
                 openlineage_processor.should_raise_on_unsupported_command = False
-                # Name OL datasets after lineage (if openlineage-integration-common < 1.38.0)
+                # Name OL datasets after alias (if openlineage-integration-common < 1.38.0)
                 if self._openlineage_names_datasets_after_model_name():
                     self._name_openlineage_datasets_after_alias(openlineage_processor)
                 if dbt_runner.is_dbt_v2() and self._openlineage_requires_profiles_dir_in_run_results():

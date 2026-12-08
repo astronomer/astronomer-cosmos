@@ -39,7 +39,7 @@ By default, Cosmos emits `Airflow Datasets <https://airflow.apache.org/docs/apac
 
 .. note::
 
-   On Airflow 3, the Assets tab in the UI may appear empty even though Cosmos tasks emit asset events. Cosmos registers the per-model assets at task runtime through an ``AssetAlias``, and no DAG file declares them. Airflow treats such assets as inactive, and the Assets tab and ``GET /api/v2/assets`` hide inactive assets by default. The asset events, lineage and scheduling on the DAG run are not affected. To list the assets, call ``GET /api/v2/assets?only_active=false`` or run ``airflow assets list``.
+   On Airflow 3 versions before 3.3.2, the Assets tab in the UI may appear empty even though Cosmos tasks emit asset events. Cosmos registers the per-model assets at task runtime through an ``AssetAlias``, and no DAG file declares them. Airflow treats such assets as inactive, and the Assets tab and ``GET /api/v2/assets`` hide inactive assets by default. The asset events, lineage and scheduling on the DAG run are not affected. Airflow 3.3.2 fixes this (`apache/airflow#71555 <https://github.com/apache/airflow/pull/71555>`_). On earlier versions, upgrade Airflow, or list the assets with ``GET /api/v2/assets?only_active=false`` or ``airflow assets list``.
 
 Cosmos calculates these URIs during the task execution, by using the library `OpenLineage Integration Common <https://pypi.org/project/openlineage-integration-common/>`_.
 

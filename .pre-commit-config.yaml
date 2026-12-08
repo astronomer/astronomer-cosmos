@@ -92,7 +92,7 @@ repos:
           - --py311-plus
           - --keep-runtime-typing
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: c0f278f1254ccc8fb09676bcdb8d847e7db493e5  # v0.17.4
+    rev: 9026c9127e153371d7a78dfcb0c45ae2046a3d10  # v0.17.6
     hooks:
       - id: ruff-check
         args: [ --fix ]
@@ -102,7 +102,7 @@ repos:
       - id: black
         args: ["--config", "./pyproject.toml"]
   - repo: https://github.com/asottile/blacken-docs
-    rev: fda77690955e9b63c6687d8806bafd56a526e45f  # 1.20.0
+    rev: a4325452c78e8296e792485f8d447ead5d9f8f09  # 1.21.0
     hooks:
       - id: blacken-docs
         alias: black

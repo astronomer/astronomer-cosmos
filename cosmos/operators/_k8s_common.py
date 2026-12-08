@@ -533,6 +533,14 @@ def replay_pod_logs_through_callbacks(
     from kubernetes.client.exceptions import ApiException
     from urllib3.exceptions import HTTPError
 
+    if isinstance(since_time, str):  # newer providers may hand over the trigger event's serialized timestamp
+        import pendulum
+
+        try:
+            since_time = pendulum.parse(since_time.replace("Z", "+00:00"))
+        except (ValueError, TypeError):
+            since_time = None
+
     try:
         since_seconds = (
             math.ceil((datetime.datetime.now(tz=datetime.UTC) - since_time).total_seconds()) if since_time else None

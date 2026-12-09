@@ -1,6 +1,29 @@
 Changelog
 =========
 
+1.16.1a1 (2026-12-09)
+---------------------
+
+Enhancements
+
+* When the watcher producer stops before a model finishes, for example on a DAG run timeout, the model's watcher task now logs when the model started and which producer task log to search, instead of only ``No XCom value found``, by @tatiana in #3201
+* Log a warning at render time when ``ExecutionMode.WATCHER``, ``WATCHER_KUBERNETES`` or ``WATCHER_GCP_GKE`` ignores per-node ``meta.cosmos.profile_config`` overrides, listing the affected nodes, by @tatiana in #3197
+* Log a warning when the folder task groups created by ``group_nodes_by_folder`` depend on each other in a cycle, naming the task groups and the dbt dependencies that form it, by @tatiana in #3091
+* Build the Airflow 3 dbt docs app on its first request, so the scheduler, triggerer and task runner no longer import the Airflow API server security modules, by @tatiana in #3084
+
+Bug Fixes
+
+* Avoid tasks hanging or aborting when Cosmos starts dbt from a task process with live gRPC threads (grpcio 1.68 or later, for example with the Google Secret Manager secrets backend), by starting dbt with ``start_new_session=True`` instead of ``preexec_fn``, by @tatiana in #3199
+
+Docs
+
+* Document the slow task completion on Airflow 3.0 to 3.3.0 caused by the growing ``AssetAlias`` event history, and how to avoid it, by @tatiana in #3200
+* Document that ``group_nodes_by_folder`` can create cyclic folder task groups, and how to avoid them, by @tatiana in #3092
+
+Others
+
+* Copy only tracked files in the dbt project fixture used by tests, by @tatiana in #3202
+
 1.16.0 (2026-11-03)
 -------------------
 

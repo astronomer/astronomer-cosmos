@@ -14,15 +14,19 @@ Enhancements
 Bug Fixes
 
 * Avoid tasks hanging or aborting when Cosmos starts dbt from a task process with live gRPC threads (grpcio 1.68 or later, for example with the Google Secret Manager secrets backend), by starting dbt with ``start_new_session=True`` instead of ``preexec_fn``, by @tatiana in #3199
+* The Snowflake profile mappings now convert ``"true"`` and ``"false"`` strings (any case, surrounding whitespace ignored) in the connection Extra fields ``insecure_mode`` and ``client_session_keep_alive`` to booleans. Previously the string was copied to the dbt profile as is, for example from a connection defined as a URI, and every dbt task failed with ``'false' is not valid under any of the given schemas``, by @delasy in #3224
 
 Docs
 
 * Document the slow task completion on Airflow 3.0 to 3.3.0 caused by the growing ``AssetAlias`` event history, and how to avoid it, by @tatiana in #3200
 * Document that ``group_nodes_by_folder`` can create cyclic folder task groups, and how to avoid them, by @tatiana in #3092
+* Document that ``ExecutionMode.WATCHER`` works with dbt Fusion and dbt OSS, and update the dbt Fusion page now that dbt Fusion is generally available, by @tatiana in #3215
+* Document why the Assets tab can look empty on Airflow 3 and how to list the assets, by @pankajastro in #3248
 
 Others
 
 * Copy only tracked files in the dbt project fixture used by tests, by @tatiana in #3202
+* Fix the Kubernetes operator flags test on ``kubernetes`` 37 or later (Airflow 3.4 CI), by @pankajastro in #3249
 
 1.16.0 (2026-11-03)
 -------------------

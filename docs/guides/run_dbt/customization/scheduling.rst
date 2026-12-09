@@ -45,6 +45,10 @@ This block illustrates a Cosmos-generated dataset for Postgres:
 
     Dataset("postgres://host:5432/database.schema.table")
 
+.. note::
+
+   On Airflow 3 versions before 3.3.2, the Assets tab in the UI may appear empty even though Cosmos tasks emit asset events. Cosmos registers the per-model assets at task runtime through an ``AssetAlias``, and no DAG file declares them. Airflow treats such assets as inactive, and the Assets tab and ``GET /api/v2/assets`` hide inactive assets by default. The asset events, lineage and scheduling on the DAG run are not affected. Airflow 3.3.2 fixes this (`apache/airflow#71555 <https://github.com/apache/airflow/pull/71555>`_). On earlier versions, upgrade Airflow, or list the assets with ``GET /api/v2/assets?only_active=false`` or ``airflow assets list``.
+
 
 For example, let's say you have:
 

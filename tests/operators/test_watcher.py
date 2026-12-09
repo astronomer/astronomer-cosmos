@@ -322,17 +322,21 @@ def test_dbt_producer_watcher_operator_requires_task_instance(mock_execute):
 
 
 def test_dbt_consumer_watcher_sensor_execute_complete_model_not_run_logs_message(caplog):
-    """Test that execute_complete logs an info message when model was skipped (node_not_run)."""
+    """An ephemeral model with no status succeeds and explains why dbt did not run it."""
     sensor = DbtConsumerWatcherSensor(
         project_dir=".",
         profiles_dir=".",
         profile_config=profile_config,
-        model_unique_id="model.pkg.skipped_model",
+        extra_context={
+            "dbt_node_config": {
+                "unique_id": "model.pkg.skipped_model",
+                "config": {"materialized": "ephemeral"},
+            }
+        },
         poke_interval=1,
         producer_task_id="dbt_producer_watcher_operator",
         task_id="consumer_sensor",
     )
-    sensor.model_unique_id = "model.pkg.skipped_model"
 
     context = {"dag_run": MagicMock(), "ti": MagicMock()}
     event = {"status": "success", "reason": WatcherEventReason.NODE_NOT_RUN}
@@ -341,9 +345,34 @@ def test_dbt_consumer_watcher_sensor_execute_complete_model_not_run_logs_message
         sensor.execute_complete(context, event)
 
     assert any(
-        "Model 'model.pkg.skipped_model' was skipped by the dbt command" in message for message in caplog.messages
+        "Model 'model.pkg.skipped_model' was not run by the dbt command because it is ephemeral or its SQL is empty."
+        in message
+        for message in caplog.messages
     )
-    assert any("ephemeral model or if the model sql file is empty" in message for message in caplog.messages)
+
+
+def test_execute_complete_fails_when_runnable_node_was_not_run():
+    """#3251: deferrable completion must fail a node dbt should have run and did not."""
+    sensor = DbtConsumerWatcherSensor(
+        project_dir=".",
+        profiles_dir=".",
+        profile_config=profile_config,
+        extra_context={
+            "dbt_node_config": {
+                "unique_id": "model.pkg.customers",
+                "config": {"materialized": "table"},
+                "has_empty_sql": False,
+            }
+        },
+        poke_interval=1,
+        producer_task_id="dbt_producer_watcher_operator",
+        task_id="consumer_sensor",
+    )
+    context = {"dag_run": MagicMock(), "ti": MagicMock()}
+    event = {"status": "success", "reason": WatcherEventReason.NODE_NOT_RUN}
+
+    with pytest.raises(AirflowException, match="was not run by the dbt command"):
+        sensor.execute_complete(context, event)
 
 
 @patch("cosmos.settings.enable_watcher_reliable_retry", True)
@@ -563,7 +592,13 @@ def test_dbt_producer_watcher_operator_preserves_default_args_failure_callback()
     "event, expected_message",
     [
         ({"status": "success"}, None),
-        ({"status": "success", "reason": WatcherEventReason.NODE_NOT_RUN}, None),
+        (
+            {"status": "success", "reason": WatcherEventReason.NODE_NOT_RUN},
+            "Model 'model.pkg.m' was not run by the dbt command. "
+            "The producer task 'dbt_producer_watcher_operator' succeeded without a status for this node. "
+            "dbt build reports a status for every node it runs; a missing status means this node "
+            "was absent from the build.",
+        ),
         ({"status": "failed", "reason": WatcherEventReason.PRODUCER_SKIPPED}, None),
         (
             {"status": "failed", "reason": WatcherEventReason.NODE_FAILED},
@@ -1966,6 +2001,52 @@ class TestDbtConsumerWatcherSensor:
         result = sensor.poke(context)
         assert result is False
 
+    def _poke_with_no_status(self, sensor: DbtConsumerWatcherSensor) -> bool:
+        sensor._get_producer_task_status.return_value = "success"
+        ti = MagicMock()
+        ti.try_number = 1
+        ti.xcom_pull.return_value = None
+        return sensor.poke(self.make_context(ti))
+
+    def test_poke_fails_when_producer_succeeds_and_runnable_node_has_no_status(self):
+        """#3251: a node dbt should have run must not end green when the producer reports no status."""
+        sensor = self.make_sensor()
+        sensor.extra_context = {
+            "dbt_node_config": {
+                "unique_id": "model.jaffle_shop.stg_orders",
+                "config": {"materialized": "view"},
+                "has_empty_sql": False,
+            }
+        }
+
+        with pytest.raises(AirflowException, match="was not run by the dbt command"):
+            self._poke_with_no_status(sensor)
+
+    def test_poke_succeeds_when_producer_succeeds_and_node_is_ephemeral(self):
+        """dbt build does not execute ephemeral models, so a missing status is success."""
+        sensor = self.make_sensor()
+        sensor.extra_context = {
+            "dbt_node_config": {
+                "unique_id": "model.jaffle_shop.stg_orders",
+                "config": {"materialized": "ephemeral"},
+            }
+        }
+
+        assert self._poke_with_no_status(sensor) is True
+
+    def test_poke_succeeds_when_producer_succeeds_and_node_sql_is_empty(self):
+        """dbt build skips models whose SQL body is empty, so a missing status is success."""
+        sensor = self.make_sensor()
+        sensor.extra_context = {
+            "dbt_node_config": {
+                "unique_id": "model.jaffle_shop.stg_orders",
+                "config": {"materialized": "view"},
+                "has_empty_sql": True,
+            }
+        }
+
+        assert self._poke_with_no_status(sensor) is True
+
     def test_poke_success(self):
         sensor = self.make_sensor()
 
@@ -2863,10 +2944,13 @@ def test_dbt_dag_with_watcher_and_empty_model(caplog):
     assert "Finished running node model.micro_dbt_project.add_row" in caplog.text
     assert "Finished running node model.micro_dbt_project.empty_model_run" not in caplog.text
     if is_dbt_v2():
-        assert "was skipped by the dbt command" not in caplog.text
+        assert "was not run by the dbt command" not in caplog.text
     else:
         assert isinstance(watcher_dag.task_dict["empty_model_run"], DbtRunWatcherOperator)
-        assert "Model 'model.micro_dbt_project.empty_model' was skipped by the dbt command" in caplog.text
+        assert (
+            "Model 'model.micro_dbt_project.empty_model' was not run by the dbt command "
+            "because it is ephemeral or its SQL is empty."
+        ) in caplog.text
 
 
 @pytest.mark.integration

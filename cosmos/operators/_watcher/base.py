@@ -17,6 +17,7 @@ from cosmos.constants import (
     _PRODUCER_CMD_FLAGS_XCOM_KEY,
     AIRFLOW_VERSION,
     CONSUMER_WATCHER_DEFAULT_PRIORITY_WEIGHT,
+    DBT_EPHEMERAL_MATERIALIZATION,
     PRODUCER_WATCHER_TASK_ID,
     WATCHER_TASK_WEIGHT_RULE,
 )
@@ -673,6 +674,7 @@ class BaseConsumerSensor(BaseSensorOperator):
                     map_index=context["task_instance"].map_index,
                     poke_interval=self.poke_interval,
                     is_test_sensor=self.is_test_sensor,
+                    dbt_omits_node=self._dbt_omits_node(),
                 ),
                 timeout=self.execution_timeout,
                 method_name=self.execute_complete.__name__,
@@ -751,12 +753,9 @@ class BaseConsumerSensor(BaseSensorOperator):
                 f"{self._resource_label} '{self.model_unique_id}' was skipped by the dbt command."
             )
 
-        if status == EventStatus.SUCCESS and reason == WatcherEventReason.NODE_NOT_RUN:
-            logger.info(
-                "%s '%s' was skipped by the dbt command. This may happen if it is an ephemeral model or if the model sql file is empty.",
-                self._resource_label,
-                self.model_unique_id,
-            )
+        if reason == WatcherEventReason.NODE_NOT_RUN:
+            self._complete_node_not_run()
+            return
 
         # Extract and store compiled_sql from the event if available
         compiled_sql = event.get("compiled_sql")
@@ -933,6 +932,35 @@ class BaseConsumerSensor(BaseSensorOperator):
         )
         _log_dbt_event(dbt_events)
 
+    def _dbt_omits_node(self) -> bool:
+        """Whether ``dbt build`` does not execute this node, so a missing status is expected.
+
+        Ephemeral models are inlined as CTEs. Models, snapshots, and semantic metric views
+        whose SQL body is empty are filtered out after selection (``CompiledNode.empty``).
+        ``has_empty_sql`` is set while parsing the manifest or ``dbt ls`` output (#2279, #3251).
+        """
+        node = self.extra_context.get("dbt_node_config") or {}
+        config = node.get("config") or {}
+        if str(config.get("materialized") or "").lower() == DBT_EPHEMERAL_MATERIALIZATION:
+            return True
+        return bool(node.get("has_empty_sql"))
+
+    def _complete_node_not_run(self) -> bool:
+        """Succeed when dbt omits the node. Fail when the node should have been in the build."""
+        if self._dbt_omits_node():
+            logger.info(
+                "%s '%s' was not run by the dbt command because it is ephemeral or its SQL is empty.",
+                self._resource_label,
+                self.model_unique_id,
+            )
+            return True
+        raise AirflowException(
+            f"{self._resource_label} '{self.model_unique_id}' was not run by the dbt command. "
+            f"The producer task '{self.producer_task_id}' succeeded without a status for this node. "
+            "dbt build reports a status for every node it runs; a missing status means this node "
+            "was absent from the build."
+        )
+
     def _handle_no_dbt_node_status(self, producer_task_state: str | None, try_number: int, context: Context) -> bool:
         """Handle the case where no dbt node status has been reported yet."""
         if producer_task_state in (ProducerTaskState.FAILED, ProducerTaskState.SKIPPED):
@@ -957,6 +985,10 @@ class BaseConsumerSensor(BaseSensorOperator):
         # No dbt node status will ever arrive (e.g. the producer is upstream_failed), so run the node instead of polling.
         if producer_task_state in PRODUCER_NO_DBT_NODE_STATUS_STATES:
             return self._fallback_to_non_watcher_run(try_number, context)
+
+        # The producer finished the build and never reported this node (#3251).
+        if producer_task_state == ProducerTaskState.SUCCESS:
+            return self._complete_node_not_run()
 
         self.poke_retry_number += 1
         return False

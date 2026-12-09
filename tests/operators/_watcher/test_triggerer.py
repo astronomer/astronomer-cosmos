@@ -30,6 +30,7 @@ class TestWatcherTrigger:
         assert classpath.endswith("WatcherTrigger")
         assert args["model_unique_id"] == "model.test"
         assert args["poke_interval"] == 0.001
+        assert args["dbt_omits_node"] is False
         assert "use_event" not in args
 
     @pytest.mark.skipif(AIRFLOW_VERSION < Version("3.0.0"), reason="Require Airflow >= 3.0.0")
@@ -220,7 +221,7 @@ class TestWatcherTrigger:
                 {"status": "failed", "reason": WatcherEventReason.NODE_FAILED},
             ),
             (None, "failed", {"status": "failed", "reason": WatcherEventReason.PRODUCER_FAILED}),
-            (None, "success", {"status": "success", "reason": WatcherEventReason.NODE_NOT_RUN}),
+            (None, "success", {"status": "failed", "reason": WatcherEventReason.NODE_NOT_RUN}),
         ],
     )
     @patch("cosmos.operators._watcher.triggerer.WatcherTrigger._log_startup_events")
@@ -356,9 +357,34 @@ class TestWatcherTrigger:
                 events.append(event)
 
         assert len(events) == 1
-        assert events[0].payload == {"status": "success", "reason": WatcherEventReason.NODE_NOT_RUN}
+        assert events[0].payload == {"status": "failed", "reason": WatcherEventReason.NODE_NOT_RUN}
         assert "The producer task 'task_1' succeeded" in caplog.text
-        assert "There is no information about the node 'model.test' execution" in caplog.text
+        assert "dbt was expected to run it" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_run_producer_success_omitted_node(self, caplog):
+        """Ephemeral and empty-SQL nodes still succeed when dbt build reports no status (#2279)."""
+        self.trigger.dbt_omits_node = True
+        get_xcom_val_mock = AsyncMock(
+            side_effect=lambda key: _STARTUP_EVENTS if key == _DBT_STARTUP_EVENTS_XCOM_KEY else None
+        )
+        get_producer_status_mock = AsyncMock(return_value="success")
+        parse_dbt_node_status_and_compiled_sql_mock = AsyncMock(return_value=(None, None))
+
+        caplog.set_level("INFO")
+
+        with (
+            patch.object(self.trigger, "get_xcom_val", get_xcom_val_mock),
+            patch.object(self.trigger, "_get_producer_task_status", get_producer_status_mock),
+            patch.object(
+                self.trigger, "_parse_dbt_node_status_and_compiled_sql", parse_dbt_node_status_and_compiled_sql_mock
+            ),
+        ):
+            events = [event async for event in self.trigger.run()]
+
+        assert len(events) == 1
+        assert events[0].payload == {"status": "success", "reason": WatcherEventReason.NODE_NOT_RUN}
+        assert "ephemeral or its SQL is empty" in caplog.text
 
     @patch("cosmos.operators._watcher.triggerer.WatcherTrigger._log_startup_events")
     @pytest.mark.asyncio

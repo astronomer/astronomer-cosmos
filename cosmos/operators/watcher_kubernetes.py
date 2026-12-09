@@ -52,12 +52,12 @@ class DbtProducerWatcherKubernetesOperator(DbtBuildKubernetesOperator):
         _k8s_common.finalize_producer_reentry(context)
         return result
 
-    def _write_logs(self, pod: Any, follow: bool = False, since_time: Any = None) -> None:
+    def _write_logs(self, pod: Any, follow: bool = False, since_time: Any = None) -> None:  # noqa: ARG002
         """Replace the provider's INFO-only replay (used by ``trigger_reentry`` in deferrable mode).
 
         See ``_k8s_common.replay_pod_logs_through_callbacks``.
         """
-        _k8s_common.replay_pod_logs_through_callbacks(self, pod, follow=follow, since_time=since_time)
+        _k8s_common.replay_pod_logs_through_callbacks(self, pod, follow=follow)
 
     def execute(self, context: Context, **kwargs: Any) -> Any:
         # Bind before passing, because bare super() doesn't work inside lambdas or when called outside this method.

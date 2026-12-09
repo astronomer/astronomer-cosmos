@@ -762,22 +762,22 @@ def test_deferrable_producer_failure_after_resume_is_restorable_on_retry(variabl
     assert not store, "backup Variable should be deleted after a successful restore"
 
 
-@pytest.mark.parametrize(
-    "since_time, expect_since_seconds",
-    [
-        pytest.param("2026-12-08T10:00:00Z", True, id="iso-string"),
-        pytest.param("not-a-date", False, id="unparseable-string"),
-        pytest.param(None, False, id="none"),
-    ],
-)
-def test_replay_pod_logs_accepts_string_since_time(since_time, expect_since_seconds):
-    """Newer providers may pass ``last_log_time`` as a string; it must not crash the producer on re-entry."""
+def test_replay_pod_logs_reads_full_log():
+    """The whole log is replayed on re-entry, so no ``since_seconds`` cutoff may be applied."""
     from cosmos.operators._k8s_common import replay_pod_logs_through_callbacks
 
     operator = MagicMock()
     operator.client.read_namespaced_pod_log.return_value = []
 
-    replay_pod_logs_through_callbacks(operator, MagicMock(), since_time=since_time)
+    replay_pod_logs_through_callbacks(operator, MagicMock())
 
-    since_seconds = operator.client.read_namespaced_pod_log.call_args.kwargs["since_seconds"]
-    assert (since_seconds is not None) is expect_since_seconds
+    assert "since_seconds" not in operator.client.read_namespaced_pod_log.call_args.kwargs
+
+
+def test_deferrable_producer_republishes_cmd_flags_into_backup(variable_store):
+    """The fresh backup buffer must contain the producer flags, so a later retry can restore them."""
+    from cosmos.constants import _PRODUCER_CMD_FLAGS_XCOM_KEY
+
+    ti = _run_deferrable_trigger_reentry([_DBT_FAILED_MODEL_LINE], prime_context_holder=False)
+
+    assert _PRODUCER_CMD_FLAGS_XCOM_KEY in ti._cosmos_xcom_backup_buffer

@@ -497,6 +497,8 @@ def prepare_producer_for_reentry(operator: Any, context: Context) -> None:
     _populate_producer_model_outlet_uris(operator)
     operator._upstream_failure_skipped_ids.clear()
     operator._context_holder[CONTEXT_KEY] = context
+    # The fresh backup buffer has no producer flags; republish them so the persisted backup keeps them.
+    safe_xcom_push(task_instance=context["ti"], key=_PRODUCER_CMD_FLAGS_XCOM_KEY, value=operator.add_cmd_flags())
 
 
 def finalize_producer_reentry(context: Context) -> None:
@@ -516,7 +518,6 @@ def replay_pod_logs_through_callbacks(
     pod: Any,
     *,
     follow: bool = False,
-    since_time: Any = None,
 ) -> None:
     """Replay the producer pod's log through the operator's callbacks, one line at a time.
 
@@ -525,33 +526,22 @@ def replay_pod_logs_through_callbacks(
     ``WatcherK8sCallback`` never publishes per-model status XCom. This mirrors what the pod manager does
     on the synchronous path: each line goes to ``progress_callback`` (which logs it at dbt's own level
     and pushes status XCom).
-    """
-    import datetime
-    import math
 
+    The whole log is always replayed (the provider's ``since_time`` is deliberately not accepted): the producer
+    is a fresh instance on re-entry, so skipping already-displayed lines would lose earlier models' statuses
+    and test results. Status XCom pushes are idempotent, so re-reading is safe.
+    """
     from airflow.providers.cncf.kubernetes.callbacks import ExecutionMode
     from kubernetes.client.exceptions import ApiException
     from urllib3.exceptions import HTTPError
 
-    if isinstance(since_time, str):  # newer providers may hand over the trigger event's serialized timestamp
-        import pendulum
-
-        try:
-            since_time = pendulum.parse(since_time.replace("Z", "+00:00"))
-        except (ValueError, TypeError):
-            since_time = None
-
     try:
-        since_seconds = (
-            math.ceil((datetime.datetime.now(tz=datetime.UTC) - since_time).total_seconds()) if since_time else None
-        )
         raw_logs = operator.client.read_namespaced_pod_log(
             name=pod.metadata.name,
             namespace=pod.metadata.namespace,
             container=operator.base_container_name,
             follow=follow,
             timestamps=False,
-            since_seconds=since_seconds,
             _preload_content=False,
         )
         for raw_line in raw_logs:

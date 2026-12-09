@@ -687,6 +687,8 @@ def test_operator_execute_with_flags(operator_class, kwargs, expected_args):
         patch(
             "airflow.providers.cncf.kubernetes.operators.pod.KubernetesPodOperator.hook",
             is_in_cluster=False,
+            # kubernetes>=37 models validate assignments, so the namespace must be a real string, not a MagicMock.
+            **{"get_namespace.return_value": "default"},
         ),
         patch("airflow.providers.cncf.kubernetes.operators.pod.KubernetesPodOperator.cleanup"),
         patch(

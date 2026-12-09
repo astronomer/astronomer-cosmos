@@ -194,7 +194,7 @@ def test_create_symlinks_missing_project_includes_bundle_hint_on_airflow3(tmp_pa
     [
         (Version("3.0.0"), "/absolute/dbt/project", True),
         (Version("3.1.2"), "/absolute/dbt/project", True),
-        (Version("2.10.0"), "/absolute/dbt/project", False),  # Airflow 2 has no DAG bundles
+        (Version("2.11.0"), "/absolute/dbt/project", False),  # Airflow 2 has no DAG bundles
         (Version("3.0.0"), "relative/dbt/project", False),  # relative paths are unaffected by bundle relocation
         (Version("3.0.0"), None, False),  # no path configured
     ],
@@ -240,6 +240,29 @@ def test_environ_context_manager():
     # Check if the original environment variables are still set
     assert "value1" == os.environ.get("VAR1")
     assert "value2" == os.environ.get("VAR2")
+
+
+def test_environ_stringifies_values(monkeypatch):
+    """``ProjectConfig.env_vars`` can hold non-string values, which ``os.environ`` rejects."""
+    monkeypatch.delenv("COSMOS_TEST_INT_VAR", raising=False)
+    with environ({"COSMOS_TEST_INT_VAR": 2}):
+        assert os.environ["COSMOS_TEST_INT_VAR"] == "2"
+    assert "COSMOS_TEST_INT_VAR" not in os.environ
+
+
+def test_environ_does_not_fail_when_a_new_variable_was_removed_inside(monkeypatch):
+    monkeypatch.delenv("COSMOS_TEST_NEW_VAR", raising=False)
+    with environ({"COSMOS_TEST_NEW_VAR": "value"}):
+        del os.environ["COSMOS_TEST_NEW_VAR"]
+    assert "COSMOS_TEST_NEW_VAR" not in os.environ
+
+
+def test_environ_restores_the_environment_when_a_value_is_rejected(monkeypatch):
+    monkeypatch.delenv("COSMOS_TEST_VALID_VAR", raising=False)
+    with pytest.raises(ValueError):
+        with environ({"COSMOS_TEST_VALID_VAR": "value", "COSMOS_TEST_INVALID_VAR": "null\x00byte"}):
+            pass
+    assert "COSMOS_TEST_VALID_VAR" not in os.environ
 
 
 @patch("os.chdir")

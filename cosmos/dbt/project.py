@@ -6,6 +6,7 @@ import sys
 from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
 import yaml
 from jinja2 import Environment
@@ -217,18 +218,19 @@ def get_partial_parse_path(project_dir_path: Path) -> Path:
 
 
 @contextmanager
-def environ(env_vars: dict[str, str]) -> Generator[None, None, None]:
+def environ(env_vars: dict[str, Any]) -> Generator[None, None, None]:
     """Temporarily set environment variables inside the context manager and restore
     when exiting.
     """
     original_env = {key: os.getenv(key) for key in env_vars}
-    os.environ.update(env_vars)
     try:
+        # Inside the ``try``: if a value is rejected (e.g. it contains a null byte), the ones already set are restored.
+        os.environ.update({key: str(value) for key, value in env_vars.items()})
         yield
     finally:
         for key, value in original_env.items():
             if value is None:
-                del os.environ[key]
+                os.environ.pop(key, None)
             else:
                 os.environ[key] = value
 

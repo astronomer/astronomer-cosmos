@@ -690,7 +690,7 @@ class DbtGraph:
         executed and the new value will be stored.
         """
         # if dbt deps, we can consider the md5 of the packages or deps file
-        cache_args = list(self.dbt_ls_args)
+        cache_args = [*self.dbt_ls_output_args, *self.dbt_ls_args]
         env_vars = self.env_vars
         if env_vars:
             envvars_str = json.dumps(env_vars, sort_keys=True)
@@ -702,6 +702,40 @@ class DbtGraph:
 
         logger.debug("Value of `dbt_ls_cache_key_args` for <%s>: %s", self.cache_key, cache_args)
         return cache_args
+
+    @cached_property
+    def dbt_ls_output_args(self) -> list[str]:
+        """
+        Output flags set while running dbt ls. They define the keys of the dbt ls output, so this information is also
+        used to define the dbt ls cache key.
+        """
+        # dbt fusion 2.0.0b26 `dbt ls --output json` returns, by default, less keys than dbt-core 1.10.
+        # Default keys returned by dbt-core: ['name', 'resource_type', 'package_name', 'original_file_path', 'unique_id', 'alias', 'config', 'tags', 'depends_on']
+        # Default keys returned by dbt fusion: ['name', 'package_name', 'path', 'resource_type', 'unique_id']
+        # Users can force previous Cosmos behaviour by setting pre_dbt_fusion to True.
+        specify_output_keys = (
+            not settings.pre_dbt_fusion or self.render_config.source_rendering_behavior != SourceRenderingBehavior.NONE
+        )
+
+        if specify_output_keys:
+            return [
+                "--output",
+                "json",
+                "--output-keys",
+                "name",
+                "unique_id",
+                "resource_type",
+                "depends_on",
+                "original_file_path",
+                "tags",
+                "config",
+                "freshness",
+                "fqn",
+            ]
+        return [
+            "--output",
+            "json",
+        ]
 
     @cached_property
     def _yaml_selectors_airflow_vars(self) -> list[str]:
@@ -921,40 +955,9 @@ class DbtGraph:
         on the selection arguments.
         """
 
-        # dbt fusion 2.0.0b26 `dbt ls --output json` returns, by default, less keys than dbt-core 1.10.
-        # Default keys returned by dbt-core: ['name', 'resource_type', 'package_name', 'original_file_path', 'unique_id', 'alias', 'config', 'tags', 'depends_on']
-        # Default keys returned by dbt fusion: ['name', 'package_name', 'path', 'resource_type', 'unique_id']
-        # Users can force previous Cosmos behaviour by setting pre_dbt_fusion to True.
-        specify_output_keys = (
-            not settings.pre_dbt_fusion or self.render_config.source_rendering_behavior != SourceRenderingBehavior.NONE
-        )
+        ls_command = [dbt_cmd, "ls", *self.dbt_ls_output_args]
 
-        if specify_output_keys:
-            ls_command = [
-                dbt_cmd,
-                "ls",
-                "--output",
-                "json",
-                "--output-keys",
-                "name",
-                "unique_id",
-                "resource_type",
-                "depends_on",
-                "original_file_path",
-                "tags",
-                "config",
-                "freshness",
-                "fqn",
-            ]
-        else:
-            ls_command = [
-                dbt_cmd,
-                "ls",
-                "--output",
-                "json",
-            ]
-
-        ls_args = self._dbt_ls_args(include_selection)
+        ls_args = self.dbt_ls_args if include_selection else self._dbt_ls_args(include_selection=False)
         ls_command.extend(self.local_flags)
         ls_command.extend(ls_args)
 
@@ -1091,10 +1094,13 @@ class DbtGraph:
         # C. (Non-practical) Middle performance and deps may become outdated: Users manage `dbt deps` outside of Cosmos and give pre-generated dbt packages. Dependencies may become outdated. More expensive than A, similar behaviour.
         # D. Middle performance and up-to-date deps: Users run `dbt deps` outside of Cosmos and give pre-generated dbt packages. Cosmos runs dbt deps taking into account those user-generated files.
 
-        create_symlinks(source_dir_path, dest_dir_path, ignore_dbt_packages=should_not_create_dbt_deps_symbolic_link)
+        with environ(self.env_vars):
+            create_symlinks(
+                source_dir_path, dest_dir_path, ignore_dbt_packages=should_not_create_dbt_deps_symbolic_link
+            )
 
-        if self.project.copy_dbt_packages:
-            copy_dbt_packages(source_dir_path, dest_dir_path)
+            if self.project.copy_dbt_packages:
+                copy_dbt_packages(source_dir_path, dest_dir_path)
 
     def load_via_dbt_ls_without_cache(self) -> None:
         """
@@ -1438,7 +1444,10 @@ class DbtGraph:
     def _load_nodes_from_manifest_data(self, manifest: dict[str, Any], project_path: Path) -> dict[str, DbtNode]:
         """Build a nodes dict from manifest resources (nodes, sources, exposures)."""
         resources = {**manifest.get("nodes", {}), **manifest.get("sources", {}), **manifest.get("exposures", {})}
-        packages_subpath = get_dbt_packages_subpath(project_path)
+        # env_vars may be an XComArg here, which is only resolved when the task runs
+        render_env_vars = self.env_vars if isinstance(self.env_vars, dict) else {}
+        with environ(render_env_vars):
+            packages_subpath = get_dbt_packages_subpath(project_path)
         manifest_metadata = manifest.get("metadata")
         manifest_project_name = manifest_metadata.get("project_name") if isinstance(manifest_metadata, dict) else None
         nodes: dict[str, DbtNode] = {}

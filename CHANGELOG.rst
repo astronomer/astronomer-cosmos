@@ -4,6 +4,12 @@ Changelog
 1.16.1a1 (2026-12-09)
 ---------------------
 
+Behaviour Changes
+
+These changes adjust observable behaviour. None of them break the public API, but they are worth reviewing before upgrading.
+
+* A failed ``dbt deps`` at task execution time now fails the task. Previously Cosmos only logged the failure and ran the dbt command with whatever packages were already in the project, so the task could succeed with outdated packages. This applies to every ``dbt deps`` failure and ignores ``skip_exit_code``, which only applies to the dbt command. **If your workers cannot reach the package sources and you ship pre-installed packages, set** ``install_dbt_deps=False`` **on** ``ProjectConfig`` **or** ``ExecutionConfig`` **so Cosmos uses them instead of running** ``dbt deps``. See #3173.
+
 Enhancements
 
 * When the watcher producer stops before a model finishes, for example on a DAG run timeout, the model's watcher task now logs when the model started and which producer task log to search, instead of only ``No XCom value found``, by @tatiana in #3201
@@ -15,6 +21,10 @@ Bug Fixes
 
 * Avoid tasks hanging or aborting when Cosmos starts dbt from a task process with live gRPC threads (grpcio 1.68 or later, for example with the Google Secret Manager secrets backend), by starting dbt with ``start_new_session=True`` instead of ``preexec_fn``, by @tatiana in #3199
 * The Snowflake profile mappings now convert ``"true"`` and ``"false"`` strings (any case, surrounding whitespace ignored) in the connection Extra fields ``insecure_mode`` and ``client_session_keep_alive`` to booleans. Previously the string was copied to the dbt profile as is, for example from a connection defined as a URI, and every dbt task failed with ``'false' is not valid under any of the given schemas``, by @delasy in #3224
+* Cosmos now resolves ``env_var()`` in the ``packages-install-path`` of ``dbt_project.yml`` with ``ProjectConfig.env_vars`` and the operator ``env`` before the worker environment, as dbt does. Previously a path that depended on a variable set only there was resolved to the wrong folder, so Cosmos symlinked the real packages folder into the temporary project and ``dbt deps`` failed with ``Cannot call rmtree on a symbolic link``, by @hkc-8010 in #3173
+* ``RedshiftUserPasswordProfileMapping`` now passes the connection Extra ``timeout`` to the dbt profile as ``connect_timeout``, the field dbt-redshift reads. Previously it was written as ``timeout``, which dbt ignored. ``profile_args`` can still override it, by @jroachgolf84 in #3182
+* Include the ``dbt ls`` output keys in the ``dbt ls`` cache key, so changing ``source_rendering_behavior`` or upgrading to a Cosmos release that requests different keys no longer serves cached output with the old keys. Every existing ``dbt ls`` cache entry is rebuilt once after upgrading, so the first DAG parse reruns ``dbt ls`` for every project, by @sohailshk in #3179
+* Fall back in ``ExecutionMode.WATCHER`` consumer sensors, including deferrable ones, when the producer ends ``upstream_failed`` or ``removed``, instead of polling or waiting until the timeout. The consumers now run their own ``dbt run --select <node>``, which fails with the dbt error if the upstream data is broken. When clearing a producer that never ran, clear it together with its consumers, by @pankajkoti in #3219
 
 Docs
 

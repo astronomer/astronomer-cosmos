@@ -142,6 +142,12 @@ class DbtNode:
     has_non_detached_test: bool = False
     downstream: list[str] = field(default_factory=lambda: [])
     fqn: list[str] | None = None
+    _bridged_task_parents: list[str] | None = field(default=None, init=False, repr=False, compare=False)
+
+    @property
+    def task_depends_on(self) -> list[str]:
+        """Parents for Airflow task wiring, without changing dbt lineage."""
+        return self.depends_on if self._bridged_task_parents is None else self._bridged_task_parents
 
     @property
     def file_path(self) -> Path:
@@ -938,7 +944,7 @@ class DbtGraph:
             load_method[method]()
 
         self.bridge_filtered_dependencies()
-        # Build reverse dependencies from the final, bridged graph.
+        # Build dbt reverse dependencies from the original lineage.
         self.update_node_dependency()
 
         logger.info("Total nodes: %i", len(self.nodes))
@@ -973,11 +979,9 @@ class DbtGraph:
         """Retrieve the dbt ls cache if enabled and available or run dbt ls"""
         if self.load_via_dbt_ls_cache():
             if self._has_unrendered_model_ancestors():
-                # The cached output only holds the selected nodes, so ordering across excluded
-                # nodes cannot be restored from it. Load live to recover those edges.
+                # Cached selected nodes are still valid; fetch only their missing lineage.
                 if self.profile_config:
-                    logger.info("Reloading the project with dbt ls to restore dependencies across excluded nodes...")
-                    self.load_via_dbt_ls_without_cache()
+                    self._load_via_dbt_ls(reuse_selected_nodes=True)
                 else:
                     logger.warning(
                         "Some selected nodes depend on excluded models, seeds or snapshots, but their "
@@ -1112,6 +1116,9 @@ class DbtGraph:
         * self.filtered_nodes
         """
         self.load_method = LoadMode.DBT_LS
+        self._load_via_dbt_ls()
+
+    def _load_via_dbt_ls(self, reuse_selected_nodes: bool = False) -> None:
         self.render_config.validate_dbt_command(fallback_cmd=self.execution_config.dbt_executable_path)
         dbt_cmd = self.render_config.dbt_executable_path
         dbt_cmd = dbt_cmd.as_posix() if isinstance(dbt_cmd, Path) else dbt_cmd
@@ -1172,15 +1179,22 @@ class DbtGraph:
                             _copy_cached_package_lockfile_to_project(latest_package_lockfile, tmpdir_path)
                     self.run_dbt_deps(dbt_cmd, tmpdir_path, env)
 
-                nodes = self.run_dbt_ls(dbt_cmd, self.project_path, tmpdir_path, env)
-                self.nodes = nodes
-                self.filtered_nodes = nodes
-                self._load_unfiltered_nodes_if_selection_gaps(dbt_cmd, tmpdir_path, env)
+                self._load_dbt_ls_graph(dbt_cmd, tmpdir_path, env, reuse_selected_nodes)
 
             if self.should_use_partial_parse_cache():
                 partial_parse_file = get_partial_parse_path(tmpdir_path)
                 if partial_parse_file.exists() and self.cache_dir:
                     cache._update_partial_parse_cache(partial_parse_file, self.cache_dir)
+
+    def _load_dbt_ls_graph(self, dbt_cmd: str, tmp_dir: Path, env: dict[str, str], reuse_selected_nodes: bool) -> None:
+        if reuse_selected_nodes:
+            self._load_unfiltered_nodes_via_dbt_ls(dbt_cmd, tmp_dir, env)
+            return
+        nodes = self.run_dbt_ls(dbt_cmd, self.project_path, tmp_dir, env)
+        self.nodes = nodes
+        self.filtered_nodes = nodes
+        if self._has_unrendered_model_ancestors():
+            self._load_unfiltered_nodes_via_dbt_ls(dbt_cmd, tmp_dir, env)
 
     def load_via_dbt_ls_file(self) -> None:
         """
@@ -1576,10 +1590,6 @@ class DbtGraph:
         )
         self.unfiltered_nodes = self.run_dbt_ls(dbt_cmd, self.project_path, tmp_dir, env, include_selection=False)
 
-    def _load_unfiltered_nodes_if_selection_gaps(self, dbt_cmd: str, tmp_dir: Path, env: dict[str, str]) -> None:
-        if self._has_unrendered_model_ancestors():
-            self._load_unfiltered_nodes_via_dbt_ls(dbt_cmd, tmp_dir, env)
-
     def _has_unrendered_model_ancestors(self) -> bool:
         """True when a rendered non-test node depends on an unrendered model, seed or snapshot.
 
@@ -1600,13 +1610,15 @@ class DbtGraph:
 
         When select/exclude removes a node that sits between two rendered nodes, the
         rendered subgraph loses the ordering between the two. For every rendered non-test
-        node, replace each unrendered parent by the closest rendered ancestors reachable
-        through it, so the Airflow tasks keep the ordering dbt enforces. Unrendered
-        parents that do not lead to any rendered ancestor (e.g. sources) are kept as-is,
-        and test nodes keep their own ``depends_on``.
+        node, use the closest rendered ancestors as task parents. Keep the original
+        dbt lineage for consumers like the Watcher freshness callback. An unrendered
+        parent with no rendered ancestor is also kept in the task dependencies, where
+        it cannot create an Airflow edge. Tests always use their original parents.
         """
         graph = self.unfiltered_nodes or self.nodes
         selected_ids = set(self.filtered_nodes)
+        for node in self.nodes.values():
+            node._bridged_task_parents = None
         unrendered_parent_ids = {
             parent_id
             for node in self.filtered_nodes.values()
@@ -1631,7 +1643,8 @@ class DbtGraph:
                     bridged_depends_on.extend(sorted(ancestors))
                 else:
                     bridged_depends_on.append(parent_id)
-            node.depends_on = list(dict.fromkeys(bridged_depends_on))
+            if bridged_depends_on != node.depends_on:
+                node._bridged_task_parents = list(dict.fromkeys(bridged_depends_on))
 
     def update_node_dependency(self) -> None:
         """

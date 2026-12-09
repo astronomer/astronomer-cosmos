@@ -4033,7 +4033,8 @@ class TestBridgeFilteredDependencies:
 
         graph.bridge_filtered_dependencies()
 
-        assert orders.depends_on == [raw.unique_id]
+        assert orders.task_depends_on == [raw.unique_id]
+        assert orders.depends_on == [stg.unique_id]
 
     def test_noop_when_selection_has_no_gaps(self):
         raw = _make_bridge_node("seed.proj.raw", DbtResourceType.SEED, [])
@@ -4043,8 +4044,8 @@ class TestBridgeFilteredDependencies:
 
         graph.bridge_filtered_dependencies()
 
-        assert orders.depends_on == [stg.unique_id]
-        assert stg.depends_on == [raw.unique_id]
+        assert orders.task_depends_on == [stg.unique_id]
+        assert stg.task_depends_on == [raw.unique_id]
 
     def test_multi_level_chain(self):
         seed = _make_bridge_node("seed.proj.raw", DbtResourceType.SEED, [])
@@ -4055,7 +4056,7 @@ class TestBridgeFilteredDependencies:
 
         graph.bridge_filtered_dependencies()
 
-        assert top.depends_on == [seed.unique_id]
+        assert top.task_depends_on == [seed.unique_id]
 
     def test_diamond_exclusions_converge_to_shared_ancestor(self):
         root = _make_bridge_node("seed.proj.root", DbtResourceType.SEED, [])
@@ -4066,7 +4067,7 @@ class TestBridgeFilteredDependencies:
 
         graph.bridge_filtered_dependencies()
 
-        assert top.depends_on == [root.unique_id]
+        assert top.task_depends_on == [root.unique_id]
 
     def test_keeps_parent_that_does_not_resolve_to_selected_ancestor(self):
         source = _make_bridge_node("source.proj.src", DbtResourceType.SOURCE, [])
@@ -4075,7 +4076,7 @@ class TestBridgeFilteredDependencies:
 
         graph.bridge_filtered_dependencies()
 
-        assert model.depends_on == [source.unique_id]
+        assert model.task_depends_on == [source.unique_id]
 
     def test_tests_keep_their_depends_on(self):
         raw = _make_bridge_node("seed.proj.raw", DbtResourceType.SEED, [])
@@ -4085,7 +4086,7 @@ class TestBridgeFilteredDependencies:
 
         graph.bridge_filtered_dependencies()
 
-        assert test.depends_on == [stg.unique_id]
+        assert test.task_depends_on == [stg.unique_id]
 
     def test_unselected_test_is_a_dead_end(self):
         base = _make_bridge_node("model.proj.base", DbtResourceType.MODEL, [])
@@ -4095,7 +4096,7 @@ class TestBridgeFilteredDependencies:
 
         graph.bridge_filtered_dependencies()
 
-        assert model.depends_on == [test.unique_id]
+        assert model.task_depends_on == [test.unique_id]
 
     def test_dependency_cycle_does_not_hang(self):
         node_a = _make_bridge_node("model.proj.a", DbtResourceType.MODEL, ["model.proj.b"])
@@ -4105,7 +4106,7 @@ class TestBridgeFilteredDependencies:
 
         graph.bridge_filtered_dependencies()
 
-        assert top.depends_on == [node_a.unique_id]
+        assert top.task_depends_on == [node_a.unique_id]
 
     def test_uses_unfiltered_nodes_when_available(self):
         seed = _make_bridge_node("seed.proj.raw", DbtResourceType.SEED, [])
@@ -4120,7 +4121,7 @@ class TestBridgeFilteredDependencies:
 
         graph.bridge_filtered_dependencies()
 
-        assert orders.depends_on == [seed.unique_id]
+        assert orders.task_depends_on == [seed.unique_id]
 
 
 class TestHasUnrenderedModelAncestors:
@@ -4177,13 +4178,13 @@ def test_load_via_manifest_with_selection_gap_bridges_dependencies():
     dbt_graph.load(method=LoadMode.DBT_MANIFEST)
 
     customers = dbt_graph.filtered_nodes["model.jaffle_shop.customers"]
-    assert customers.depends_on == [
+    assert customers.task_depends_on == [
         "seed.jaffle_shop.raw_customers",
         "seed.jaffle_shop.raw_orders",
         "seed.jaffle_shop.raw_payments",
     ]
     orders = dbt_graph.filtered_nodes["model.jaffle_shop.orders"]
-    assert orders.depends_on == ["seed.jaffle_shop.raw_orders", "seed.jaffle_shop.raw_payments"]
+    assert orders.task_depends_on == ["seed.jaffle_shop.raw_orders", "seed.jaffle_shop.raw_payments"]
     test_node = dbt_graph.filtered_nodes["test.jaffle_shop.not_null_orders_amount.106140f9fd"]
     assert test_node.depends_on == ["model.jaffle_shop.orders"]
     assert orders.has_test
@@ -4199,7 +4200,7 @@ def test_load_via_manifest_with_selection_gap_bridges_dependencies():
         assert set(node.downstream) == expected_downstream
 
 
-def test_load_via_dbt_ls_with_selection_gap_keeps_reverse_dependencies():
+def test_load_via_dbt_ls_with_selection_gap_keeps_dbt_lineage():
     graph = DbtGraph(project=ProjectConfig())
     raw = _make_bridge_node("seed.proj.raw", DbtResourceType.SEED, [])
     orders = _make_bridge_node("model.proj.orders", DbtResourceType.MODEL, ["model.proj.stg"])
@@ -4219,8 +4220,9 @@ def test_load_via_dbt_ls_with_selection_gap_keeps_reverse_dependencies():
     with patch.object(graph, "load_via_dbt_ls", side_effect=load_selected_nodes):
         graph.load(method=LoadMode.DBT_LS)
 
-    assert orders.depends_on == [raw.unique_id]
-    assert raw.downstream == [orders.unique_id]
+    assert orders.task_depends_on == [raw.unique_id]
+    assert orders.depends_on == ["model.proj.stg"]
+    assert raw.downstream == []
     assert orders.downstream == []
 
 
@@ -4232,21 +4234,53 @@ def test_load_via_dbt_ls_uses_cache_when_selection_has_no_gaps(mock_cache, mock_
     mock_live.assert_not_called()
 
 
-@patch.object(DbtGraph, "load_via_dbt_ls_without_cache")
-@patch.object(DbtGraph, "load_via_dbt_ls_cache", return_value=True)
-def test_load_via_dbt_ls_cache_hit_with_selection_gaps_reloads_live(mock_cache, mock_live):
+@pytest.mark.parametrize("include_seed", [False, True], ids=["marts-only", "seed-and-mart"])
+def test_load_via_dbt_ls_cache_hit_with_selection_gaps_fetches_only_lineage(tmp_path, include_seed):
+    profiles_yml = tmp_path / "profiles.yml"
+    profiles_yml.write_text("test: {}")
     graph = DbtGraph(
-        project=ProjectConfig(),
-        profile_config=ProfileConfig(
-            profile_name="test",
-            target_name="test",
-            profiles_yml_filepath=DBT_PROJECTS_ROOT_DIR / DBT_PROJECT_NAME / "profiles.yml",
-        ),
+        project=ProjectConfig(dbt_project_path=tmp_path),
+        profile_config=ProfileConfig(profile_name="test", target_name="test", profiles_yml_filepath=profiles_yml),
+        render_config=RenderConfig(select=["tag:marts"], exclude=["tag:staging"], dbt_executable_path="dbt"),
     )
-    orders = _make_bridge_node("model.proj.orders", DbtResourceType.MODEL, ["model.proj.stg"])
-    graph.filtered_nodes = {orders.unique_id: orders}
-    graph.load_via_dbt_ls()
-    mock_live.assert_called_once()
+    raw = _make_bridge_node("seed.proj.raw", DbtResourceType.SEED, [])
+    stg = _make_bridge_node("model.proj.stg", DbtResourceType.MODEL, [raw.unique_id])
+    orders = _make_bridge_node("model.proj.orders", DbtResourceType.MODEL, [stg.unique_id])
+    customers = _make_bridge_node("model.proj.customers", DbtResourceType.MODEL, [stg.unique_id])
+    selected = {orders.unique_id: orders}
+    selected.update({raw.unique_id: raw} if include_seed else {customers.unique_id: customers})
+    full_graph = {node.unique_id: node for node in (raw, stg, orders, customers)}
+
+    def load_cached_selection():
+        graph.nodes = selected
+        graph.filtered_nodes = selected
+        graph.load_method = LoadMode.DBT_LS_CACHE
+        return True
+
+    with (
+        patch.object(graph, "load_via_dbt_ls_cache", side_effect=load_cached_selection),
+        patch.object(graph.render_config, "validate_dbt_command"),
+        patch("cosmos.dbt.graph.run_command", return_value="full graph") as command,
+        patch("cosmos.dbt.graph.parse_dbt_ls_output", return_value=full_graph) as parse,
+        patch.object(graph, "save_dbt_ls_cache") as save,
+    ):
+        graph.load(method=LoadMode.DBT_LS)
+
+    command.assert_called_once()
+    argv = command.call_args.args[0]
+    assert argv[:2] == ["dbt", "ls"]
+    assert "--select" not in argv
+    assert "--exclude" not in argv
+    assert "depends_on" in argv
+    parse.assert_called_once_with(tmp_path, "full graph")
+    save.assert_not_called()
+    assert graph.load_method == LoadMode.DBT_LS_CACHE
+    assert graph.nodes is selected
+    assert graph.filtered_nodes is selected
+    assert orders.depends_on == [stg.unique_id]
+    assert orders.task_depends_on == [raw.unique_id if include_seed else stg.unique_id]
+    if not include_seed:
+        assert customers.task_depends_on == [stg.unique_id]
 
 
 @patch("cosmos.dbt.graph.settings")

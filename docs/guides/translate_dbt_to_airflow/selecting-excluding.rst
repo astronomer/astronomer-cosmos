@@ -69,12 +69,16 @@ example, with ``raw_orders`` (seed) -> ``stg_orders`` -> ``orders`` and ``exclud
 the ``orders`` task depends on the ``raw_orders`` seed task even though ``stg_orders`` is not
 rendered.
 
-With ``LoadMode.DBT_LS``, dbt applies the selection itself, so Cosmos runs one extra
-unfiltered ``dbt ls`` to recover the full graph, but only when a rendered node actually has an
-unrendered model, seed or snapshot parent. If a valid ``dbt ls`` cache exists but the project
-has such gaps, the cache is skipped and the project is loaded live so the ordering stays
-consistent between parses. Without a ``profile_config``, Cosmos cannot reload the project
-live, so it keeps the cached graph and logs a warning that task dependencies may be incomplete.
+The additional edges affect Airflow task ordering only; they do not change dbt lineage.
+Manifest and custom-parser loads can use the full graph they already have. With
+``LoadMode.DBT_LS``, a selected node that references a missing model, seed, or snapshot
+can trigger one unfiltered ``dbt ls`` to look for a rendered ancestor. This lookup can
+be needed even when it finds no edge to add. A valid cache hit still supplies the selected
+nodes, so the selected command is not rerun and the selected cache is not rewritten.
+
+A ``LoadMode.DBT_LS_FILE`` generated with selection filters cannot restore ordering through
+nodes missing from the file. Likewise, when a cache hit has no ``profile_config`` for a live
+lookup, Cosmos keeps the cached graph and warns that task dependencies may be incomplete.
 
 Examples:
 

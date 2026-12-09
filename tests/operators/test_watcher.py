@@ -4008,6 +4008,30 @@ class TestDbtTestWatcherOperator:
 class TestDefaultFreshnessCallback:
     """Tests for the _default_freshness_callback function."""
 
+    def test_task_ordering_bridge_does_not_make_a_mixed_lineage_model_stale(self):
+        from cosmos.constants import DbtResourceType
+        from cosmos.dbt.graph import DbtGraph, DbtNode
+
+        stale = "source.pkg.raw.stale"
+        clean = "source.pkg.raw.clean"
+        staging = DbtNode(
+            "model.pkg.staging", DbtResourceType.MODEL, [stale, clean], Path("/tmp"), Path("models/staging.sql")
+        )
+        mart = DbtNode(
+            "model.pkg.mart", DbtResourceType.MODEL, [staging.unique_id], Path("/tmp"), Path("models/mart.sql")
+        )
+        rendered_source = DbtNode(stale, DbtResourceType.SOURCE, [], Path("/tmp"), Path("models/sources.yml"))
+        graph = DbtGraph(project=ProjectConfig())
+        graph.nodes = {node.unique_id: node for node in (rendered_source, staging, mart)}
+        graph.filtered_nodes = {node.unique_id: node for node in (rendered_source, mart)}
+        sources_json = {"results": [{"unique_id": stale, "status": "error"}, {"unique_id": clean, "status": "pass"}]}
+
+        graph.bridge_filtered_dependencies()
+
+        assert mart.task_depends_on == [stale]
+        assert mart.depends_on == [staging.unique_id]
+        assert _default_freshness_callback(MagicMock(), None, None, graph.filtered_nodes, sources_json) == []
+
     def test_returns_empty_when_no_nodes(self):
         result = _default_freshness_callback(
             context=MagicMock(), dag=None, task_group=None, nodes=None, sources_json=None

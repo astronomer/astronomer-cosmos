@@ -559,52 +559,6 @@ def test_dbt_producer_watcher_operator_preserves_default_args_failure_callback()
     assert _user_cb in composed and _backup_xcom_to_variable in composed
 
 
-def test_dbt_producer_watcher_operator_forwards_extra_paths_to_clone():
-    """extra_paths flow through the inherited AbstractDbtLocalBase._clone_project for WATCHER.
-
-    The producer subclasses DbtLocalBaseOperator and does not override _clone_project,
-    so out-of-project paths (e.g. `- local: ../../dbt_utils` in packages.yml) are
-    materialised in the tmp clone exactly as for LOCAL execution. If a producer-
-    specific clone override is ever added, this test fails and flags that extra_paths
-    must be re-wired.
-    """
-    from pathlib import Path
-    from unittest.mock import patch
-
-    project_dir = Path("/fake/project")
-    tmp_dir_path = Path("/fake/tmp")
-    clone_dir = Path("/fake/tmp/__cosmos_extra_path_parent_0__/__cosmos_extra_path_parent_1__")
-
-    with (
-        patch("cosmos.operators.local.prepare_dbt_project_clone_dir", return_value=clone_dir),
-        patch("cosmos.operators.local.create_symlinks_for_extra_paths") as mock_extra,
-        patch("cosmos.operators.local.create_symlinks"),
-        patch("cosmos.operators.local.copy_manifest_file_if_exists"),
-    ):
-        op = DbtProducerWatcherOperator(
-            task_id="producer",
-            project_dir=str(project_dir),
-            profile_config=None,
-            extra_paths=["../../dbt_utils"],
-        )
-        result = op._clone_project(tmp_dir_path)
-
-    mock_extra.assert_called_once_with(project_dir, clone_dir, ["../../dbt_utils"])
-    assert result == clone_dir
-
-
-def test_dbt_run_watcher_operator_accepts_extra_paths():
-    """Consumers can fall back to running dbt locally on producer hard-kill, so they must
-    also accept and store extra_paths for the same inherited clone path."""
-    op = DbtRunWatcherOperator(
-        task_id="consumer",
-        project_dir=".",
-        profile_config=None,
-        extra_paths=["../../dbt_utils"],
-    )
-    assert op.extra_paths == ["../../dbt_utils"]
-
-
 @pytest.mark.parametrize(
     "event, expected_message",
     [
@@ -4674,3 +4628,25 @@ def test_consumer_logs_started_model_when_producer_is_killed(caplog):
 
     assert "[STARTED] Start: 09:26:17, Finish: N/A" in caplog.text
     assert "Search the log of task 'dbt_producer_watcher' for 'model.pkg.my_model'" in caplog.text
+
+
+def _make_project_with_shared_models(root: Path) -> Path:
+    """Create ``root/projects/my_project`` whose ``model-paths`` include ``../../shared_models``."""
+    (root / "shared_models").mkdir(parents=True)
+    (root / "shared_models" / "shared.sql").write_text("select 1")
+    project_path = root / "projects" / "my_project"
+    (project_path / "models").mkdir(parents=True)
+    (project_path / "dbt_project.yml").write_text('name: my_project\nmodel-paths: ["models", "../../shared_models"]\n')
+    return project_path
+
+
+def test_dbt_producer_watcher_operator_clone_includes_paths_outside_project(tmp_path):
+    """The producer reuses the local ``_clone_project``, so paths above the project root are available to it too."""
+    project_path = _make_project_with_shared_models(tmp_path / "dags")
+    tmp_dir = tmp_path / "tmp"
+    tmp_dir.mkdir()
+    operator = DbtProducerWatcherOperator(task_id="producer", project_dir=str(project_path), profile_config=None)
+
+    clone_dir = operator._clone_project(tmp_dir)
+
+    assert (clone_dir / "../../shared_models/shared.sql").read_text() == "select 1"

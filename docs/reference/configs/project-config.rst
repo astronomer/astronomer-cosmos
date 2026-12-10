@@ -11,6 +11,8 @@ variables that should be used for rendering and execution. It takes the followin
   location can differ between DAG parsing and task execution, so a hardcoded absolute path may not exist on the
   worker. Derive the path from your DAG file instead, e.g.
   ``(Path(__file__).parent / "dbt/my_dbt_project").absolute().as_posix()``. See :doc:`/getting_started/astro`.
+  If the project references paths outside this directory, for example ``model-paths: ["../shared"]`` or a
+  ``local:`` package, Cosmos makes them available automatically. See :ref:`paths-outside-project`.
 - ``models_relative_paths``: (new in v1.16) The path(s) to your models directories, relative to the ``dbt_project_path``. Accepts a
   single path or a list of paths, mirroring dbt's own support for multiple ``model-paths``. This defaults to ``["models"]``.
   Replaces ``models_relative_path``, deprecated since v1.16 and will be removed in Cosmos 2.0. The relative paths are
@@ -48,45 +50,6 @@ variables that should be used for rendering and execution. It takes the followin
 - ``partial_parse``: (new in v1.4) If True, then attempt to use the ``partial_parse.msgpack`` if it exists. This is only used
   for the ``LoadMode.DBT_LS`` load mode, and for the ``ExecutionMode.LOCAL`` and ``ExecutionMode.VIRTUALENV``
   execution modes. Due to the way that dbt `partial parsing works <https://docs.getdbt.com/reference/parsing#known-limitations>`_, it does not work with Cosmos profile mapping classes. To benefit from this feature, users have to set the ``profiles_yml_filepath`` argument in ``ProfileConfig``.
-- ``extra_paths``: (new in v1.17) A list of paths outside the dbt project directory that the project references and that
-  Cosmos should make available when it runs dbt. Cosmos runs dbt from a temporary copy of the project, which normally
-  contains only the contents of ``dbt_project_path``, so references to locations above the project root break.
-  Examples are a shared directory listed in ``dbt_project.yml`` as ``model-paths: ["models", "../shared_models"]``, or a
-  local package declared in ``packages.yml`` as ``- local: ../../shared_package``. Each entry may be absolute or
-  relative to ``dbt_project_path``, and is placed in the temporary copy at the same position relative to the project
-  root, so the relative references keep resolving. Everything stays inside the temporary directory, which Cosmos
-  removes afterwards. Used for rendering with ``LoadMode.DBT_LS`` and for execution with ``ExecutionMode.LOCAL``,
-  ``ExecutionMode.VIRTUALENV`` and ``ExecutionMode.WATCHER``. Keyword-only. Defaults to an empty list.
-
-  This is different from ``models_relative_paths``: those tell Cosmos which directories *inside* the project hold
-  models, while ``extra_paths`` makes directories *outside* the project available to dbt.
-
-Referencing paths outside the project
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-Given this layout, where ``my_project`` uses models and a local package from its parent directories:
-
-.. code-block:: text
-
-    dags/dbt/
-    ├── shared_models/
-    ├── packages/
-    │   └── my_utils/
-    └── projects/
-        └── my_project/
-            ├── dbt_project.yml   # model-paths: ["models", "../../shared_models"]
-            └── packages.yml      # - local: ../../packages/my_utils
-
-list both paths in ``extra_paths``, using the same relative form as in the dbt files:
-
-.. code-block:: python
-
-    from cosmos.config import ProjectConfig
-
-    config = ProjectConfig(
-        dbt_project_path="/usr/local/airflow/dags/dbt/projects/my_project",
-        extra_paths=["../../shared_models", "../../packages/my_utils"],
-    )
 
 Project config example
 ~~~~~~~~~~~~~~~~~~~~~~

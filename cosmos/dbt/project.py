@@ -210,134 +210,166 @@ def create_symlinks(project_path: Path, tmp_dir: Path, ignore_dbt_packages: bool
             os.symlink(project_path / child_name, tmp_dir / child_name)
 
 
-def _resolve_extra_source(project_path: Path, extra_path: str | Path) -> Path:
-    """Resolve an entry of ``extra_paths`` to an absolute path (relative entries are relative to the project root)."""
-    source = Path(extra_path)
-    if not source.is_absolute():
-        source = Path(project_path) / source
-    return source.resolve()
-
-
-def _relpath_to_project(source: Path, project_path: Path) -> str | None:
-    """
-    Return ``source`` expressed relative to ``project_path``, or ``None`` when no relative path exists.
-
-    On Windows ``os.path.relpath`` raises ``ValueError`` when the two paths are on different drives (e.g. the
-    project is on ``C:`` and an absolute extra path is on ``D:``). Such a path cannot be referenced relatively from
-    the project root, so it has no bearing on clone nesting and is materialised by dbt via its absolute path
-    directly; callers treat ``None`` as "nothing to reproduce / no nesting impact".
-    """
+def _load_yaml_mapping(file_path: Path) -> dict[str, Any]:
+    """Return the top-level mapping of a YAML file, or an empty dict when it is missing, unreadable or not a mapping."""
+    if not file_path.is_file():
+        return {}
     try:
-        return os.path.relpath(source, project_path)
-    except ValueError:
-        return None
+        with open(file_path) as fp:
+            content = yaml.safe_load(fp)
+    except (OSError, yaml.YAMLError):
+        logger.info("Unable to read the %s file", file_path.name)
+        return {}
+    return content if isinstance(content, dict) else {}
 
 
-def compute_extra_paths_parent_depth(project_path: Path, extra_paths: list[str | Path] | None) -> int:
+def _parent_depth(relative_path: str) -> int:
+    """Return how many leading ``..`` components a lexically normalised relative path has."""
+    depth = 0
+    for part in Path(relative_path).parts:
+        if part != os.pardir:
+            break
+        depth += 1
+    return depth
+
+
+def find_paths_outside_project(project_path: Path) -> list[str]:
     """
-    Return how many parent (``..``) levels the deepest *relative* entry in ``extra_paths`` reaches above the
-    dbt project root.
+    Return the paths that the dbt project references above its own root.
 
-    A reference such as ``model-paths: ["models", "../shared"]`` reaches one level up; a package declared as
-    ``- local: "../../dbt_utils"`` reaches two. Absolute entries, or entries that live inside the project, reach
-    zero. The result tells :func:`prepare_dbt_project_clone_dir` how deeply the project clone must be nested so
-    that every ``..`` reference stays inside the temporary tree.
+    Cosmos runs dbt from a temporary copy of the project that contains only the project directory. dbt resolves the
+    relative paths in the project files against the project root, so a reference above the root breaks in that copy.
+    This helper finds those references in:
+
+    * every ``*-paths`` list in ``dbt_project.yml`` (``model-paths``, ``macro-paths``, ``seed-paths``,
+      ``snapshot-paths``, ``test-paths``, ``analysis-paths``, ``docs-paths``, ``asset-paths`` and so on), for example
+      ``model-paths: ["models", "../shared_models"]``;
+    * every ``local:`` package in ``packages.yml`` and ``dependencies.yml``, for example
+      ``- local: ../../shared_package``.
+
+    Values are rendered with ``env_var()`` support, like ``packages-install-path``. Absolute paths are left out,
+    because dbt reads them directly and they work from the temporary copy unchanged. Paths inside the project are left
+    out too, as they are already in the copy.
+
+    :param project_path: The dbt project root directory.
+    :returns: The references as lexically normalised paths relative to the project root, each starting with ``..``
+        (for example ``../shared_models``). A reference inside another returned one is dropped, since it comes along
+        with its parent. The list is sorted.
     """
-    project_path = Path(project_path).resolve()
-    max_up = 0
-    for extra_path in extra_paths or []:
-        source = _resolve_extra_source(project_path, extra_path)
-        relative_to_project = _relpath_to_project(source, project_path)
-        if relative_to_project is None:  # e.g. a different Windows drive — no ``..`` chain, no nesting impact
+    project_path = Path(project_path)
+    references: list[str] = []
+
+    project_file = _load_yaml_mapping(project_path / DBT_PROJECT_FILENAME)
+    for key, value in project_file.items():
+        if isinstance(key, str) and key.endswith("-paths") and isinstance(value, list):
+            references.extend(entry for entry in value if isinstance(entry, str))
+
+    for dependencies_file_name in sorted(DBT_DEPENDENCIES_FILE_NAMES):
+        packages = _load_yaml_mapping(project_path / dependencies_file_name).get("packages")
+        if isinstance(packages, list):
+            references.extend(
+                package["local"]
+                for package in packages
+                if isinstance(package, dict) and isinstance(package.get("local"), str)
+            )
+
+    outside: set[str] = set()
+    for reference in references:
+        rendered = _resolve_env_var(reference) if "{{" in reference else reference
+        if not rendered or os.path.isabs(rendered):
             continue
-        rel_parts = Path(relative_to_project).parts
-        up = 0
-        for part in rel_parts:
-            if part == os.pardir:  # os.path.relpath emits all ``..`` components at the front
-                up += 1
-            else:
-                break
-        max_up = max(max_up, up)
-    return max_up
+        normalised = os.path.normpath(rendered)
+        if _parent_depth(normalised) == 0:
+            continue
+        if len(Path(normalised).parts) == _parent_depth(normalised):
+            # A bare ``..`` (or ``../..``) is an ancestor of the project itself, which the copy cannot reproduce.
+            logger.warning(
+                "Cosmos cannot include %s in the temporary dbt project copy: it is a parent of the project.", reference
+            )
+            continue
+        outside.add(normalised)
+
+    return sorted(
+        reference
+        for reference in outside
+        if not any(
+            other != reference and Path(reference).parts[: len(Path(other).parts)] == Path(other).parts
+            for other in outside
+        )
+    )
 
 
-def prepare_dbt_project_clone_dir(tmp_dir: Path, project_path: Path, extra_paths: list[str | Path] | None) -> Path:
+def compute_parent_depth(paths_outside_project: list[str]) -> int:
+    """
+    Return how many levels above the project root the deepest of ``paths_outside_project`` reaches.
+
+    ``../shared`` reaches one level and ``../../dbt_utils`` reaches two. The entries are the relative references that
+    :func:`find_paths_outside_project` returns, so the depth comes from how each path is written, not from where it
+    points on disk: a symbolic link anywhere along the way does not change it.
+    """
+    return max((_parent_depth(path) for path in paths_outside_project), default=0)
+
+
+def prepare_dbt_project_clone_dir(tmp_dir: Path, paths_outside_project: list[str]) -> Path:
     """
     Return the directory *inside* ``tmp_dir`` into which the dbt project should be cloned.
 
-    Cosmos clones the project into a temporary directory and runs dbt from there. When ``dbt_project.yml`` or
-    ``packages.yml`` reference paths above the project root (``../shared_models``, ``- local: "../../dbt_utils"``),
-    those references must keep resolving after the clone. They can only do so if the clone has enough parent
-    directories above it. A temporary directory sits directly under the OS temp root (e.g. ``/tmp/tmpXXXX``), so a
-    ``../../`` reference from there escapes to the filesystem root — an unwritable, unreadable location on a normal
-    worker, and a location shared between concurrent tasks.
+    References above the project root (``../shared_models``, ``- local: ../../dbt_utils``) can only keep resolving
+    in the clone if the clone has enough parent directories above it. A temporary directory sits directly under the
+    OS temp root (e.g. ``/tmp/tmpXXXX``), so a ``../../`` reference from there would escape to the filesystem root,
+    a location that is not writable on a normal worker and is shared between concurrent tasks.
 
-    This helper nests the clone ``compute_extra_paths_parent_depth`` levels below ``tmp_dir`` (using throwaway
-    placeholder parents whose names are irrelevant to dbt, which keys off ``--project-dir`` and the ``name:`` in
-    ``dbt_project.yml``). Every ``..`` reference then resolves to a sibling created *inside* ``tmp_dir``, which is
-    unique per invocation, writable, and cleaned up automatically when the temporary directory is torn down.
+    This helper nests the clone :func:`compute_parent_depth` levels below ``tmp_dir``, using placeholder parent
+    directories whose names do not matter to dbt. Every ``..`` reference then resolves to a sibling created inside
+    ``tmp_dir``, which is unique per invocation, writable, and removed with the temporary directory.
 
-    With no upward extra paths the clone directory is ``tmp_dir`` itself, so behaviour is unchanged for projects
-    that do not use this feature.
+    Without references above the project root the clone directory is ``tmp_dir`` itself, so behaviour is unchanged.
     """
     tmp_dir = Path(tmp_dir)
-    depth = compute_extra_paths_parent_depth(project_path, extra_paths)
+    depth = compute_parent_depth(paths_outside_project)
     if depth == 0:
-        # No upward references: the clone is the temporary directory itself, which already exists.
         return tmp_dir
     clone_dir = tmp_dir
     for level in range(depth):
-        clone_dir = clone_dir / f"__cosmos_extra_path_parent_{level}__"
+        clone_dir = clone_dir / f"__cosmos_parent_{level}__"
     clone_dir.mkdir(parents=True, exist_ok=True)
     return clone_dir
 
 
-def create_symlinks_for_extra_paths(project_path: Path, clone_dir: Path, extra_paths: list[str | Path]) -> None:
+def create_symlinks_for_paths_outside_project(
+    project_path: Path, clone_dir: Path, paths_outside_project: list[str]
+) -> None:
     """
-    Reproduce each of ``extra_paths`` inside the project clone at the same location it occupies relative to the
-    project root, so relative references in ``dbt_project.yml`` / ``packages.yml`` keep resolving.
+    Make each of ``paths_outside_project`` available in the project clone, at the same position relative to the
+    clone's root as it has relative to the project root, so the references in the project files keep resolving.
 
-    Cosmos runs dbt from a temporary clone of the project, symlinking (or copying) the project's own files into it.
-    Anything the ``dbt_project.yml`` references *outside* the project root – for example a shared models/sources
-    folder declared as ``model-paths: ["models", "../shared"]`` or a dbt local package declared in ``packages.yml``
-    as ``- local: "../shared_package"`` – is otherwise missing from the clone, so dbt cannot find it.
+    ``clone_dir`` must already be nested deeply enough (see :func:`prepare_dbt_project_clone_dir`) that every link
+    created here lives inside the temporary directory. Symbolic links are used, like :func:`create_symlinks`, so the
+    user's directories are never copied and read-only sources work.
 
-    ``clone_dir`` must already be nested deeply enough (see :func:`prepare_dbt_project_clone_dir`) that no
-    reproduced path escapes the temporary tree; every link created here therefore lives inside the temporary
-    directory and needs no explicit cleanup. Symbolic links are used (consistent with :func:`create_symlinks`), so
-    the user's source trees are never copied and read-only sources are supported.
+    Each link points at ``project_path`` joined with the reference as written (for example
+    ``/dags/dbt/my_project/../shared``), without resolving symbolic links first. The operating system then resolves
+    the ``..`` exactly as it does when dbt runs in the project directory itself, also when the project directory is a
+    symbolic link.
 
     :param project_path: The dbt project root the clone is built from.
-    :param clone_dir: The (possibly nested) directory the project was cloned into — the clone's project root.
-    :param extra_paths: Absolute paths, or paths relative to ``project_path``, to include in the clone.
+    :param clone_dir: The directory the project was cloned into, which is the clone's project root.
+    :param paths_outside_project: References returned by :func:`find_paths_outside_project`.
     """
     clone_dir = Path(clone_dir)
-    # Resolve consistently with ``compute_extra_paths_parent_depth`` (which drives the clone nesting depth): both
-    # must relativise against the *same* base, or ``relpath`` here could yield more ``..`` than the clone was
-    # nested for and the reproduced link would land outside the temp tree / where dbt won't look for it.
-    project_path = Path(project_path).resolve()
-
-    for extra_path in extra_paths:
-        source = _resolve_extra_source(project_path, extra_path)
-
+    for reference in paths_outside_project:
+        source = Path(os.path.join(Path(project_path).absolute(), reference))
         if not source.exists():
-            logger.warning("Skipping extra path %s because it does not exist.", source)
+            logger.warning("Skipping %s, referenced by the dbt project, because it does not exist.", source)
             continue
 
-        relative_to_project = _relpath_to_project(source, project_path)
-        if relative_to_project is None:
-            # No relative path exists (e.g. a different Windows drive); dbt resolves such an absolute reference
-            # directly, so there is nothing to reproduce in the clone.
-            logger.debug("Skipping extra path %s because it has no path relative to the project root.", source)
-            continue
-        destination = Path(os.path.normpath(clone_dir / relative_to_project))
-
-        if destination.is_symlink() and destination.resolve() == source:
-            # Already in place (e.g. the same extra path listed twice); nothing to do.
-            continue
+        destination = Path(os.path.normpath(clone_dir / reference))
         if destination.exists() or destination.is_symlink():
+            if os.path.realpath(destination) == os.path.realpath(source):
+                # Already available in the clone, for example through a link created for another reference.
+                continue
             logger.warning(
-                "Skipping extra path %s because destination %s already exists in the clone.",
+                "Skipping %s, referenced by the dbt project, because %s already exists in the temporary project copy.",
                 source,
                 destination,
             )
@@ -347,8 +379,7 @@ def create_symlinks_for_extra_paths(project_path: Path, clone_dir: Path, extra_p
         try:
             os.symlink(source, destination)
         except FileExistsError:
-            logger.debug("Extra path destination %s was created concurrently; reusing it.", destination)
-            continue
+            logger.debug("%s was created concurrently; reusing it.", destination)
 
 
 def get_partial_parse_path(project_dir_path: Path) -> Path:

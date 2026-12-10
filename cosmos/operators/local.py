@@ -63,8 +63,9 @@ from cosmos.dataset import get_dataset_alias_name, make_dataset_uri_builder
 from cosmos.dbt.project import (
     copy_dbt_packages,
     copy_manifest_file_if_exists,
-    create_symlinks_for_extra_paths,
+    create_symlinks_for_paths_outside_project,
     environ,
+    find_paths_outside_project,
     get_partial_parse_path,
     has_non_empty_dependencies_file,
     prepare_dbt_project_clone_dir,
@@ -244,7 +245,6 @@ class AbstractDbtLocalBase(AbstractDbtBase):
         invocation_mode: InvocationMode | None = None,
         install_deps: bool | str = True,
         copy_dbt_packages: bool = settings.default_copy_dbt_packages,
-        extra_paths: list[str | Path] | None = None,
         manifest_filepath: str = "",
         callback: str | Callable[..., Any] | list[str | Callable[..., Any]] | None = None,
         callback_args: dict[str, Any] | None = None,
@@ -288,7 +288,6 @@ class AbstractDbtLocalBase(AbstractDbtBase):
         )
         self.install_deps = install_deps if self._has_dependencies_file else False
         self.copy_dbt_packages = copy_dbt_packages
-        self.extra_paths = list(extra_paths) if extra_paths else []
 
         self.manifest_filepath = manifest_filepath
 
@@ -563,12 +562,13 @@ class AbstractDbtLocalBase(AbstractDbtBase):
         Clone the dbt project into a writable temporary directory and return the directory dbt should treat as the
         project root.
 
-        When ``extra_paths`` reference locations above the project root (e.g. ``- local: "../../dbt_utils"``), the
-        clone is nested inside ``tmp_dir_path`` so those ``..`` references resolve to siblings created *inside* the
-        temporary tree instead of escaping to the filesystem root. With no upward extra paths the returned directory
-        is ``tmp_dir_path`` itself, so behaviour is unchanged for projects that do not use this feature.
+        When the project references paths above its root (e.g. ``model-paths: ["models", "../shared"]`` or
+        ``- local: ../../dbt_utils`` in ``packages.yml``), the clone is nested inside ``tmp_dir_path`` and those paths
+        are linked next to it, so the ``..`` references resolve inside the temporary tree instead of escaping to the
+        filesystem root. Without such references the returned directory is ``tmp_dir_path`` itself.
         """
-        clone_dir = prepare_dbt_project_clone_dir(tmp_dir_path, Path(self.project_dir), self.extra_paths)
+        paths_outside_project = find_paths_outside_project(Path(self.project_dir))
+        clone_dir = prepare_dbt_project_clone_dir(tmp_dir_path, paths_outside_project)
         self.log.info(
             "Cloning project to writable temp directory %s from %s",
             clone_dir,
@@ -581,9 +581,9 @@ class AbstractDbtLocalBase(AbstractDbtBase):
             copy_dbt_packages(Path(self.project_dir), clone_dir)
             self.log.info("Completed copying dbt packages to temporary folder.")
 
-        if self.extra_paths:
-            self.log.info("Including extra paths in temporary folder: %s", self.extra_paths)
-            create_symlinks_for_extra_paths(Path(self.project_dir), clone_dir, self.extra_paths)
+        if paths_outside_project:
+            self.log.info("Including paths outside the dbt project in temporary folder: %s", paths_outside_project)
+            create_symlinks_for_paths_outside_project(Path(self.project_dir), clone_dir, paths_outside_project)
 
         copy_manifest_file_if_exists(self.manifest_filepath, clone_dir)
 
@@ -845,8 +845,8 @@ class AbstractDbtLocalBase(AbstractDbtBase):
             tmp_dir_path = Path(tmp_project_dir)
             env = {k: str(v) for k, v in env.items()}
 
-            # ``_clone_project`` may nest the clone inside the temporary directory to make ``extra_paths`` that live
-            # above the project root resolvable; use the returned directory as the effective dbt project root.
+            # ``_clone_project`` may nest the clone inside the temporary directory so that paths referenced above the
+            # project root resolve; use the returned directory as the effective dbt project root.
             with environ(env):
                 tmp_dir_path = self._clone_project(tmp_dir_path)
             tmp_project_dir = str(tmp_dir_path)

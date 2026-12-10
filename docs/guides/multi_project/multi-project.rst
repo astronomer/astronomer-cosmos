@@ -521,6 +521,9 @@ Install in each project via **packages.yml** or **dependencies.yml**:
       # Or from local path (for development)
       - local: ../shared_macros
 
+Cosmos makes a local package outside the project directory available when it runs dbt. See
+:ref:`paths-outside-project` for the execution modes this applies to.
+
 Use the macro with the package prefix:
 
 .. code-block:: sql+jinja

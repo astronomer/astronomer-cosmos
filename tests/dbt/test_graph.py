@@ -3976,67 +3976,6 @@ def test_add_downstream_nodes():
     assert dbt_graph.nodes.get(target_node).downstream == downstream_nodes
 
 
-@patch("cosmos.dbt.graph.create_symlinks_for_extra_paths")
-@patch("cosmos.dbt.graph.copy_dbt_packages")
-@patch("cosmos.dbt.graph.create_symlinks")
-def test_copy_or_create_symbolic_links_includes_extra_paths(
-    mock_create_symlinks, mock_copy_dbt_packages, mock_create_symlinks_for_extra_paths, tmp_path
-):
-    """_copy_or_create_symbolic_links nests the clone, forwards extra_paths, and returns the clone dir."""
-    source = DBT_PROJECTS_ROOT_DIR / DBT_PROJECT_NAME
-    dest = tmp_path / "clone"
-    project_config = ProjectConfig(dbt_project_path=source, extra_paths=["../dbt_sources"])
-    render_config = RenderConfig()
-    execution_config = ExecutionConfig(dbt_project_path=source)
-    profile_config = ProfileConfig(
-        profile_name="test",
-        target_name="test",
-        profiles_yml_filepath=source / "profiles.yml",
-    )
-    dbt_graph = DbtGraph(
-        project=project_config,
-        execution_config=execution_config,
-        profile_config=profile_config,
-        render_config=render_config,
-    )
-
-    result = dbt_graph._copy_or_create_symbolic_links(source, dest)
-
-    # A single ``../`` reference nests the clone one level below ``dest``; the helper is called with that clone dir.
-    assert result.parent == dest
-    mock_create_symlinks_for_extra_paths.assert_called_once_with(source, result, ["../dbt_sources"])
-
-
-@patch("cosmos.dbt.graph.create_symlinks_for_extra_paths")
-@patch("cosmos.dbt.graph.copy_dbt_packages")
-@patch("cosmos.dbt.graph.create_symlinks")
-def test_copy_or_create_symbolic_links_without_extra_paths(
-    mock_create_symlinks, mock_copy_dbt_packages, mock_create_symlinks_for_extra_paths, tmp_path
-):
-    """When no extra_paths are set, the helper is not called and the clone dir is the temp dir itself."""
-    source = DBT_PROJECTS_ROOT_DIR / DBT_PROJECT_NAME
-    dest = tmp_path / "clone"
-    project_config = ProjectConfig(dbt_project_path=source)
-    render_config = RenderConfig()
-    execution_config = ExecutionConfig(dbt_project_path=source)
-    profile_config = ProfileConfig(
-        profile_name="test",
-        target_name="test",
-        profiles_yml_filepath=source / "profiles.yml",
-    )
-    dbt_graph = DbtGraph(
-        project=project_config,
-        execution_config=execution_config,
-        profile_config=profile_config,
-        render_config=render_config,
-    )
-
-    result = dbt_graph._copy_or_create_symbolic_links(source, dest)
-
-    mock_create_symlinks_for_extra_paths.assert_not_called()
-    assert result == dest
-
-
 @pytest.mark.parametrize("copy_dbt_packages", [True, False])
 def test_copy_or_create_symbolic_links_resolves_packages_path_with_env_vars(copy_dbt_packages, tmp_path, monkeypatch):
     """The packages folder named by ``ProjectConfig.env_vars`` must not be symlinked, or ``dbt deps`` cannot replace it."""
@@ -4065,3 +4004,57 @@ def test_copy_or_create_symbolic_links_resolves_packages_path_with_env_vars(copy
     assert not (tmp_dir / "dbt_packages_RB").is_symlink()
     assert (tmp_dir / "dbt_packages_RB").is_dir() is copy_dbt_packages
     assert (tmp_dir / "models").is_symlink()
+
+
+def _make_project_with_shared_models(root: Path) -> Path:
+    """Create ``root/projects/my_project`` whose ``model-paths`` include ``../../shared_models``."""
+    (root / "shared_models").mkdir(parents=True)
+    (root / "shared_models" / "shared.sql").write_text("select 1")
+    project_path = root / "projects" / "my_project"
+    (project_path / "models").mkdir(parents=True)
+    (project_path / "dbt_project.yml").write_text('name: my_project\nmodel-paths: ["models", "../../shared_models"]\n')
+    return project_path
+
+
+def test_copy_or_create_symbolic_links_includes_paths_outside_project(tmp_path):
+    project_path = _make_project_with_shared_models(tmp_path / "dags")
+    dbt_graph = DbtGraph(project=ProjectConfig(dbt_project_path=project_path), render_config=RenderConfig())
+    tmp_dir = tmp_path / "tmp"
+    tmp_dir.mkdir()
+
+    clone_dir = dbt_graph._copy_or_create_symbolic_links(project_path, tmp_dir)
+
+    assert clone_dir.parent.parent == tmp_dir
+    assert (clone_dir / "dbt_project.yml").is_symlink()
+    assert (clone_dir / "../../shared_models/shared.sql").read_text() == "select 1"
+
+
+def test_copy_or_create_symbolic_links_without_paths_outside_project(tmp_path):
+    project_path = tmp_path / "project"
+    (project_path / "models").mkdir(parents=True)
+    (project_path / "dbt_project.yml").write_text("name: project\n")
+    dbt_graph = DbtGraph(project=ProjectConfig(dbt_project_path=project_path), render_config=RenderConfig())
+    tmp_dir = tmp_path / "tmp"
+    tmp_dir.mkdir()
+
+    assert dbt_graph._copy_or_create_symbolic_links(project_path, tmp_dir) == tmp_dir
+    assert sorted(os.listdir(tmp_dir)) == ["dbt_project.yml", "models"]
+
+
+def test_copy_or_create_symbolic_links_renders_paths_with_project_env_vars(tmp_path, monkeypatch):
+    monkeypatch.delenv("SHARED_DIR", raising=False)
+    root = tmp_path / "dags"
+    (root / "team_a").mkdir(parents=True)
+    project_path = root / "my_project"
+    project_path.mkdir()
+    (project_path / "dbt_project.yml").write_text("model-paths: [\"../{{ env_var('SHARED_DIR', 'missing') }}\"]\n")
+    dbt_graph = DbtGraph(
+        project=ProjectConfig(dbt_project_path=project_path, env_vars={"SHARED_DIR": "team_a"}),
+        render_config=RenderConfig(),
+    )
+    tmp_dir = tmp_path / "tmp"
+    tmp_dir.mkdir()
+
+    clone_dir = dbt_graph._copy_or_create_symbolic_links(project_path, tmp_dir)
+
+    assert (clone_dir.parent / "team_a").is_symlink()

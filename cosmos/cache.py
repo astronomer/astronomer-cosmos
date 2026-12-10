@@ -5,6 +5,7 @@ import errno
 import functools
 import hashlib
 import json
+import os
 import time
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
@@ -44,7 +45,7 @@ from cosmos.constants import (
     FILE_SCHEME_AIRFLOW_DEFAULT_CONN_ID_MAP,
     PACKAGE_LOCKFILE_YML,
 )
-from cosmos.dbt.project import get_partial_parse_path
+from cosmos.dbt.project import find_paths_outside_project, get_partial_parse_path
 from cosmos.log import get_logger
 from cosmos.settings import (
     cache_dir,
@@ -379,10 +380,39 @@ def _calculate_yaml_selectors_cache_current_version(
     return f"{dbt_project_hash},{yaml_selector_hash},{cache_key_hash}"
 
 
+def _create_dbt_project_version_hash(project_dir: Path) -> str:
+    """
+    Return a hash of the dbt project contents, including the paths the project references above its root.
+
+    dbt reads those paths (``../shared_models`` in ``model-paths``, ``- local: ../shared_package`` in
+    ``packages.yml``) as part of the project, so a change there must refresh the dbt ls cache as well. Projects
+    without such references get the same hash as :func:`cosmos.versioning._create_folder_version_hash`, so their
+    existing caches stay valid.
+
+    :param project_dir: Path to the dbt project directory
+    """
+    dbt_project_hash = _create_folder_version_hash(project_dir)
+    paths_outside_project = find_paths_outside_project(project_dir)
+    if not paths_outside_project:
+        return dbt_project_hash
+
+    hasher = hashlib.md5(dbt_project_hash.encode())
+    for reference in paths_outside_project:
+        path = Path(os.path.join(Path(project_dir).absolute(), reference))
+        hasher.update(b"\0" + reference.encode() + b"\0")
+        if path.is_dir():
+            hasher.update(_create_folder_version_hash(path).encode())
+        elif path.is_file():
+            hasher.update(path.read_bytes())
+    return hasher.hexdigest()
+
+
 def _calculate_dbt_ls_cache_current_version(cache_identifier: str, project_dir: Path, cmd_args: list[str]) -> str:
     """
     Taking into account the project directory contents and the command arguments, calculate the
     hash that represents the "dbt ls" command version - to be used to decide if the cache should be refreshed or not.
+    The project contents include the paths the project references above its root (see
+    :func:`_create_dbt_project_version_hash`).
 
     :param cache_identifier: Unique identifier of the cache (may include DbtDag or DbtTaskGroup information)
     :param project_path: Path to the target dbt project directory
@@ -392,7 +422,7 @@ def _calculate_dbt_ls_cache_current_version(cache_identifier: str, project_dir: 
 
     # Combined value for when the dbt project directory files were last modified
     # This is fast (e.g. 0.01s for jaffle shop, 0.135s for a 5k models dbt folder)
-    dbt_project_hash = _create_folder_version_hash(project_dir)
+    dbt_project_hash = _create_dbt_project_version_hash(project_dir)
 
     # The performance for the following will depend on the user's configuration
     hash_args = hashlib.md5("".join(cmd_args).encode()).hexdigest()

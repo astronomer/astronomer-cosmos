@@ -3066,56 +3066,6 @@ def test_test_clone_project(create_symlinks_mock, copy_dbt_packages_mock, caplog
     assert "Completed copying dbt packages to temporary folder." in caplog.text
 
 
-@patch("cosmos.operators.local.prepare_dbt_project_clone_dir")
-@patch("cosmos.operators.local.create_symlinks_for_extra_paths")
-@patch("cosmos.operators.local.copy_manifest_file_if_exists")
-@patch("cosmos.operators.local.create_symlinks")
-def test_clone_project_includes_extra_paths(
-    create_symlinks_mock, copy_manifest_mock, create_symlinks_for_extra_paths_mock, prepare_clone_mock
-):
-    """_clone_project forwards extra_paths to the helper and returns the (possibly nested) clone dir."""
-    project_dir = Path("/fake/project")
-    tmp_dir_path = Path("/fake/tmp")
-    clone_dir = Path("/fake/tmp/__cosmos_extra_path_parent_0__")
-    prepare_clone_mock.return_value = clone_dir
-
-    operator = DbtRunLocalOperator(
-        task_id="test",
-        project_dir=project_dir,
-        install_deps=False,
-        extra_paths=["../dbt_sources"],
-        profile_config=profile_config,
-    )
-    result = operator._clone_project(tmp_dir_path)
-
-    prepare_clone_mock.assert_called_once_with(tmp_dir_path, project_dir, ["../dbt_sources"])
-    create_symlinks_for_extra_paths_mock.assert_called_once_with(project_dir, clone_dir, ["../dbt_sources"])
-    assert result == clone_dir
-
-
-@patch("cosmos.operators.local.prepare_dbt_project_clone_dir")
-@patch("cosmos.operators.local.create_symlinks_for_extra_paths")
-@patch("cosmos.operators.local.copy_manifest_file_if_exists")
-@patch("cosmos.operators.local.create_symlinks")
-def test_clone_project_without_extra_paths_skips_helper(
-    create_symlinks_mock, copy_manifest_mock, create_symlinks_for_extra_paths_mock, prepare_clone_mock
-):
-    """When no extra_paths are configured, the helper is not invoked and the clone dir is the temp dir itself."""
-    tmp_dir_path = Path("/fake/tmp")
-    prepare_clone_mock.return_value = tmp_dir_path
-
-    operator = DbtRunLocalOperator(
-        task_id="test",
-        project_dir=Path("/fake/project"),
-        install_deps=False,
-        profile_config=profile_config,
-    )
-    result = operator._clone_project(tmp_dir_path)
-
-    create_symlinks_for_extra_paths_mock.assert_not_called()
-    assert result == tmp_dir_path
-
-
 @pytest.mark.parametrize(
     "invocation_mode, runner_attr, failed_result, expected_exception, expected_message",
     [
@@ -4406,7 +4356,7 @@ def test_run_command_diagnoses_a_failed_dbt_command_inside_the_project_directory
     tmp_path,
 ):
     mock_tmp_dir.return_value.__enter__.return_value = str(tmp_path)
-    # ``_clone_project`` returns the effective project root (the temp dir itself when no extra_paths are set).
+    # ``_clone_project`` returns the effective project root (the temp dir itself for this project).
     mock_clone_project.return_value = tmp_path
     mock_ensure_profile.return_value.__enter__.return_value = (tmp_path / "profiles.yml", {})
     mock_invoke_dbt.return_value = _failed_subprocess_result()
@@ -4610,3 +4560,41 @@ def test_mapped_task_renders_templated_conn_id():
     mapped_operator.render_template_fields(context)
 
     assert context["task"].profile_config.profile_mapping.conn_id == "rendered_conn"
+
+
+def _make_project_with_shared_models(root: Path) -> Path:
+    """Create ``root/projects/my_project`` whose ``model-paths`` include ``../../shared_models``."""
+    (root / "shared_models").mkdir(parents=True)
+    (root / "shared_models" / "shared.sql").write_text("select 1")
+    project_path = root / "projects" / "my_project"
+    (project_path / "models").mkdir(parents=True)
+    (project_path / "dbt_project.yml").write_text('name: my_project\nmodel-paths: ["models", "../../shared_models"]\n')
+    return project_path
+
+
+def test_clone_project_includes_paths_outside_project(tmp_path):
+    project_path = _make_project_with_shared_models(tmp_path / "dags")
+    tmp_dir = tmp_path / "tmp"
+    tmp_dir.mkdir()
+    operator = DbtRunLocalOperator(
+        task_id="test", project_dir=project_path, install_deps=False, profile_config=profile_config
+    )
+
+    clone_dir = operator._clone_project(tmp_dir)
+
+    assert clone_dir.parent.parent == tmp_dir
+    assert (clone_dir / "dbt_project.yml").is_symlink()
+    assert (clone_dir / "../../shared_models/shared.sql").read_text() == "select 1"
+
+
+def test_clone_project_without_paths_outside_project_returns_tmp_dir(tmp_path):
+    project_path = tmp_path / "project"
+    (project_path / "models").mkdir(parents=True)
+    (project_path / "dbt_project.yml").write_text("name: project\n")
+    tmp_dir = tmp_path / "tmp"
+    tmp_dir.mkdir()
+    operator = DbtRunLocalOperator(
+        task_id="test", project_dir=project_path, install_deps=False, profile_config=profile_config
+    )
+
+    assert operator._clone_project(tmp_dir) == tmp_dir

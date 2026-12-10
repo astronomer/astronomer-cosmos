@@ -260,16 +260,6 @@ class ProjectConfig:
         path or a list of paths. Keyword-only. Defaults to ``["seeds"]``
     :param snapshots_relative_paths: The relative path(s) to the dbt snapshots directories within the project. Accepts a
         single path or a list of paths. Keyword-only. Defaults to ``["snapshots"]``
-    :param extra_paths: Additional paths to include in the temporary project clone Cosmos builds before running dbt.
-        Cosmos runs dbt from a temporary copy of the project, so anything the ``dbt_project.yml`` references outside the
-        project root is otherwise unavailable. Use this to make such paths available — for example a shared models or
-        sources directory referenced as ``model-paths: ["models", "../shared_models"]``, or a dbt local package
-        declared in ``packages.yml`` as ``- local: ../shared_package``. Each entry may be an absolute path or a path
-        relative to ``dbt_project_path``, and is reproduced in the clone at the same location it occupies relative to
-        the project root, so relative references keep resolving. Used during rendering when ``LoadMode.DBT_LS`` is
-        selected, and during execution for the ``ExecutionMode.LOCAL``, ``ExecutionMode.VIRTUALENV`` and
-        ``ExecutionMode.WATCHER`` execution modes.
-        Keyword-only. Defaults to an empty list.
     """
 
     dbt_project_path: Path | None = None
@@ -282,7 +272,6 @@ class ProjectConfig:
     models_relative_paths: list[Path]
     seeds_relative_paths: list[Path]
     snapshots_relative_paths: list[Path]
-    extra_paths: list[str | Path]
     project_name: str
 
     def __init__(
@@ -303,7 +292,6 @@ class ProjectConfig:
         models_relative_paths: str | Path | list[str | Path] | None = None,
         seeds_relative_paths: str | Path | list[str | Path] | None = None,
         snapshots_relative_paths: str | Path | list[str | Path] | None = None,
-        extra_paths: list[str | Path] | None = None,
     ):
         models_relative_paths = _resolve_deprecated_relative_path(
             models_relative_paths, models_relative_path, "models", "models_relative_path", "models_relative_paths"
@@ -361,7 +349,6 @@ class ProjectConfig:
         self.partial_parse = partial_parse
         self.install_dbt_deps = install_dbt_deps
         self.copy_dbt_packages = copy_dbt_packages
-        self.extra_paths = list(extra_paths) if extra_paths else []
 
     @property
     def models_path(self) -> Path | None:

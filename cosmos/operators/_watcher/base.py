@@ -32,6 +32,7 @@ from cosmos.operators._watcher.aggregation import (
     push_test_result_or_aggregate,
 )
 from cosmos.operators._watcher.state import (
+    PRODUCER_NO_DBT_NODE_STATUS_STATES,
     DbtNodeStatus,
     ProducerTaskState,
     _iso_to_string,
@@ -777,12 +778,22 @@ class BaseConsumerSensor(BaseSensorOperator):
                 f"Watcher producer task '{self.producer_task_id}' failed before reporting results for {self._resource_label.lower()} '{self.model_unique_id}'. Check its logs for the underlying error."
             )
 
+        if reason == WatcherEventReason.PRODUCER_UP_FOR_RETRY and context["ti"].try_number <= 1:
+            # Two-step, like a failed node or producer: try 1 raises so the
+            # sensor's own retry (which the cluster policy moves to
+            # watcher_dbt_retry_queue) runs the fallback, instead of re-running
+            # a failed model on try 1 even when the sensor has retries=0.
+            raise AirflowException(
+                f"Watcher producer task '{self.producer_task_id}' is awaiting a retry that will skip; "
+                f"{self._resource_label.lower()} '{self.model_unique_id}' retries before falling back."
+            )
+
         if reason in (WatcherEventReason.PRODUCER_SKIPPED, WatcherEventReason.PRODUCER_UP_FOR_RETRY):
             logger.info(
                 "Watcher producer task '%s' cannot deliver a node result (%s). "
                 "Falling back to running dbt for %s '%s'.",
                 self.producer_task_id,
-                reason,
+                event.get("producer_state") or reason,
                 self._resource_label.lower(),
                 self.model_unique_id,
             )
@@ -960,15 +971,24 @@ class BaseConsumerSensor(BaseSensorOperator):
                     f"The dbt build command failed in producer task. Please check the log of task {self.producer_task_id} for details."
                 )
             else:
-                # This handles the scenario of tasks that failed with `State.UPSTREAM_FAILED`
+                # Failed producer on the first poke: fall back to a non-watcher run instead of raising.
                 return self._fallback_to_non_watcher_run(try_number, context)
 
-        if producer_task_state == ProducerTaskState.SKIPPED:
+        # No dbt node status will ever arrive (e.g. the producer is upstream_failed), so run the node instead of polling.
+        if producer_task_state in PRODUCER_NO_DBT_NODE_STATUS_STATES:
             return self._fallback_to_non_watcher_run(try_number, context)
 
         if is_producer_task_awaiting_retry(producer_task_state):
             # No status can arrive while the producer waits on a retry that
-            # self-skips, so fall back instead of polling until the skip lands.
+            # self-skips. Same two-step as the deferrable path: try 1 raises so
+            # the sensor's own retry (queued via watcher_dbt_retry_queue) runs
+            # the fallback; retries=0 surfaces the failure instead of re-running
+            # a failed model on try 1.
+            if try_number <= 1:
+                raise AirflowException(
+                    f"Watcher producer task '{self.producer_task_id}' is awaiting a retry that will skip; "
+                    f"{self._resource_label.lower()} '{self.model_unique_id}' retries before falling back."
+                )
             return self._fallback_to_non_watcher_run(try_number, context)
 
         self.poke_retry_number += 1

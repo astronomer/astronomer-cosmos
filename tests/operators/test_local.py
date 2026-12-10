@@ -11,9 +11,12 @@ import threading
 import zlib
 from importlib.metadata import PackageNotFoundError
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import ANY, MagicMock, PropertyMock, call, mock_open, patch
 from urllib.parse import urlparse
 
+import attrs
+import jinja2
 import pytest
 from airflow import DAG
 from airflow import __version__ as airflow_version
@@ -62,6 +65,7 @@ from cosmos.operators.local import (
     DbtTestLocalOperator,
     _read_target_sources_json,
 )
+from cosmos.operators.watcher import DbtConsumerWatcherSensor
 from cosmos.profiles import PostgresUserPasswordProfileMapping
 from tests.conftest import make_task_instance
 from tests.utils import new_test_dag
@@ -1232,7 +1236,7 @@ def test_run_operator_emits_events_without_openlineage_events_completes(caplog):
 @patch("cosmos.dataset.AIRFLOW_VERSION", new=version.Version("3.0.0"))
 @patch("cosmos.dataset.settings")
 def test_get_datasets_warns_uri_migration_once(mock_settings, caplog):
-    """get_datasets emits the Airflow 3 URI migration warning once, not once per dataset (#2778)."""
+    """get_datasets creates each Asset once, and emits the Airflow 3 URI migration warning once (#2778)."""
     mock_settings.use_dataset_airflow3_uri_standard = False
 
     class MockOutput:
@@ -1241,7 +1245,12 @@ def test_get_datasets_warns_uri_migration_once(mock_settings, caplog):
             self.name = name
 
     class MockEvent:
-        outputs = [MockOutput("db.public.t1"), MockOutput("db.public.t2"), MockOutput("db.public.t3")]
+        outputs = [
+            MockOutput("db.public.t1"),
+            MockOutput("db.public.t2"),
+            MockOutput("db.public.t3"),
+            MockOutput("db.public.t1"),
+        ]
 
     dbt_base_operator = ConcreteDbtLocalBaseOperator(
         profile_config=profile_config,
@@ -1513,24 +1522,245 @@ def test_operator_execute_without_flags(mock_build_and_run_cmd, operator_class):
     mock_build_and_run_cmd.assert_called_once_with(context={}, cmd_flags=[])
 
 
-@patch("cosmos.operators.local.DbtLocalBaseOperator._get_dbt_local_artifact_processor")
-def test_calculate_openlineage_events_completes_openlineage_errors(mock_get_processor, caplog):
-    instance = mock_get_processor.return_value.return_value
-    instance.parse = MagicMock(side_effect=KeyError)
-    caplog.set_level(logging.DEBUG)
-    dbt_base_operator = ConcreteDbtLocalBaseOperator(
+class _OLEvent:
+    """Minimal stand-in for an OpenLineage ``RunEvent``."""
+
+    def __init__(self, inputs=(), outputs=(), run_facets=None, job_facets=None):
+        self.inputs = list(inputs)
+        self.outputs = list(outputs)
+        self.run = SimpleNamespace(facets=run_facets or {})
+        self.job = SimpleNamespace(facets=job_facets or {})
+
+
+def _make_local_operator(**kwargs):
+    return ConcreteDbtLocalBaseOperator(
         profile_config=profile_config,
         task_id="my-task",
         project_dir=DBT_PROJ_DIR,
         should_store_compiled_sql=False,
+        **kwargs,
     )
 
-    dbt_base_operator.calculate_openlineage_events_completes(
-        env={}, project_dir=DBT_PROJ_DIR, dbt_command_line=dbt_base_operator.base_cmd + dbt_base_operator.dbt_cmd_flags
+
+@pytest.mark.parametrize(
+    "parsed, expected",
+    [
+        pytest.param(
+            SimpleNamespace(completes=["complete"], fails=["fail"], aborts=["abort"]),
+            ["complete", "fail", "abort"],
+            id="completes_fails_and_aborts",
+        ),
+        pytest.param(SimpleNamespace(completes=["complete"]), ["complete"], id="older_library_without_fails_or_aborts"),
+        pytest.param(
+            SimpleNamespace(completes=["complete"], fails=None, aborts=["abort"]),
+            ["complete", "abort"],
+            id="fails_is_none",
+        ),
+        pytest.param(SimpleNamespace(completes=[], fails=[], aborts=[]), [], id="no_events"),
+    ],
+)
+@patch("cosmos.operators.local.DbtLocalBaseOperator._get_dbt_local_artifact_processor")
+def test_calculate_openlineage_events_completes_stores_all_events(mock_get_processor, parsed, expected):
+    """COMPLETE, FAIL (failed tests) and ABORT (skipped tests) events are all stored, whatever the library version."""
+    mock_get_processor.return_value.return_value.parse.return_value = parsed
+    operator = _make_local_operator()
+
+    assert operator.calculate_openlineage_events_completes(env={}, project_dir=DBT_PROJ_DIR) is True
+
+    assert operator.openlineage_events_completes == expected
+
+
+@pytest.mark.parametrize(
+    "failure, expected_level",
+    [
+        pytest.param("loading", logging.WARNING, id="unexpected_error_loading_the_processor"),
+        pytest.param("construction", logging.WARNING, id="unexpected_error_building_the_processor"),
+        pytest.param("parse", logging.WARNING, id="unexpected_error_parsing"),
+        pytest.param("parse_result_without_completes", logging.WARNING, id="unexpected_parse_result"),
+        pytest.param("profiles_dir", logging.WARNING, id="unexpected_error_adding_the_profiles_dir"),
+        pytest.param("expected_error", logging.DEBUG, id="expected_error"),
+    ],
+)
+@patch("cosmos.operators.local.DbtLocalBaseOperator._get_dbt_local_artifact_processor")
+def test_calculate_openlineage_events_completes_never_raises(
+    mock_get_processor, failure, expected_level, caplog, monkeypatch
+):
+    """Any error while extracting lineage is logged, drops the stored events and restores the env: the task goes on."""
+    processor_class = mock_get_processor.return_value
+    if failure == "loading":
+        mock_get_processor.side_effect = RuntimeError("boom")
+    elif failure == "construction":
+        processor_class.side_effect = RuntimeError("boom")
+    elif failure == "parse":
+        processor_class.return_value.parse.side_effect = RuntimeError("boom")
+    elif failure == "parse_result_without_completes":
+        processor_class.return_value.parse.return_value = SimpleNamespace()
+    elif failure == "profiles_dir":
+        monkeypatch.setattr("cosmos.dbt.runner.is_dbt_v2", lambda: True)
+        monkeypatch.setattr(
+            DbtLocalBaseOperator, "_openlineage_requires_profiles_dir_in_run_results", staticmethod(lambda: True)
+        )
+        monkeypatch.setattr(
+            DbtLocalBaseOperator,
+            "_add_missing_profiles_dir_to_run_results",
+            staticmethod(MagicMock(side_effect=OSError("boom"))),
+        )
+    else:  # e.g. a command that doesn't produce the artifacts the processor needs
+        processor_class.return_value.parse.side_effect = KeyError("boom")
+    monkeypatch.delenv("COSMOS_TEST_OL_ENV", raising=False)
+    operator = _make_local_operator()
+    operator.openlineage_events_completes = [_OLEvent()]  # stale events of a previous run
+    caplog.set_level(logging.DEBUG)
+
+    result = operator.calculate_openlineage_events_completes(env={"COSMOS_TEST_OL_ENV": "x"}, project_dir=DBT_PROJ_DIR)
+
+    assert result is True
+    assert operator.openlineage_events_completes == []
+    assert "COSMOS_TEST_OL_ENV" not in os.environ
+    [record] = [r for r in caplog.records if r.getMessage() == "Unable to parse OpenLineage events"]
+    assert record.levelno == expected_level
+    assert record.exc_info is not None
+
+
+@patch("cosmos.operators.local.DbtLocalBaseOperator._get_dbt_local_artifact_processor")
+def test_calculate_openlineage_events_completes_sets_env_only_while_parsing(mock_get_processor, monkeypatch):
+    """The processor reads the dbt env vars from ``os.environ`` when built and when parsing; they're removed after."""
+    monkeypatch.delenv("COSMOS_TEST_OL_ENV", raising=False)
+    seen = []
+
+    def build_processor(**kwargs):
+        seen.append(os.environ.get("COSMOS_TEST_OL_ENV"))
+        processor = MagicMock()
+        processor.parse.side_effect = lambda: seen.append(os.environ.get("COSMOS_TEST_OL_ENV")) or SimpleNamespace(
+            completes=[]
+        )
+        return processor
+
+    mock_get_processor.return_value.side_effect = build_processor
+
+    _make_local_operator().calculate_openlineage_events_completes(
+        env={"COSMOS_TEST_OL_ENV": "value"}, project_dir=DBT_PROJ_DIR
     )
 
-    assert instance.parse.called
-    assert "Unable to parse OpenLineage events" in caplog.text
+    assert seen == ["value", "value"]
+    assert "COSMOS_TEST_OL_ENV" not in os.environ
+
+
+@pytest.mark.parametrize("stored_on", ["operator", "task_instance"])
+def test_get_openlineage_facets_on_complete_merges_all_stored_events(stored_on):
+    """Each dataset is reported once with the facets of all events (e.g. a model and its failed tests)."""
+    from openlineage.client.event_v2 import InputDataset, OutputDataset
+    from openlineage.client.facet_v2 import data_quality_assertions_dataset
+
+    namespace = "postgres://host:5432"
+    assertions = data_quality_assertions_dataset.DataQualityAssertionsDatasetFacet(
+        assertions=[data_quality_assertions_dataset.Assertion(assertion="not_null", success=False)]
+    )
+    source = InputDataset(namespace=namespace, name="db.public.source")
+    model = OutputDataset(namespace=namespace, name="db.public.model")
+    tested_model = InputDataset(
+        namespace=namespace, name="db.public.model", facets={"dataQualityAssertions": assertions}
+    )
+    events = [
+        _OLEvent(inputs=[source], outputs=[model], run_facets={"run": 1}, job_facets={"job": 1}),  # the model
+        _OLEvent(inputs=[source], outputs=[model]),  # e.g. a snapshot of it
+        _OLEvent(inputs=[tested_model], run_facets={"test_run": 2}, job_facets={"test_job": 2}),  # its failed tests
+    ]
+    operator = _make_local_operator()
+    task_instance = SimpleNamespace()
+    if stored_on == "operator":
+        operator.openlineage_events_completes = events
+    else:  # Airflow 2 stores the events on the task instance
+        delattr(operator, "openlineage_events_completes")
+        task_instance.openlineage_events_completes = events
+
+    facets = operator.get_openlineage_facets_on_complete(task_instance)
+
+    assert facets.inputs == [source, tested_model]
+    assert facets.outputs == [model]
+    assert facets.run_facets == {"run": 1, "test_run": 2}
+    assert facets.job_facets == {"job": 1, "test_job": 2}
+
+
+def test_get_openlineage_facets_on_complete_merges_test_run_facets():
+    """The ``test`` facets of several singular tests are merged instead of the last one overwriting the others."""
+
+    @attrs.define
+    class TestRunFacet:
+        tests: list
+
+    operator = _make_local_operator()
+    operator.openlineage_events_completes = [
+        _OLEvent(run_facets={"test": TestRunFacet(tests=["passed"]), "sql": "select 1"}),
+        _OLEvent(run_facets={"test": TestRunFacet(tests=["failed"])}),
+    ]
+
+    facets = operator.get_openlineage_facets_on_complete(operator)
+
+    assert facets.run_facets == {"test": TestRunFacet(tests=["passed", "failed"]), "sql": "select 1"}
+
+
+@pytest.mark.parametrize("test_status", ["pass", "fail", "skipped"])
+def test_calculate_openlineage_events_completes_with_the_real_processor(test_status, tmp_path):
+    """The real processor's events of a model and its tests reach the task's lineage, whatever the test result.
+
+    With openlineage-integration-common >= 1.47.0, failed and skipped tests are FAIL events (skipped tests will be
+    ABORT events once OpenLineage/OpenLineage#5214 is released, which this test can't check yet).
+    """
+    model, test = "model.proj.orders", "test.proj.not_null_orders_id"
+    node = {
+        "database": "db",
+        "schema": "public",
+        "description": "",
+        "config": {},
+        "columns": {},
+        "tags": [],
+        "meta": {},
+    }
+    manifest = {
+        "metadata": {"dbt_schema_version": "https://schemas.getdbt.com/dbt/manifest/v12.json"},
+        "nodes": {
+            model: {**node, "unique_id": model, "resource_type": "model", "name": "orders", "alias": "orders"},
+            test: {
+                **node,
+                "unique_id": test,
+                "resource_type": "test",
+                "name": "not_null_orders_id",
+                "attached_node": model,
+                "test_metadata": {"name": "not_null", "kwargs": {"column_name": "id"}},
+            },
+        },
+        "sources": {},
+        "parent_map": {model: [], test: [model]},
+    }
+    timing = [{"name": "execute", "started_at": "2026-01-01T00:00:00Z", "completed_at": "2026-01-01T00:00:01Z"}]
+    run_results = {
+        "metadata": {"dbt_schema_version": "https://schemas.getdbt.com/dbt/run-results/v6.json"},
+        "args": {"which": "build"},
+        "results": [
+            {"unique_id": unique_id, "status": status, "timing": timing, "failures": None}
+            for unique_id, status in ((model, "success"), (test, test_status))
+        ],
+    }
+    profile = {"type": "postgres", "host": "host", "port": 5432, "dbname": "db"}
+    (tmp_path / "dbt_project.yml").write_text("name: proj\nversion: '1.0'\nprofile: proj\n")
+    operator = _make_local_operator()
+
+    with patch(
+        "openlineage.common.provider.dbt.local.DbtLocalArtifactProcessor.get_dbt_metadata",
+        return_value=(manifest, run_results, profile, None),
+    ):
+        assert operator.calculate_openlineage_events_completes(env={}, project_dir=tmp_path) is True
+    facets = operator.get_openlineage_facets_on_complete(operator)
+
+    assert [dataset.name for dataset in facets.outputs] == ["db.public.orders"]
+    [orders] = [dataset for dataset in facets.inputs if dataset.name == "db.public.orders"]
+    [assertion] = orders.facets["dataQualityAssertions"].assertions
+    assert assertion.success is (test_status == "pass")
+    # The tested model is an outlet of the model run and an inlet of its tests
+    assert [asset.uri for asset in operator.get_datasets("inputs")] == [
+        asset.uri for asset in operator.get_datasets("outputs")
+    ]
 
 
 def _write_run_results(path: Path, args: dict | None) -> None:
@@ -1674,6 +1904,194 @@ def test_openlineage_requires_profiles_dir_in_run_results(installed_version, exp
 def test_openlineage_requires_profiles_dir_in_run_results_when_the_library_is_not_found():
     with patch("cosmos.operators.local.version", side_effect=PackageNotFoundError):
         assert DbtLocalBaseOperator._openlineage_requires_profiles_dir_in_run_results() is True
+
+
+def _write_versioned_model_artifacts(project_dir: Path) -> None:
+    """Write the dbt artifacts of a ``dbt run`` of a versioned model: ``stg_users`` (versions 1 and 2) reads ``raw.users``."""
+    (project_dir / "dbt_project.yml").write_text("name: my_project\n" "version: '1.0'\n" "profile: my_profile\n")
+    (project_dir / "profiles.yml").write_text(
+        "my_profile:\n"
+        "  target: dev\n"
+        "  outputs:\n"
+        "    dev:\n"
+        "      type: postgres\n"
+        "      host: my-host\n"
+        "      port: 5432\n"
+        "      dbname: my_db\n"
+        "      schema: my_schema\n"
+    )
+
+    target = project_dir / "target"
+    target.mkdir()
+
+    model_ids = {v: f"model.my_project.stg_users.v{v}" for v in (1, 2)}
+    source_id = "source.my_project.raw.users"
+
+    manifest = {
+        "metadata": {"dbt_schema_version": "https://schemas.getdbt.com/dbt/manifest/v12.json"},
+        "nodes": {
+            model_id: {
+                "unique_id": model_id,
+                "resource_type": "model",
+                "name": "stg_users",
+                "description": "",
+                "alias": f"stg_users_v{v}",
+                "version": v,
+                "latest_version": 2,
+                "database": "my_db",
+                "schema": "my_schema",
+                "columns": {},
+                "compiled_code": "select * from my_db.raw.users",
+            }
+            for v, model_id in model_ids.items()
+        },
+        "sources": {
+            source_id: {
+                "unique_id": source_id,
+                "resource_type": "source",
+                "name": "users",
+                "description": "",
+                "database": "my_db",
+                "schema": "raw",
+                "columns": {},
+            }
+        },
+        "parent_map": {model_id: [source_id] for model_id in model_ids.values()},
+    }
+
+    run_results = {
+        "metadata": {"dbt_schema_version": "https://schemas.getdbt.com/dbt/run-results/v6.json"},
+        "args": {"which": "run", "profiles_dir": str(project_dir)},
+        "results": [
+            {
+                "unique_id": model_id,
+                "status": "success",
+                "timing": [
+                    {
+                        "name": "execute",
+                        "started_at": "2026-01-01T00:00:00.000000Z",
+                        "completed_at": "2026-01-01T00:00:01.000000Z",
+                    }
+                ],
+                "adapter_response": {},
+            }
+            for model_id in model_ids.values()
+        ],
+    }
+
+    (target / "manifest.json").write_text(json.dumps(manifest))
+    (target / "run_results.json").write_text(json.dumps(run_results))
+
+
+@pytest.mark.parametrize(
+    "names_datasets_after_model_name",
+    [
+        pytest.param(False, id="library_uses_the_alias"),
+        # The alias is also kept when Cosmos applies its fallback for openlineage-integration-common 1.37.0 and older.
+        pytest.param(True, id="cosmos_fallback_applied"),
+    ],
+)
+@patch("cosmos.dataset.settings")
+def test_get_datasets_uses_the_alias_of_versioned_models(mock_settings, tmp_path, names_datasets_after_model_name):
+    """Regression for #2525: the outlet of a versioned model is the materialized relation, including ``_v1``."""
+    # Use the same URI standard on every Airflow version
+    mock_settings.use_dataset_airflow3_uri_standard = True
+    _write_versioned_model_artifacts(tmp_path)
+
+    operator = ConcreteDbtLocalBaseOperator(
+        profile_config=ProfileConfig(
+            profile_name="my_profile", target_name="dev", profiles_yml_filepath=tmp_path / "profiles.yml"
+        ),
+        task_id="my-task",
+        project_dir=tmp_path,
+        should_store_compiled_sql=False,
+    )
+
+    with patch(
+        "cosmos.operators.local.DbtLocalBaseOperator._openlineage_names_datasets_after_model_name",
+        return_value=names_datasets_after_model_name,
+    ):
+        operator.calculate_openlineage_events_completes(env={}, project_dir=tmp_path)
+
+    assert [asset.uri for asset in operator.get_datasets("outputs")] == [
+        "postgres://my-host:5432/my_db/my_schema/stg_users_v1",
+        "postgres://my-host:5432/my_db/my_schema/stg_users_v2",
+    ]
+
+    # Sources keep their name, as they have no alias. Both models share the source, which is deduplicated.
+    assert [asset.uri for asset in operator.get_datasets("inputs")] == ["postgres://my-host:5432/my_db/raw/users"]
+
+
+@pytest.mark.parametrize(
+    "installed_version, expected",
+    [("1.23.0", True), ("1.37.0", True), ("1.38.0", False), ("1.43.0", False), ("not a version", True)],
+)
+def test_openlineage_names_datasets_after_model_name(installed_version, expected):
+    with patch("cosmos.operators.local.version", return_value=installed_version):
+        assert DbtLocalBaseOperator._openlineage_names_datasets_after_model_name() is expected
+
+
+def test_openlineage_names_datasets_after_model_name_when_the_library_is_not_found():
+    with patch("cosmos.operators.local.version", side_effect=PackageNotFoundError):
+        assert DbtLocalBaseOperator._openlineage_names_datasets_after_model_name() is True
+
+
+def test_name_openlineage_datasets_after_alias():
+    """The processor reads model, seed and snapshot nodes with their alias as name; other nodes are unchanged."""
+    nodes = {
+        "model.p.stg_users.v1": {"name": "stg_users", "alias": "stg_users_v1"},
+        "model.p.stg_users.v2": {"name": "stg_users", "alias": "stg_users_v2"},
+        "model.p.orders": {"name": "orders", "alias": "custom_orders"},
+        "seed.p.countries": {"name": "countries", "alias": "countries"},
+        "snapshot.p.users_snapshot": {"name": "users_snapshot", "alias": "users_history"},
+        "model.p.no_alias": {"name": "no_alias"},
+        "test.p.not_null_orders_id": {"name": "not_null_orders_id", "alias": "not_null_orders_id_alias"},
+    }
+    sources = {"source.p.raw.users": {"name": "users"}}
+    manifest = {"nodes": nodes, "sources": sources, "parent_map": {}}
+    processor = MagicMock()
+    processor.get_dbt_metadata.return_value = (manifest, "run_results", "profile", "catalog")
+
+    DbtLocalBaseOperator._name_openlineage_datasets_after_alias(processor)
+    new_manifest, *other_metadata = processor.get_dbt_metadata()
+
+    assert {unique_id: node["name"] for unique_id, node in new_manifest["nodes"].items()} == {
+        "model.p.stg_users.v1": "stg_users_v1",
+        "model.p.stg_users.v2": "stg_users_v2",
+        "model.p.orders": "custom_orders",
+        "seed.p.countries": "countries",
+        "snapshot.p.users_snapshot": "users_history",
+        "model.p.no_alias": "no_alias",
+        "test.p.not_null_orders_id": "not_null_orders_id",
+    }
+    assert new_manifest["sources"] == sources
+    assert other_metadata == ["run_results", "profile", "catalog"]
+    # The manifest read by the processor is not changed in place.
+    assert nodes["model.p.stg_users.v1"]["name"] == "stg_users"
+
+
+@patch("cosmos.operators.local.DbtLocalBaseOperator._name_openlineage_datasets_after_alias")
+@patch("cosmos.operators.local.DbtLocalBaseOperator._get_dbt_local_artifact_processor")
+@pytest.mark.parametrize("names_datasets_after_model_name", [True, False])
+def test_calculate_openlineage_events_completes_names_datasets_after_alias_only_when_needed(
+    mock_get_processor, mock_name_after_alias, names_datasets_after_model_name
+):
+    instance = mock_get_processor.return_value.return_value
+    instance.parse.return_value = MagicMock(completes=[])
+    dbt_base_operator = ConcreteDbtLocalBaseOperator(
+        profile_config=profile_config, task_id="my-task", project_dir=DBT_PROJ_DIR, should_store_compiled_sql=False
+    )
+
+    with patch(
+        "cosmos.operators.local.DbtLocalBaseOperator._openlineage_names_datasets_after_model_name",
+        return_value=names_datasets_after_model_name,
+    ):
+        dbt_base_operator.calculate_openlineage_events_completes(env={}, project_dir=DBT_PROJ_DIR)
+
+    if names_datasets_after_model_name:
+        mock_name_after_alias.assert_called_once_with(instance)
+    else:
+        mock_name_after_alias.assert_not_called()
 
 
 def test_dbt_local_artifact_processor_imported_lazily():
@@ -2646,6 +3064,195 @@ def test_test_clone_project(create_symlinks_mock, copy_dbt_packages_mock, caplog
     assert f"Cloning project to writable temp directory {tmp_dir_path} from {project_dir}" in caplog.text
     assert "Copying dbt packages to temporary folder." in caplog.text
     assert "Completed copying dbt packages to temporary folder." in caplog.text
+
+
+@pytest.mark.parametrize(
+    "invocation_mode, runner_attr, failed_result, expected_exception, expected_message",
+    [
+        (
+            InvocationMode.SUBPROCESS,
+            "run_subprocess",
+            FullOutputSubprocessResult(exit_code=2, output="error", full_output=["error"]),
+            AirflowException,
+            r"^dbt deps failed with exit code 2, so the dbt command was not run\.$",
+        ),
+        (
+            InvocationMode.DBT_RUNNER,
+            "run_dbt_runner",
+            MagicMock(success=False, exception=OSError("Cannot call rmtree on a symbolic link")),
+            CosmosDbtRunError,
+            r"^dbt deps failed, so the dbt command was not run: Cannot call rmtree on a symbolic link$",
+        ),
+    ],
+)
+def test_install_dependencies_raises_when_dbt_deps_fails(
+    invocation_mode, runner_attr, failed_result, expected_exception, expected_message, tmp_path
+):
+    """A failed ``dbt deps`` must fail the task instead of letting the main command run with stale packages."""
+    operator = ConcreteDbtLocalBaseOperator(
+        profile_config=profile_config, task_id="my-task", project_dir=DBT_PROJ_DIR, invocation_mode=invocation_mode
+    )
+    with patch.object(DbtLocalBaseOperator, runner_attr, return_value=failed_result) as runner_mock:
+        with pytest.raises(expected_exception, match=expected_message):
+            operator._install_dependencies(tmp_path, [], {})
+    assert runner_mock.call_args.kwargs["command"][1] == "deps"
+
+
+def test_install_dependencies_adds_dbt_failure_details_to_the_error(tmp_path):
+    operator = ConcreteDbtLocalBaseOperator(
+        profile_config=profile_config,
+        task_id="my-task",
+        project_dir=DBT_PROJ_DIR,
+        invocation_mode=InvocationMode.SUBPROCESS,
+    )
+    output = ["[error] [PackageError (dbt1301)]: could not resolve package dbt_utils"]
+    failed_result = FullOutputSubprocessResult(exit_code=1, output=output[0], full_output=output)
+    with patch.object(DbtLocalBaseOperator, "run_subprocess", return_value=failed_result):
+        with pytest.raises(AirflowException) as exc_info:
+            operator._install_dependencies(tmp_path, [], {})
+    assert str(exc_info.value) == (
+        "dbt deps failed with exit code 1, so the dbt command was not run. Details:\n"
+        "PackageError (dbt1301): could not resolve package dbt_utils"
+    )
+
+
+def test_install_dependencies_fails_instead_of_skipping_on_skip_exit_code(tmp_path):
+    """``skip_exit_code`` is meant for the dbt command, so a ``dbt deps`` exiting with it still fails the task."""
+    operator = ConcreteDbtLocalBaseOperator(
+        profile_config=profile_config,
+        task_id="my-task",
+        project_dir=DBT_PROJ_DIR,
+        invocation_mode=InvocationMode.SUBPROCESS,
+        skip_exit_code=1,
+    )
+    failed_result = FullOutputSubprocessResult(exit_code=1, output="error", full_output=["error"])
+    with patch.object(DbtLocalBaseOperator, "run_subprocess", return_value=failed_result):
+        with pytest.raises(AirflowException, match="dbt deps failed with exit code 1") as exc_info:
+            operator._install_dependencies(tmp_path, [], {})
+    assert not isinstance(exc_info.value, AirflowSkipException)
+
+
+def test_install_dependencies_raises_when_dbt_runner_deps_fails_without_exception(tmp_path):
+    operator = ConcreteDbtLocalBaseOperator(
+        profile_config=profile_config,
+        task_id="my-task",
+        project_dir=DBT_PROJ_DIR,
+        invocation_mode=InvocationMode.DBT_RUNNER,
+    )
+    with patch.object(DbtLocalBaseOperator, "run_dbt_runner", return_value=MagicMock(success=False, exception=None)):
+        with pytest.raises(CosmosDbtRunError, match=r"^dbt deps failed, so the dbt command was not run\.$"):
+            operator._install_dependencies(tmp_path, [], {})
+
+
+def test_install_dependencies_succeeds_when_dbt_deps_succeeds(tmp_path):
+    operator = ConcreteDbtLocalBaseOperator(
+        profile_config=profile_config,
+        task_id="my-task",
+        project_dir=DBT_PROJ_DIR,
+        invocation_mode=InvocationMode.SUBPROCESS,
+    )
+    ok_result = FullOutputSubprocessResult(exit_code=0, output="", full_output=[])
+    with patch.object(DbtLocalBaseOperator, "run_subprocess", return_value=ok_result) as runner_mock:
+        operator._install_dependencies(tmp_path, [], {})
+    runner_mock.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "invocation_mode, runner_attr, failed_deps_result, expected_exception",
+    [
+        (
+            InvocationMode.SUBPROCESS,
+            "run_subprocess",
+            FullOutputSubprocessResult(exit_code=2, output="error", full_output=["error"]),
+            AirflowException,
+        ),
+        (
+            InvocationMode.DBT_RUNNER,
+            "run_dbt_runner",
+            MagicMock(success=False, exception=OSError("Cannot call rmtree on a symbolic link")),
+            CosmosDbtRunError,
+        ),
+    ],
+)
+@patch("cosmos.config.ProfileConfig.ensure_profile")
+def test_run_command_does_not_run_dbt_command_after_dbt_deps_fails(
+    mock_ensure_profile, invocation_mode, runner_attr, failed_deps_result, expected_exception, tmp_path
+):
+    project_dir = tmp_path / "project"
+    project_dir.mkdir()
+    (project_dir / "packages.yml").write_text("packages:\n  - package: dbt-labs/dbt_utils\n    version: 1.1.1\n")
+    (project_dir / "dbt_project.yml").write_text("name: project\n")
+    mock_ensure_profile.return_value.__enter__.return_value = (Path("/path/to/profile"), {})
+    operator = ConcreteDbtLocalBaseOperator(
+        profile_config=profile_config,
+        task_id="my-task",
+        project_dir=project_dir,
+        install_deps=True,
+        emit_datasets=False,
+        invocation_mode=invocation_mode,
+    )
+    invoked_commands = []
+
+    def fake_runner(command, env, cwd, **kwargs):
+        invoked_commands.append(command[1])
+        return failed_deps_result
+
+    with (
+        patch.object(DbtLocalBaseOperator, runner_attr, side_effect=fake_runner),
+        patch.object(DbtLocalBaseOperator, "_handle_post_execution") as post_execution_mock,
+        pytest.raises(expected_exception, match="dbt deps failed"),
+    ):
+        operator.run_command(
+            cmd=["dbt", "run"],
+            env={},
+            context={"run_id": "test_run_id", "task_instance": MagicMock()},
+        )
+
+    assert invoked_commands == ["deps"]
+    post_execution_mock.assert_not_called()
+
+
+@patch("cosmos.config.ProfileConfig.ensure_profile")
+def test_run_command_resolves_packages_path_with_operator_env(mock_ensure_profile, tmp_path, monkeypatch):
+    """The temp project must not contain a symlink to the packages folder that ``dbt deps`` will recreate,
+    when ``packages-install-path`` depends on a variable that is only set in the operator ``env``."""
+    monkeypatch.delenv("dbt_packages_suffix", raising=False)
+    project_dir = tmp_path / "project"
+    (project_dir / "dbt_packages_RB").mkdir(parents=True)
+    (project_dir / "packages.yml").write_text("packages:\n  - package: dbt-labs/dbt_utils\n    version: 1.1.1\n")
+    (project_dir / "dbt_project.yml").write_text(
+        "name: project\n"
+        'packages-install-path: \'dbt_packages{{ "_" + env_var("dbt_packages_suffix","") '
+        'if env_var("dbt_packages_suffix","")!="" }}\'\n'
+    )
+    mock_ensure_profile.return_value.__enter__.return_value = (Path("/path/to/profile"), {})
+    operator = ConcreteDbtLocalBaseOperator(
+        profile_config=profile_config,
+        task_id="my-task",
+        project_dir=project_dir,
+        install_deps=True,
+        emit_datasets=False,
+        invocation_mode=InvocationMode.SUBPROCESS,
+    )
+    packages_folder_was_symlinked = []
+
+    def fake_run_subprocess(command, env, cwd, **kwargs):
+        if command[1] == "deps":
+            packages_folder_was_symlinked.append(os.path.lexists(Path(cwd) / "dbt_packages_RB"))
+        return FullOutputSubprocessResult(exit_code=0, output="", full_output=[])
+
+    with (
+        patch.object(DbtLocalBaseOperator, "run_subprocess", side_effect=fake_run_subprocess),
+        patch.object(DbtLocalBaseOperator, "_handle_post_execution"),
+        patch.object(DbtLocalBaseOperator, "calculate_openlineage_events_completes", return_value=False),
+    ):
+        operator.run_command(
+            cmd=["dbt", "run"],
+            env={"dbt_packages_suffix": "RB"},
+            context={"run_id": "test_run_id", "task_instance": MagicMock()},
+        )
+
+    assert packages_folder_was_symlinked == [False]
 
 
 @patch("cosmos.operators.local.AbstractDbtLocalBase.store_freshness_json")
@@ -3811,3 +4418,143 @@ def test_run_command_does_not_diagnose_the_source_freshness_check(
         )
 
     mock_diagnose.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "conn_id_template",
+    ["{{ params.conn_id }}", "{% if params.conn_id %}{{ params.conn_id }}{% endif %}"],
+)
+def test_render_template_fields_renders_templated_conn_id_on_a_copy(conn_id_template):
+    templated_profile_config = ProfileConfig(
+        profile_name="default",
+        target_name="dev",
+        profile_mapping=PostgresUserPasswordProfileMapping(
+            conn_id=conn_id_template,
+            profile_args={"schema": "public"},
+        ),
+    )
+    operator = DbtRunLocalOperator(
+        task_id="run",
+        project_dir="my/dir",
+        profile_config=templated_profile_config,
+    )
+
+    operator.render_template_fields({"params": {"conn_id": "rendered_conn"}})
+
+    assert operator.profile_config.profile_mapping.conn_id == "rendered_conn"
+    assert templated_profile_config.profile_mapping.conn_id == conn_id_template
+
+
+def test_render_template_fields_twice_keeps_the_rendered_conn_id():
+    operator = DbtRunLocalOperator(
+        task_id="run",
+        project_dir="my/dir",
+        profile_config=ProfileConfig(
+            profile_name="default",
+            target_name="dev",
+            profile_mapping=PostgresUserPasswordProfileMapping(
+                conn_id="{{ params.conn_id }}",
+                profile_args={"schema": "public"},
+            ),
+        ),
+    )
+    context = {"params": {"conn_id": "rendered_conn"}}
+
+    operator.render_template_fields(context)
+    operator.render_template_fields(context)
+
+    assert operator.profile_config.profile_mapping.conn_id == "rendered_conn"
+
+
+@pytest.mark.parametrize("params", [{}, {"conn_id": " "}])
+def test_render_template_fields_rejects_a_conn_id_that_renders_empty(params):
+    operator = DbtRunLocalOperator(
+        task_id="run",
+        project_dir="my/dir",
+        profile_config=ProfileConfig(
+            profile_name="default",
+            target_name="dev",
+            profile_mapping=PostgresUserPasswordProfileMapping(
+                conn_id="{{ params.conn_id }}",
+                profile_args={"schema": "public"},
+            ),
+        ),
+    )
+
+    with pytest.raises(CosmosValueError, match="rendered to an empty string in task 'run'"):
+        operator.render_template_fields({"params": params})
+
+
+def test_render_template_fields_applies_the_dag_template_undefined():
+    with DAG("test-strict-conn-id", start_date=datetime(2024, 1, 1), template_undefined=jinja2.StrictUndefined):
+        operator = DbtRunLocalOperator(
+            task_id="run",
+            project_dir="my/dir",
+            profile_config=ProfileConfig(
+                profile_name="default",
+                target_name="dev",
+                profile_mapping=PostgresUserPasswordProfileMapping(
+                    conn_id="{{ params.conn_id }}",
+                    profile_args={"schema": "public"},
+                ),
+            ),
+        )
+
+    with pytest.raises(jinja2.UndefinedError):
+        operator.render_template_fields({"params": {}})
+
+
+def test_render_template_fields_without_profile_config():
+    sensor = DbtConsumerWatcherSensor(task_id="model_run", project_dir="my/dir", profile_config=None)
+
+    sensor.render_template_fields({"params": {}})
+
+    assert sensor.profile_config is None
+
+
+@pytest.mark.parametrize("conn_id", ["123", "1e3", "000"])
+def test_render_template_fields_keeps_conn_id_a_string_with_native_rendering(conn_id):
+    with DAG("test-native-conn-id", start_date=datetime(2024, 1, 1), render_template_as_native_obj=True):
+        operator = DbtRunLocalOperator(
+            task_id="run",
+            project_dir="my/dir",
+            profile_config=ProfileConfig(
+                profile_name="default",
+                target_name="dev",
+                profile_mapping=PostgresUserPasswordProfileMapping(
+                    conn_id="{{ params.conn_id }}",
+                    profile_args={"schema": "public"},
+                ),
+            ),
+        )
+
+    operator.render_template_fields({"params": {"conn_id": conn_id}})
+
+    assert operator.profile_config.profile_mapping.conn_id == conn_id
+
+
+def test_mapped_task_renders_templated_conn_id():
+    with DAG("test-mapped-conn-id", start_date=datetime(2024, 1, 1), params={"conn_id": "rendered_conn"}) as dag:
+        mapped_operator = DbtRunLocalOperator.partial(
+            task_id="run",
+            project_dir="my/dir",
+            profile_config=ProfileConfig(
+                profile_name="default",
+                target_name="dev",
+                profile_mapping=PostgresUserPasswordProfileMapping(
+                    conn_id="{{ params.conn_id }}",
+                    profile_args={"schema": "public"},
+                ),
+            ),
+        ).expand(select=["model_a", "model_b"])
+    context = {
+        "ti": MagicMock(map_index=1),
+        "dag": dag,
+        "dag_run": MagicMock(conf={}),
+        "params": dag.params,
+        "run_id": "manual__test",
+    }
+
+    mapped_operator.render_template_fields(context)
+
+    assert context["task"].profile_config.profile_mapping.conn_id == "rendered_conn"

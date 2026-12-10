@@ -926,7 +926,7 @@ class BaseConsumerSensor(BaseSensorOperator):
     def _fall_back_for_upstream_failure_skip(self, context: Context) -> bool:
         """Build the node that dbt skipped for an upstream failure now, instead of on a retry."""
         self.log.info(
-            "dbt skipped %s '%s' for an upstream failure, so it never ran. Running it now instead of on a retry.",
+            "dbt skipped %s '%s' for an upstream failure, so it never ran. Running it now.",
             self._resource_label.lower(),
             self.model_unique_id,
         )

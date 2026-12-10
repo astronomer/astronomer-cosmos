@@ -1,6 +1,44 @@
 Changelog
 =========
 
+1.16.1a1 (2026-12-09)
+---------------------
+
+Behaviour Changes
+
+These changes adjust observable behaviour. None of them break the public API, but they are worth reviewing before upgrading.
+
+* A failed ``dbt deps`` at task execution time now fails the task. Previously Cosmos only logged the failure and ran the dbt command with whatever packages were already in the project, so the task could succeed with outdated packages. This applies to every ``dbt deps`` failure and ignores ``skip_exit_code``, which only applies to the dbt command. **If your workers cannot reach the package sources and you ship pre-installed packages, set** ``install_dbt_deps=False`` **on** ``ProjectConfig`` **or** ``ExecutionConfig`` **so Cosmos uses them instead of running** ``dbt deps``. See #3173.
+
+Enhancements
+
+* When the watcher producer stops before a model finishes, for example on a DAG run timeout, the model's watcher task now logs when the model started and which producer task log to search, instead of only ``No XCom value found``, by @tatiana in #3201
+* Log a warning at render time when ``ExecutionMode.WATCHER``, ``WATCHER_KUBERNETES`` or ``WATCHER_GCP_GKE`` ignores per-node ``meta.cosmos.profile_config`` overrides, listing the affected nodes, by @tatiana in #3197
+* Log a warning when the folder task groups created by ``group_nodes_by_folder`` depend on each other in a cycle, naming the task groups and the dbt dependencies that form it, by @tatiana in #3091
+* Build the Airflow 3 dbt docs app on its first request, so the scheduler, triggerer and task runner no longer import the Airflow API server security modules, by @tatiana in #3084
+
+Bug Fixes
+
+* Avoid tasks hanging or aborting when Cosmos starts dbt from a task process with live gRPC threads (grpcio 1.68 or later, for example with the Google Secret Manager secrets backend), by starting dbt with ``start_new_session=True`` instead of ``preexec_fn``, by @tatiana in #3199
+* The Snowflake profile mappings now convert ``"true"`` and ``"false"`` strings (any case, surrounding whitespace ignored) in the connection Extra fields ``insecure_mode`` and ``client_session_keep_alive`` to booleans. Previously the string was copied to the dbt profile as is, for example from a connection defined as a URI, and every dbt task failed with ``'false' is not valid under any of the given schemas``, by @delasy in #3224
+* Cosmos now resolves ``env_var()`` in the ``packages-install-path`` of ``dbt_project.yml`` with ``ProjectConfig.env_vars`` and the operator ``env`` before the worker environment, as dbt does. Previously a path that depended on a variable set only there was resolved to the wrong folder, so Cosmos symlinked the real packages folder into the temporary project and ``dbt deps`` failed with ``Cannot call rmtree on a symbolic link``, by @hkc-8010 in #3173
+* ``RedshiftUserPasswordProfileMapping`` now passes the connection Extra ``timeout`` to the dbt profile as ``connect_timeout``, the field dbt-redshift reads. Previously it was written as ``timeout``, which dbt ignored. ``profile_args`` can still override it, by @jroachgolf84 in #3182
+* Include the ``dbt ls`` output keys in the ``dbt ls`` cache key, so changing ``source_rendering_behavior`` or upgrading to a Cosmos release that requests different keys no longer serves cached output with the old keys. Every existing ``dbt ls`` cache entry is rebuilt once after upgrading, so the first DAG parse reruns ``dbt ls`` for every project, by @sohailshk in #3179
+* Fall back in ``ExecutionMode.WATCHER`` consumer sensors, including deferrable ones, when the producer ends ``upstream_failed`` or ``removed``, instead of polling or waiting until the timeout. The consumers now run their own ``dbt run --select <node>``, which fails with the dbt error if the upstream data is broken. When clearing a producer that never ran, clear it together with its consumers, by @pankajkoti in #3219
+* Fix the deferrable ``DbtProducerWatcherKubernetesOperator`` after it resumes from deferral: it now replays the dbt pod log through its callbacks, so dbt severities are kept (errors are no longer logged as INFO) and per-model status reaches the consumers, and it restores its state and deletes the XCom backup, by @pankajastro in #3233
+
+Docs
+
+* Document the slow task completion on Airflow 3.0 to 3.3.0 caused by the growing ``AssetAlias`` event history, and how to avoid it, by @tatiana in #3200
+* Document that ``group_nodes_by_folder`` can create cyclic folder task groups, and how to avoid them, by @tatiana in #3092
+* Document that ``ExecutionMode.WATCHER`` works with dbt Fusion and dbt OSS, and update the dbt Fusion page now that dbt Fusion is generally available, by @tatiana in #3215
+* Document why the Assets tab can look empty on Airflow 3 and how to list the assets, by @pankajastro in #3248
+
+Others
+
+* Copy only tracked files in the dbt project fixture used by tests, by @tatiana in #3202
+* Fix the Kubernetes operator flags test on ``kubernetes`` 37 or later (Airflow 3.4 CI), by @pankajastro in #3249
+
 1.16.0 (2026-11-03)
 -------------------
 

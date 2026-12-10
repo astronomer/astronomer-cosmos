@@ -6,7 +6,9 @@ import pytest
 from airflow.exceptions import AirflowException, AirflowSkipException
 from airflow.providers.cncf.kubernetes import __version__ as airflow_k8s_provider_version
 from airflow.providers.cncf.kubernetes.secret import Secret
+from kubernetes.client.exceptions import ApiException
 from packaging.version import Version
+from urllib3.exceptions import HTTPError
 
 from cosmos.config import ProfileConfig, ProjectConfig, RenderConfig
 from cosmos.constants import (
@@ -15,6 +17,7 @@ from cosmos.constants import (
     TestBehavior,
     _K8s_WATCHER_MIN_K8S_PROVIDER_VERSION,
 )
+from cosmos.operators._watcher.state import get_unfinished_dbt_events
 
 if Version(airflow_k8s_provider_version) < _K8s_WATCHER_MIN_K8S_PROVIDER_VERSION:
     pytest.skip(
@@ -22,6 +25,7 @@ if Version(airflow_k8s_provider_version) < _K8s_WATCHER_MIN_K8S_PROVIDER_VERSION
         allow_module_level=True,
     )
 else:
+    from cosmos.operators import _k8s_common
     from cosmos.operators._k8s_common import CONTEXT_HOLDER_KEY, CONTEXT_KEY
     from cosmos.operators.watcher_kubernetes import (
         DbtBuildWatcherKubernetesOperator,
@@ -590,3 +594,260 @@ def test_consumer_emits_datasets_on_success(mock_register):
     assert inlets == []
     assert [o.uri for o in outlets] == ["postgres://h:5432/db/schema/stg_orders"]
     assert ctx is context
+
+
+@patch("cosmos.operators.kubernetes.DbtBuildKubernetesOperator.on_kill")
+def test_producer_on_kill_pushes_unfinished_dbt_events(mock_parent_on_kill):
+    op = DbtProducerWatcherKubernetesOperator(project_dir=".", profile_config=None, image="dbt-image:latest")
+    ti = MagicMock()
+    get_unfinished_dbt_events(ti)["model.pkg.my_model"] = {"status": "started"}
+    op._context_holder[CONTEXT_KEY] = {"ti": ti}
+
+    op.on_kill()
+
+    mock_parent_on_kill.assert_called_once_with()
+    ti.xcom_push.assert_called_once_with(key="model__pkg__my_model_dbt_event", value={"status": "started"})
+
+
+@patch(
+    "cosmos.operators.kubernetes.DbtBuildKubernetesOperator.on_kill", side_effect=RuntimeError("pod already deleted")
+)
+def test_producer_on_kill_pushes_unfinished_dbt_events_when_parent_on_kill_raises(mock_parent_on_kill):
+    op = DbtProducerWatcherKubernetesOperator(project_dir=".", profile_config=None, image="dbt-image:latest")
+    ti = MagicMock()
+    get_unfinished_dbt_events(ti)["model.pkg.my_model"] = {"status": "started"}
+    op._context_holder[CONTEXT_KEY] = {"ti": ti}
+
+    with pytest.raises(RuntimeError):
+        op.on_kill()
+
+    ti.xcom_push.assert_called_once_with(key="model__pkg__my_model_dbt_event", value={"status": "started"})
+
+
+# --- Repro for BOSS-846 / GH #3204: deferrable producer replays dbt output via the provider's ``_write_logs`` ---
+
+_DBT_FAILED_MODEL_LINE = (
+    '{"info": {"level": "error", "msg": "Database Error in model orders (models/orders.sql)", '
+    '"name": "LogModelResult", "ts": "2026-11-18T16:00:00.000000Z"}, '
+    '"data": {"node_info": {"unique_id": "model.pkg.orders", "node_status": "error", "resource_type": "model"}}}'
+)
+
+
+@pytest.fixture
+def variable_store():
+    """In-memory stand-in for the Airflow Variables the XCom backup persists to (the unit-test DB has none)."""
+    store: dict = {}
+    with (
+        patch("cosmos.operators._watcher.xcom.set_variable", side_effect=store.__setitem__),
+        patch("cosmos.operators._watcher.xcom.get_variable", side_effect=lambda k, default=None: store.get(k, default)),
+        patch("cosmos.operators._watcher.xcom.delete_variable", side_effect=lambda k: store.pop(k)),
+    ):
+        yield store
+
+
+def _run_deferrable_trigger_reentry(log_lines, status="failed", prime_context_holder=True, configure=None):
+    """Drive the provider's ``trigger_reentry`` on a deferrable producer, with the pod log stubbed out."""
+    op = DbtProducerWatcherKubernetesOperator(
+        project_dir=".",
+        profile_config=None,
+        image="dbt-image:latest",
+        deferrable=True,
+        get_logs=True,
+    )
+    if configure:
+        configure(op)
+    ti = MagicMock()
+    ti.xcom_pull.return_value = None
+    ti.dag_id = "dbt_dag"
+    ti.task.task_group.group_id = None
+    context = {"ti": ti, "run_id": "manual__1"}
+    if prime_context_holder:
+        op._context_holder[CONTEXT_KEY] = context
+
+    pod = MagicMock()
+    pod.metadata.name = "dbt-pod"
+    pod.metadata.namespace = "default"
+    raw_logs = [(line + "\n").encode() for line in log_lines]
+
+    with (
+        patch.object(DbtProducerWatcherKubernetesOperator, "hook", MagicMock(get_pod=MagicMock(return_value=pod))),
+        patch.object(DbtProducerWatcherKubernetesOperator, "client", MagicMock()) as client,
+        patch.object(DbtProducerWatcherKubernetesOperator, "_clean"),
+    ):
+        client.read_namespaced_pod_log.return_value = raw_logs
+        event = {"status": status, "name": "dbt-pod", "namespace": "default", "message": "Container state failed"}
+        try:
+            op.trigger_reentry(context, event)
+        except AirflowException:
+            pass
+    return ti
+
+
+def test_deferrable_producer_replays_dbt_errors_at_error_level(caplog, variable_store):
+    """dbt ``error`` events must keep their severity when replayed in deferrable mode (currently hardcoded INFO)."""
+    import logging
+
+    with caplog.at_level(logging.DEBUG):
+        _run_deferrable_trigger_reentry([_DBT_FAILED_MODEL_LINE])
+
+    # Ignore DEBUG records: Cosmos echoes the raw parsed line at DEBUG, which is not user-facing.
+    dbt_records = [
+        r for r in caplog.records if "Database Error in model orders" in r.getMessage() and r.levelno > logging.DEBUG
+    ]
+    assert dbt_records, "dbt error message was not logged at all"
+    assert all(r.levelno >= logging.ERROR for r in dbt_records), [(r.name, r.levelname) for r in dbt_records]
+
+
+def test_deferrable_producer_publishes_model_status_xcom(variable_store):
+    """The replayed pod log should still feed ``WatcherK8sCallback`` so per-model status reaches the consumers."""
+    ti = _run_deferrable_trigger_reentry([_DBT_FAILED_MODEL_LINE])
+
+    pushed_keys = [call.kwargs.get("key") for call in ti.xcom_push.call_args_list]
+    assert "model__pkg__orders_status" in pushed_keys
+
+
+def test_deferrable_producer_publishes_status_after_fresh_reentry(variable_store):
+    """After deferral Airflow resumes at ``trigger_reentry`` on a *new* operator instance: ``execute()`` did not run,
+    so the context holder is empty. Status must still be published using the context passed to ``trigger_reentry``."""
+    ti = _run_deferrable_trigger_reentry([_DBT_FAILED_MODEL_LINE], prime_context_holder=False)
+
+    pushed_keys = [call.kwargs.get("key") for call in ti.xcom_push.call_args_list]
+    assert "model__pkg__orders_status" in pushed_keys
+
+
+@patch("cosmos.dataset.compute_model_outlet_uris", return_value={"model.pkg.orders": ["postgres://h:5432/db.s.orders"]})
+@patch("cosmos.dataset.get_dataset_namespace", return_value="postgres://h:5432")
+def test_deferrable_reentry_restores_model_outlet_uris(mock_namespace, mock_compute, variable_store):
+    """``execute()`` fills the outlet URI map; after re-entry it must be rebuilt so status values carry the URIs."""
+
+    def configure(op):
+        op.profile_config = MagicMock()
+        op.manifest_filepath = "manifest.json"
+
+    ti = _run_deferrable_trigger_reentry([_DBT_FAILED_MODEL_LINE], prime_context_holder=False, configure=configure)
+
+    pushed = {call.kwargs["key"]: call.kwargs["value"] for call in ti.xcom_push.call_args_list}
+    assert pushed["model__pkg__orders_status"]["outlet_uris"] == ["postgres://h:5432/db.s.orders"]
+
+
+def test_deferrable_reentry_clears_stale_upstream_failure_skipped_ids(variable_store):
+    ops = []
+
+    def configure(op):
+        op._upstream_failure_skipped_ids.add("model.pkg.stale")
+        ops.append(op)
+
+    _run_deferrable_trigger_reentry([_DBT_FAILED_MODEL_LINE], prime_context_holder=False, configure=configure)
+
+    assert "model.pkg.stale" not in ops[0]._upstream_failure_skipped_ids
+
+
+def _replay_operator(read_side_effect=None, raw_lines=()):
+    op = MagicMock()
+    callback = MagicMock()
+    op.callbacks = [callback]
+    op.pod_manager._extra_kwargs_for.return_value = {}
+    op.base_container_name = "base"
+    if read_side_effect is not None:
+        op.client.read_namespaced_pod_log.side_effect = read_side_effect
+    else:
+        op.client.read_namespaced_pod_log.return_value = list(raw_lines)
+    return op, callback
+
+
+def test_replay_pod_logs_skips_empty_lines_and_forwards_follow():
+    op, callback = _replay_operator(raw_lines=[b"first\n", b"\n", b"second\n"])
+
+    _k8s_common.replay_pod_logs_through_callbacks(op, MagicMock(), follow=True)
+
+    assert [c.kwargs["line"] for c in callback.progress_callback.call_args_list] == ["first", "second"]
+    assert op.client.read_namespaced_pod_log.call_args.kwargs["follow"] is True
+
+
+@pytest.mark.parametrize(
+    "error",
+    [ApiException(status=500, reason="Internal Server Error"), HTTPError("connection reset")],
+)
+def test_replay_pod_logs_logs_warning_instead_of_raising_on_read_error(error):
+    op, callback = _replay_operator(read_side_effect=error)
+
+    _k8s_common.replay_pod_logs_through_callbacks(op, MagicMock())
+
+    callback.progress_callback.assert_not_called()
+    op.log.warning.assert_called_once()
+    assert "will retry" not in op.log.warning.call_args.args[0]
+
+
+@patch("cosmos.settings.enable_watcher_reliable_retry", True)
+@patch("cosmos.operators._k8s_common._delete_xcom_backup")
+def test_deferrable_producer_deletes_xcom_backup_on_successful_reentry(mock_delete, variable_store):
+    """``execute()`` never reaches its backup-cleanup tail when it defers, so ``trigger_reentry`` must do it."""
+    ti = _run_deferrable_trigger_reentry([_DBT_FAILED_MODEL_LINE], status="success", prime_context_holder=False)
+
+    mock_delete.assert_called_once()
+    # The backup key lives on the (new) task instance, so it must have been re-initialised on re-entry.
+    assert isinstance(ti._cosmos_xcom_backup_var_key, str)
+
+
+@patch("cosmos.settings.enable_watcher_reliable_retry", True)
+@patch("cosmos.operators._k8s_common._delete_xcom_backup")
+def test_deferrable_producer_keeps_xcom_backup_on_failed_reentry(mock_delete, variable_store):
+    """On failure the backup must survive so the on-failure callback can flush it."""
+    ti = _run_deferrable_trigger_reentry([_DBT_FAILED_MODEL_LINE], status="failed", prime_context_holder=False)
+
+    mock_delete.assert_not_called()
+    assert (
+        "model__pkg__orders_status" in ti._cosmos_xcom_backup_buffer
+    ), "status XCom pushes should be buffered for the failure-path flush"
+
+
+@patch("cosmos.settings.enable_watcher_reliable_retry", False)
+@patch("cosmos.operators._k8s_common._delete_xcom_backup")
+def test_deferrable_producer_skips_backup_delete_without_reliable_retry(mock_delete, variable_store):
+    _run_deferrable_trigger_reentry([_DBT_FAILED_MODEL_LINE], status="success", prime_context_holder=False)
+
+    mock_delete.assert_not_called()
+
+
+@patch("cosmos.settings.enable_watcher_reliable_retry", False)
+def test_deferrable_producer_failure_after_resume_is_restorable_on_retry(variable_store):
+    """End to end: a producer that fails after resuming from deferral flushes its status XCom through the
+    on-failure callback, and the next try restores it (the producer skips the retry and re-publishes)."""
+    from cosmos.operators._watcher.xcom import _backup_xcom_to_variable, _restore_xcom_backup
+
+    store = variable_store
+    # Try 1: resume from deferral, dbt failed, task raises. Airflow then runs the on-failure callback.
+    failed_ti = _run_deferrable_trigger_reentry([_DBT_FAILED_MODEL_LINE], prime_context_holder=False)
+    _backup_xcom_to_variable({"ti": failed_ti, "run_id": "manual__1"})
+    assert len(store) == 1
+
+    # Try 2: a brand-new task instance for the same DAG run restores what try 1 had published.
+    retry_ti = MagicMock()
+    retry_ti.dag_id = "dbt_dag"
+    retry_ti.task.task_group.group_id = None
+    assert _restore_xcom_backup({"ti": retry_ti, "run_id": "manual__1"}) is True
+
+    pushed = {call.kwargs["key"]: call.kwargs["value"] for call in retry_ti.xcom_push.call_args_list}
+    assert pushed["model__pkg__orders_status"]["status"] == "error"
+    assert not store, "backup Variable should be deleted after a successful restore"
+
+
+def test_replay_pod_logs_reads_full_log():
+    """The whole log is replayed on re-entry, so no ``since_seconds`` cutoff may be applied."""
+    from cosmos.operators._k8s_common import replay_pod_logs_through_callbacks
+
+    operator = MagicMock()
+    operator.client.read_namespaced_pod_log.return_value = []
+
+    replay_pod_logs_through_callbacks(operator, MagicMock())
+
+    assert "since_seconds" not in operator.client.read_namespaced_pod_log.call_args.kwargs
+
+
+def test_deferrable_producer_republishes_cmd_flags_into_backup(variable_store):
+    """The fresh backup buffer must contain the producer flags, so a later retry can restore them."""
+    from cosmos.constants import _PRODUCER_CMD_FLAGS_XCOM_KEY
+
+    ti = _run_deferrable_trigger_reentry([_DBT_FAILED_MODEL_LINE], prime_context_holder=False)
+
+    assert _PRODUCER_CMD_FLAGS_XCOM_KEY in ti._cosmos_xcom_backup_buffer

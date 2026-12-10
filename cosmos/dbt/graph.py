@@ -24,6 +24,8 @@ except ImportError:  # pragma: no cover
     orjson = None
 
 if TYPE_CHECKING:
+    from cosmos.operators._watcher.aggregation import TestsPerModel
+
     try:
         # Airflow 3 onwards
         from airflow.sdk import ObjectStoragePath
@@ -47,6 +49,7 @@ from cosmos.constants import (
     DBT_LOG_DIR_NAME,
     DBT_LOG_FILENAME,
     DBT_LOG_PATH_ENVVAR,
+    DBT_SEMANTIC_METRIC_VIEW_MATERIALIZATIONS,
     DBT_TARGET_DIR_NAME,
     DBT_TARGET_PATH_ENVVAR,
     DbtResourceType,
@@ -65,8 +68,9 @@ from cosmos.dbt.project import (
     get_partial_parse_path,
     has_non_empty_dependencies_file,
     prepare_dbt_project_clone_dir,
+    remove_dags_folder_from_pythonpath,
 )
-from cosmos.dbt.selector import YamlSelectors, select_nodes
+from cosmos.dbt.selector import YamlSelectors, get_nodes_from_subset, select_node_ids, select_nodes
 from cosmos.fs import _calculate_file_checksum
 from cosmos.log import get_logger
 
@@ -81,6 +85,36 @@ def _normalize_path(path: str | None) -> str:
         return ""
     else:
         return Path(path.replace("\\", "/")).as_posix()
+
+
+def _configured_dirs(absolute_paths: list[Path], relative_paths: list[Path], project_path: Path | None) -> list[str]:
+    """
+    Returns the model/seed/snapshot directories to hand to LegacyDbtProject, relative to the project root.
+
+    ProjectConfig only builds absolute paths when its own dbt_project_path is set. When the root comes
+    from RenderConfig/ExecutionConfig instead, fall back to the relative paths the user configured, so
+    they aren't silently replaced by LegacyDbtProject's defaults.
+    """
+    dirs = _relative_dirs(absolute_paths, project_path)
+    if dirs is not None:
+        return dirs
+    return [p.as_posix() for p in relative_paths]
+
+
+def _relative_dirs(paths: list[Path], project_path: Path | None) -> list[str] | None:
+    """Returns each path's location relative to project_path, preserving nested subdirectories."""
+    # None (not []) triggers LegacyDbtProject's own default; only do that when project_path is unset,
+    # so an explicitly empty `paths` list isn't confused with "unspecified".
+    if project_path is None:
+        return None
+    result = []
+    for p in paths:
+        try:
+            result.append(p.relative_to(project_path).as_posix())
+        except ValueError:
+            # p falls outside project_path (e.g. an absolute models_relative_paths entry).
+            result.append(p.stem)
+    return result
 
 
 class CosmosLoadDbtException(Exception):
@@ -286,8 +320,21 @@ def is_freshness_effective(freshness: dict[str, Any] | None) -> bool:
     return False
 
 
+def _classify_resource_type(resource_type: DbtResourceType, config: dict[str, Any]) -> DbtResourceType:
+    """Reclassify adapter-native semantic metric view materializations as DbtResourceType.SEMANTIC_METRIC_VIEW."""
+    if not settings.enable_semantic_metric_view_reclassification:
+        return resource_type
+    materialization = str(config.get("materialized") or "").lower()
+    if resource_type == DbtResourceType.MODEL and materialization in DBT_SEMANTIC_METRIC_VIEW_MATERIALIZATIONS:
+        return DbtResourceType.SEMANTIC_METRIC_VIEW  # type: ignore[return-value]
+    return resource_type
+
+
 def run_command_with_subprocess(command: list[str], tmp_dir: Path, env_vars: dict[str, str]) -> str:
     """Run a command in a subprocess, returning the stdout."""
+    # Keep the Airflow DAGs folder off the dbt subprocess's PYTHONPATH so dbt's dbt_* plugin
+    # discovery does not import DAG files. See https://github.com/astronomer/astronomer-cosmos/issues/1673
+    env_vars = remove_dags_folder_from_pythonpath(env_vars)
     process = Popen(
         command,
         stdout=PIPE,
@@ -358,6 +405,12 @@ def run_command(
     """Run a command either with dbtRunner or Python subprocess, returning the stdout."""
 
     use_dbt_runner = invocation_mode == InvocationMode.DBT_RUNNER and dbt_runner.is_available()
+    if use_dbt_runner and command[1] == "ls" and dbt_runner.is_dbt_v2():
+        logger.info(
+            "dbt 2 does not return JSON records for `dbt ls` through dbtRunner; "
+            "running it with Python subprocess instead of InvocationMode.DBT_RUNNER."
+        )
+        use_dbt_runner = False
     runner = "dbt Runner" if use_dbt_runner else "Python subprocess"
     command = [str(arg) if arg is not None else "<None>" for arg in command]
     logger.info("Running command with %s: `%s`", runner, " ".join(command))
@@ -410,18 +463,20 @@ def parse_dbt_ls_output(project_path: Path | None, ls_stdout: str) -> dict[str, 
                 continue
 
             try:
+                node_config = node_dict.get("config") or {}
+                node_resource_type = _classify_resource_type(DbtResourceType(node_dict["resource_type"]), node_config)
                 node = DbtNode(
                     unique_id=node_dict["unique_id"],
                     package_name=node_dict.get("package_name"),
-                    resource_type=DbtResourceType(node_dict["resource_type"]),
+                    resource_type=node_resource_type,
                     depends_on=node_dict.get("depends_on", {}).get("nodes", []),
                     path_base=base_path,
                     original_file_path=Path(_normalize_path(node_file_path)),
                     tags=node_dict.get("tags") or [],
-                    config=node_dict.get("config") or {},
+                    config=node_config,
                     has_freshness=(
                         is_freshness_effective(node_dict.get("freshness"))
-                        if DbtResourceType(node_dict["resource_type"]) == DbtResourceType.SOURCE
+                        if node_resource_type == DbtResourceType.SOURCE
                         else False
                     ),
                     fqn=node_dict.get("fqn"),
@@ -461,15 +516,16 @@ def _build_dbt_node_from_manifest_resource(
         path_base = project_path
 
     resource_type = DbtResourceType(node_dict["resource_type"])
+    config = node_dict.get("config") or {}
     return DbtNode(
         unique_id=unique_id,
         package_name=package_name,
-        resource_type=resource_type,
+        resource_type=_classify_resource_type(resource_type, config),
         depends_on=node_dict.get("depends_on", {}).get("nodes", []),
         path_base=path_base,
         original_file_path=Path(_normalize_path(original_file_path)),
         tags=node_dict.get("tags") or [],
-        config=node_dict.get("config") or {},
+        config=config,
         has_freshness=(
             is_freshness_effective(node_dict.get("freshness")) if resource_type == DbtResourceType.SOURCE else False
         ),
@@ -496,7 +552,8 @@ class DbtGraph:
 
     nodes: dict[str, DbtNode] = dict()
     filtered_nodes: dict[str, DbtNode] = dict()
-    tests_per_model: dict[str, list[str]] = dict()
+    excluded_node_ids: set[str] = set()
+    tests_per_model: TestsPerModel = dict()
     load_method: LoadMode = LoadMode.AUTOMATIC
 
     def __init__(
@@ -585,7 +642,7 @@ class DbtGraph:
         executed and the new value will be stored.
         """
         # if dbt deps, we can consider the md5 of the packages or deps file
-        cache_args = list(self.dbt_ls_args)
+        cache_args = [*self.dbt_ls_output_args, *self.dbt_ls_args]
         env_vars = self.env_vars
         if env_vars:
             envvars_str = json.dumps(env_vars, sort_keys=True)
@@ -597,6 +654,40 @@ class DbtGraph:
 
         logger.debug("Value of `dbt_ls_cache_key_args` for <%s>: %s", self.cache_key, cache_args)
         return cache_args
+
+    @cached_property
+    def dbt_ls_output_args(self) -> list[str]:
+        """
+        Output flags set while running dbt ls. They define the keys of the dbt ls output, so this information is also
+        used to define the dbt ls cache key.
+        """
+        # dbt fusion 2.0.0b26 `dbt ls --output json` returns, by default, less keys than dbt-core 1.10.
+        # Default keys returned by dbt-core: ['name', 'resource_type', 'package_name', 'original_file_path', 'unique_id', 'alias', 'config', 'tags', 'depends_on']
+        # Default keys returned by dbt fusion: ['name', 'package_name', 'path', 'resource_type', 'unique_id']
+        # Users can force previous Cosmos behaviour by setting pre_dbt_fusion to True.
+        specify_output_keys = (
+            not settings.pre_dbt_fusion or self.render_config.source_rendering_behavior != SourceRenderingBehavior.NONE
+        )
+
+        if specify_output_keys:
+            return [
+                "--output",
+                "json",
+                "--output-keys",
+                "name",
+                "unique_id",
+                "resource_type",
+                "depends_on",
+                "original_file_path",
+                "tags",
+                "config",
+                "freshness",
+                "fqn",
+            ]
+        return [
+            "--output",
+            "json",
+        ]
 
     @cached_property
     def _yaml_selectors_airflow_vars(self) -> list[str]:
@@ -697,7 +788,7 @@ class DbtGraph:
                 self.cache_key, self.project_path, self.dbt_ls_cache_key_args
             ),
             "dbt_ls_compressed": dbt_ls_compressed,
-            "last_modified": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "last_modified": datetime.datetime.now(datetime.UTC).isoformat(),
             **self.airflow_metadata,
         }
         remote_cache_dir = _configure_remote_cache_dir()
@@ -774,6 +865,7 @@ class DbtGraph:
         Fundamentally, there are two different execution paths
         There is automatic, and manual.
         """
+        self.excluded_node_ids = set()
         load_method = {
             LoadMode.CUSTOM: self.load_via_custom_parser,
             LoadMode.DBT_LS: self.load_via_dbt_ls,
@@ -806,38 +898,7 @@ class DbtGraph:
     ) -> dict[str, DbtNode]:
         """Runs dbt ls command and returns the parsed nodes."""
 
-        # dbt fusion 2.0.0b26 `dbt ls --output json` returns, by default, less keys than dbt-core 1.10.
-        # Default keys returned by dbt-core: ['name', 'resource_type', 'package_name', 'original_file_path', 'unique_id', 'alias', 'config', 'tags', 'depends_on']
-        # Default keys returned by dbt fusion: ['name', 'package_name', 'path', 'resource_type', 'unique_id']
-        # Users can force previous Cosmos behaviour by setting pre_dbt_fusion to True.
-        specify_output_keys = (
-            not settings.pre_dbt_fusion or self.render_config.source_rendering_behavior != SourceRenderingBehavior.NONE
-        )
-
-        if specify_output_keys:
-            ls_command = [
-                dbt_cmd,
-                "ls",
-                "--output",
-                "json",
-                "--output-keys",
-                "name",
-                "unique_id",
-                "resource_type",
-                "depends_on",
-                "original_file_path",
-                "tags",
-                "config",
-                "freshness",
-                "fqn",
-            ]
-        else:
-            ls_command = [
-                dbt_cmd,
-                "ls",
-                "--output",
-                "json",
-            ]
+        ls_command = [dbt_cmd, "ls", *self.dbt_ls_output_args]
 
         ls_args = self.dbt_ls_args
         ls_command.extend(self.local_flags)
@@ -967,16 +1028,17 @@ class DbtGraph:
         # C. (Non-practical) Middle performance and deps may become outdated: Users manage `dbt deps` outside of Cosmos and give pre-generated dbt packages. Dependencies may become outdated. More expensive than A, similar behaviour.
         # D. Middle performance and up-to-date deps: Users run `dbt deps` outside of Cosmos and give pre-generated dbt packages. Cosmos runs dbt deps taking into account those user-generated files.
 
-        clone_dir = prepare_dbt_project_clone_dir(dest_dir_path, source_dir_path, self.project.extra_paths)
+        with environ(self.env_vars):
+            clone_dir = prepare_dbt_project_clone_dir(dest_dir_path, source_dir_path, self.project.extra_paths)
 
-        create_symlinks(source_dir_path, clone_dir, ignore_dbt_packages=should_not_create_dbt_deps_symbolic_link)
+            create_symlinks(source_dir_path, clone_dir, ignore_dbt_packages=should_not_create_dbt_deps_symbolic_link)
 
-        if self.project.copy_dbt_packages:
-            copy_dbt_packages(source_dir_path, clone_dir)
+            if self.project.copy_dbt_packages:
+                copy_dbt_packages(source_dir_path, clone_dir)
 
-        if self.project.extra_paths:
-            logger.info("Including extra paths in temporary folder: %s", self.project.extra_paths)
-            create_symlinks_for_extra_paths(source_dir_path, clone_dir, self.project.extra_paths)
+            if self.project.extra_paths:
+                logger.info("Including extra paths in temporary folder: %s", self.project.extra_paths)
+                create_symlinks_for_extra_paths(source_dir_path, clone_dir, self.project.extra_paths)
 
         return clone_dir
 
@@ -1120,8 +1182,15 @@ class DbtGraph:
         project = LegacyDbtProject(
             project_name=self.render_config.project_path.stem,
             dbt_root_path=self.render_config.project_path.parent.as_posix(),
-            dbt_models_dir=self.project.models_path.stem if self.project.models_path else "models",
-            dbt_seeds_dir=self.project.seeds_path.stem if self.project.seeds_path else "seeds",
+            dbt_models_dir=_configured_dirs(
+                self.project.models_paths, self.project.models_relative_paths, self.project.dbt_project_path
+            ),
+            dbt_seeds_dir=_configured_dirs(
+                self.project.seeds_paths, self.project.seeds_relative_paths, self.project.dbt_project_path
+            ),
+            dbt_snapshots_dir=_configured_dirs(
+                self.project.snapshots_paths, self.project.snapshots_relative_paths, self.project.dbt_project_path
+            ),
             dbt_vars=self.dbt_vars,
         )
         nodes = {}
@@ -1133,7 +1202,7 @@ class DbtGraph:
             tags = [selector for selector in model.config.config_selectors if selector.startswith("tags:")]
             node = DbtNode(
                 unique_id=f"{model.type.value}.{self.project.project_name}.{model_name}",
-                resource_type=DbtResourceType(model.type.value),
+                resource_type=_classify_resource_type(DbtResourceType(model.type.value), config),
                 depends_on=list(model.config.upstream_models),
                 path_base=self.execution_config.project_path,
                 original_file_path=model.path.relative_to(self.render_config.project_path),
@@ -1238,7 +1307,7 @@ class DbtGraph:
             ),
             "raw_selectors_compressed": raw_selectors_compressed,
             "parsed_selectors_compressed": parsed_selectors_compressed,
-            "last_modified": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "last_modified": datetime.datetime.now(datetime.UTC).isoformat(),
             **self.airflow_metadata,
         }
         remote_cache_dir = _configure_remote_cache_dir()
@@ -1317,7 +1386,10 @@ class DbtGraph:
     def _load_nodes_from_manifest_data(self, manifest: dict[str, Any], project_path: Path) -> dict[str, DbtNode]:
         """Build a nodes dict from manifest resources (nodes, sources, exposures)."""
         resources = {**manifest.get("nodes", {}), **manifest.get("sources", {}), **manifest.get("exposures", {})}
-        packages_subpath = get_dbt_packages_subpath(project_path)
+        # env_vars may be an XComArg here, which is only resolved when the task runs
+        render_env_vars = self.env_vars if isinstance(self.env_vars, dict) else {}
+        with environ(render_env_vars):
+            packages_subpath = get_dbt_packages_subpath(project_path)
         manifest_metadata = manifest.get("metadata")
         manifest_project_name = manifest_metadata.get("project_name") if isinstance(manifest_metadata, dict) else None
         nodes: dict[str, DbtNode] = {}
@@ -1347,21 +1419,18 @@ class DbtGraph:
                     error_message += ". Check logs - the selector may have parsing errors logged as warnings"
                 raise CosmosLoadDbtException(error_message)
 
-            self.nodes = nodes
-            self.filtered_nodes = select_nodes(
-                project_dir=project_dir,
-                nodes=nodes,
-                select=selections["select"],
-                exclude=selections["exclude"],
-            )
+            select, exclude = selections["select"], selections["exclude"]
         else:
-            self.nodes = nodes
-            self.filtered_nodes = select_nodes(
-                project_dir=project_dir,
-                nodes=nodes,
-                select=self.render_config.select,
-                exclude=self.render_config.exclude,
-            )
+            select, exclude = self.render_config.select, self.render_config.exclude
+        self.nodes = nodes
+        if not select and not exclude:
+            self.filtered_nodes = nodes
+            self.excluded_node_ids = set()
+            return
+        selected_ids, self.excluded_node_ids = select_node_ids(project_dir, nodes, select or [], exclude or [])
+        # update_node_dependency adds a test back next to every rendered parent, so it also needs the excluded tests
+        # that select never reached (for example with ``select path:models``).
+        self.filtered_nodes = get_nodes_from_subset(nodes, selected_ids - self.excluded_node_ids)
 
     def _load_manifest_from_file(self, manifest_path: Path | ObjectStoragePath) -> dict[str, Any]:
         """
@@ -1450,9 +1519,11 @@ class DbtGraph:
         * self.filtered_nodes
         * self.tests_per_model
         """
-        tests_per_model: dict[str, list[str]] = {}
+        tests_per_model: TestsPerModel = {}
         for _, node in list(self.nodes.items()):
             if node.resource_type == DbtResourceType.TEST:
+                if node.unique_id in self.excluded_node_ids:
+                    continue
                 for node_id in node.depends_on:
                     if node_id in self.filtered_nodes:
                         self.filtered_nodes[node_id].has_test = True

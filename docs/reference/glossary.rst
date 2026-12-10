@@ -7,6 +7,10 @@ Glossary
        An open-source Python package that allows you to write data transformations using dbt
        and then use Apache Airflow®'s orchestration to integrate dbt projects into end-to-end workflows.
 
+   AIConfig
+       The Cosmos class that turns on optional, experimental AI-assisted features, such as asking an LLM for the root
+       cause of a failed dbt task. It is off by default. See :ref:`ai-config`.
+
    DAG
        An Airflow term derived from the mathematical structure called **Directed Acyclic Graph**. A DAG
        provides a model that includes everything needed to execute an Airflow workflow.
@@ -87,7 +91,7 @@ Glossary
    profiles.yml
        The file where dbt stores connection information for each data warehouse connection.
        See :ref:`connect_database`, :ref:`use-your-profiles-yml`, or
-       `The profiles.yml file <https://docs.getdbt.com/docs/core/connect-data-platform/connection-profiles>`_
+       `The profiles.yml file <https://docs.getdbt.com/docs/local/profiles.yml>`_
        in the dbt docs.
 
    ProjectConfig

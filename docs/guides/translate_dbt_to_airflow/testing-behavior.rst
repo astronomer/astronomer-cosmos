@@ -15,7 +15,7 @@ default behavior, which runs all models and tests, and then reports all failures
 Cosmos supports the following test behaviors:
 
 - ``after_each`` (default): turns each model into a task group with two steps: run the model, and run the tests
-- ``build``: (since Cosmos 1.8) run dbt resources using the ``dbt build`` command, using a single task. This applies to dbt models, seeds and snapshots.
+- ``build``: (since Cosmos 1.8) run dbt resources using the ``dbt build`` command, using a single task. This applies to dbt models, seeds and snapshots. Sources are rendered as ``dbt source freshness`` tasks and the build tasks select only their own node, so tests defined on sources are rendered as a separate test task after the source task, as with ``after_each``.
 - ``after_all``: each model becomes a single task, and the tests only run if all models are run successfully
 - ``none``: don't include tests
 
@@ -48,6 +48,41 @@ Finally, an example DAG and how it is rendered in the `Apache Airflow® <https:/
     :end-before: [END build_example]
 
 .. image:: ../../_static/test_behavior_build.png
+
+Retrying models but not tests
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A common requirement is to retry failing model runs while never retrying tests, for example when tests are slow and
+retrying them would delay or block subsequent DAG runs.
+
+With the default ``TestBehavior.AFTER_EACH``, this is done by setting ``retries`` on the models and a different
+``retries`` on their dbt tests: see :ref:`operator-args-test-nodes`.
+
+If you use ``TestBehavior.AFTER_ALL`` instead, tests run as a single task at the end of the DAG that is independent
+of any model node, so it keeps the DAG-level ``retries`` default while per-node ``retries`` apply only to the model
+(run) tasks. Set ``retries=0`` as the DAG-wide default and override ``retries`` for the models in your
+``dbt_project.yml``:
+
+.. code-block:: python
+
+    from cosmos import DbtDag, RenderConfig
+    from cosmos.constants import TestBehavior
+
+    DbtDag(
+        # ...
+        operator_args={"retries": 0},
+        render_config=RenderConfig(test_behavior=TestBehavior.AFTER_ALL),
+    )
+
+.. code-block:: yaml
+
+    # dbt_project.yml — retry every model run twice, leaving the final test task at retries=0
+    models:
+      my_dbt_project:
+        +meta:
+          cosmos:
+            operator_kwargs:
+              retries: 2
 
 Warning behavior
 ~~~~~~~~~~~~~~~~
@@ -103,15 +138,55 @@ For example, the following code snippet shows how to send a Slack message when a
 
 When at least one WARN message is present, the function passed to ``on_warning_callback`` will be triggered. In the example above, the following message will be sent to Slack:
 
-.. figure:: https://github.com/astronomer/astronomer-cosmos/raw/main/docs/_static/callback_slack.png
+.. figure:: https://raw.githubusercontent.com/astronomer/astronomer-cosmos/main/docs/_static/callback_slack.png
    :width: 600
 
 .. note::
 
     If warnings that are not associated with tests occur (e.g. freshness warnings), they will still trigger the
-    ``on_warning_callback`` method above. However, these warnings will not be included in the ``test_names`` and
-    ``test_results`` context variables, which are specific to test-related warnings.
+    ``on_warning_callback`` method above. When they come from a source freshness or build task, they are also included
+    in the ``test_names`` and ``test_results`` context variables. For dbt OSS freshness results with
+    ``InvocationMode.DBT_RUNNER``, ``test_results`` holds the status (``warn``), since those results have no message.
+    With ``InvocationMode.SUBPROCESS``, Cosmos reads dbt's text output: ``test_names`` holds the source (for example
+    ``raw.raw_orders``) and ``test_results`` the line dbt printed for it, on dbt 1 and on dbt 2 (on dbt 2 without leading whitespace or colours).
+    dbt 2 does not print the ``Warned source`` line with ``--log-format json``, so a freshness warning is not found in
+    that case.
 
+.. note::
+
+    ``on_warning_callback`` can be given either as a top-level ``DbtDag`` / ``DbtTaskGroup`` argument, as in the
+    example above, or inside ``operator_args``, since it is also a valid argument of the underlying ``dbt test``,
+    ``dbt build`` and ``dbt source freshness`` operators. When both are given, the top-level argument wins.
+    In Cosmos 1.15.0 and earlier, a callback passed only through ``operator_args`` was silently dropped, so the
+    top-level argument remains the recommended form.
+
+Failure notifications
+~~~~~~~~~~~~~~~~~~~~~
+
+Tests configured with ``severity: error`` fail the task when they fail. To send notifications on failure, use
+Airflow's standard ``on_failure_callback``. Airflow exposes the raised exception to the callback as
+``context["exception"]``. With ``ExecutionMode.LOCAL``, ``ExecutionMode.VIRTUALENV`` and the ``ExecutionMode.WATCHER``
+producer task, it includes the failing dbt nodes (test names and messages). Before Cosmos 1.16, this applied only to
+``InvocationMode.DBT_RUNNER``.
+
+.. code-block:: python
+
+    from airflow.providers.slack.hooks.slack_webhook import SlackWebhookHook
+    from airflow.utils.context import Context
+
+    from cosmos import DbtDag
+
+
+    def failure_callback_func(context: Context):
+        exception = context["exception"]
+        slack_hook = SlackWebhookHook(slack_webhook_conn_id="slack_conn_id")
+        slack_hook.send(text=f":red_circle: dbt failed:\n{exception}")
+
+
+    my_dag = DbtDag(
+        # ...
+        default_args={"on_failure_callback": failure_callback_func},
+    )
 
 Tests with multiple parents
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~

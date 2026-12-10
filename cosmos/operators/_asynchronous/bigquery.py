@@ -3,11 +3,13 @@ from __future__ import annotations
 import base64
 import time
 import zlib
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from cosmos.operators.base import _sanitize_xcom_key
+import jinja2
+
+from cosmos.operators.base import _sanitize_xcom_key, resolve_templated_bool
 
 try:
     from airflow.providers.google.cloud.operators.bigquery import BigQueryInsertJobOperator
@@ -23,17 +25,16 @@ except (ModuleNotFoundError, ImportError):  # Airflow 2
     from airflow.datasets import Dataset as Asset  # type: ignore[no-redef]
 
 try:
-    from airflow.sdk.definitions.context import Context  # type: ignore[attr-defined]
+    from airflow.sdk.definitions.context import Context
 except ImportError:
     from airflow.utils.context import Context  # type: ignore[attr-defined]
-from packaging.version import Version
 
 from cosmos import settings
 from cosmos.config import ProfileConfig
 from cosmos.constants import AIRFLOW_VERSION
 from cosmos.dataset import get_dataset_alias_name
 from cosmos.exceptions import CosmosValueError
-from cosmos.operators.local import AbstractDbtLocalBase
+from cosmos.operators.local import AbstractDbtLocalBase, render_templated_conn_id
 from cosmos.settings import remote_target_path, remote_target_path_conn_id
 
 DEFAULT_PRODUCER_ASYNC_TASK_ID = "dbt_setup_async"
@@ -72,7 +73,14 @@ def _configure_bigquery_async_op_args(async_op_obj: Any, **kwargs: Any) -> Any:
 
 class DbtRunAirflowAsyncBigqueryOperator(BigQueryInsertJobOperator, AbstractDbtLocalBase):  # type: ignore[misc]
 
-    template_fields: Sequence[str] = ("gcp_project", "dataset", "location", "compiled_sql", "full_refresh")
+    template_fields: Sequence[str] = (
+        "gcp_project",
+        "dataset",
+        "location",
+        "compiled_sql",
+        "full_refresh",
+        "emit_datasets",
+    )
     template_fields_renderers = {
         "compiled_sql": "sql",
     }
@@ -102,7 +110,7 @@ class DbtRunAirflowAsyncBigqueryOperator(BigQueryInsertJobOperator, AbstractDbtL
         AbstractDbtLocalBase.__init__(
             self, task_id=task_id, project_dir=project_dir, profile_config=profile_config, **self.dbt_kwargs
         )
-        if kwargs.get("emit_datasets", True) and settings.enable_dataset_alias and AIRFLOW_VERSION >= Version("2.10"):
+        if kwargs.get("emit_datasets", True) and settings.enable_dataset_alias:
             try:
                 from airflow.sdk.definitions.asset import AssetAlias as DatasetAlias
             except ImportError:
@@ -144,6 +152,20 @@ class DbtRunAirflowAsyncBigqueryOperator(BigQueryInsertJobOperator, AbstractDbtL
             BigQueryInsertJobOperator,
             AbstractDbtLocalBase,
         )
+
+    def _do_render_template_fields(
+        self,
+        parent: Any,
+        template_fields: Iterable[str],
+        context: Context,
+        jinja_env: jinja2.Environment,
+        seen_oids: set[int],
+    ) -> None:
+        super()._do_render_template_fields(parent, template_fields, context, jinja_env, seen_oids)
+        if parent is self:
+            self.profile_config = render_templated_conn_id(self, self.profile_config, context)
+            assert self.profile_config.profile_mapping is not None
+            self.gcp_conn_id = self.profile_config.profile_mapping.conn_id
 
     @property
     def base_cmd(self) -> list[str]:
@@ -214,7 +236,7 @@ class DbtRunAirflowAsyncBigqueryOperator(BigQueryInsertJobOperator, AbstractDbtL
         else:
             self.build_and_run_cmd(context=context, run_as_async=True, async_context=self.async_context)
         self._store_template_fields(context=context)
-        if self.emit_datasets:
+        if resolve_templated_bool(self.emit_datasets):
             self._register_event(context)
 
     def _store_template_fields(self, context: Context) -> None:
@@ -252,7 +274,7 @@ class DbtRunAirflowAsyncBigqueryOperator(BigQueryInsertJobOperator, AbstractDbtL
         job_id = super().execute_complete(context=context, event=event)
         self.log.info("Configuration is %s", str(self.configuration))
         self._store_template_fields(context=context)
-        if self.emit_datasets:
+        if resolve_templated_bool(self.emit_datasets):
             self._register_event(context)
         return job_id
 

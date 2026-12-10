@@ -12,7 +12,7 @@ from packaging.version import Version
 
 from cosmos import DbtDag
 from cosmos.airflow.compatibility import EmptyOperator
-from cosmos.config import ExecutionConfig, ProfileConfig, ProjectConfig, RenderConfig
+from cosmos.config import AIConfig, ExecutionConfig, ProfileConfig, ProjectConfig, RenderConfig
 from cosmos.constants import (
     AIRFLOW_VERSION,
     DbtResourceType,
@@ -20,12 +20,23 @@ from cosmos.constants import (
     InvocationMode,
     LoadMode,
     SeedRenderingBehavior,
+    SourceRenderingBehavior,
     TestBehavior,
 )
-from cosmos.converter import DbtToAirflowConverter, validate_arguments, validate_initial_user_config
+from cosmos.converter import (
+    DbtToAirflowConverter,
+    _calculate_manifest_version_hash,
+    validate_arguments,
+    validate_initial_user_config,
+)
 from cosmos.dbt.graph import DbtGraph, DbtNode
 from cosmos.exceptions import CosmosValueError
-from cosmos.operators.local import DbtRunLocalOperator
+from cosmos.operators.local import (
+    DbtBuildLocalOperator,
+    DbtRunLocalOperator,
+    DbtSourceLocalOperator,
+    DbtTestLocalOperator,
+)
 from cosmos.profiles.postgres import PostgresUserPasswordProfileMapping
 from cosmos.telemetry import _decompress_telemetry_metadata
 
@@ -276,6 +287,45 @@ def test_validate_arguments_schema_in_task_args():
         project_config=project_config,
     )
     assert profile_config.profile_mapping.profile_args["schema"] == "abcd"
+
+
+AI_CONFIG = AIConfig(llm_conn_id="my_llm_conn", diagnose_on_failure=True)
+
+
+def _validate_ai_config(execution_mode, ai_config):
+    validate_arguments(
+        execution_config=ExecutionConfig(execution_mode=execution_mode),
+        profile_config=MagicMock(),
+        render_config=RenderConfig(),
+        task_args={"ai_config": ai_config},
+        project_config=ProjectConfig(manifest_path=SAMPLE_DBT_MANIFEST, project_name="something"),
+    )
+
+
+@pytest.mark.parametrize(
+    "execution_mode",
+    [
+        ExecutionMode.KUBERNETES,
+        ExecutionMode.DOCKER,
+        ExecutionMode.AIRFLOW_ASYNC,
+        ExecutionMode.GCP_GKE,
+        # The WATCHER producer runs a single dbt build for the DAG, so there is no per-task failure to diagnose.
+        ExecutionMode.WATCHER,
+    ],
+)
+def test_validate_arguments_ai_config_unsupported_execution_mode_raises(execution_mode):
+    with pytest.raises(CosmosValueError, match="only supported with ExecutionMode.LOCAL, ExecutionMode.VIRTUALENV"):
+        _validate_ai_config(execution_mode, AI_CONFIG)
+
+
+@pytest.mark.parametrize("execution_mode", [ExecutionMode.LOCAL, ExecutionMode.VIRTUALENV])
+def test_validate_arguments_ai_config_supported_execution_mode_is_accepted(execution_mode):
+    _validate_ai_config(execution_mode, AI_CONFIG)
+
+
+@pytest.mark.parametrize("execution_mode", [ExecutionMode.KUBERNETES, ExecutionMode.WATCHER])
+def test_validate_arguments_ai_config_without_diagnosis_is_accepted_in_any_execution_mode(execution_mode):
+    _validate_ai_config(execution_mode, AIConfig(llm_conn_id="my_llm_conn", diagnose_on_failure=False))
 
 
 parent_seed = DbtNode(
@@ -1480,6 +1530,96 @@ def test_dag_versioning_skipped_when_setting_disabled(mock_load_dbt_graph, mock_
     mock_hash_func.assert_not_called()
 
 
+def test_calculate_manifest_version_hash_is_content_derived(tmp_path):
+    """The hash reflects the manifest's bytes, not its path."""
+    manifest_a = tmp_path / "a.json"
+    manifest_a.write_bytes(b'{"nodes": {"model.a": {}}}')
+
+    manifest_b = tmp_path / "b.json"
+    manifest_b.write_bytes(b'{"nodes": {"model.a": {}}}')
+
+    manifest_c = tmp_path / "c.json"
+    manifest_c.write_bytes(b'{"nodes": {"model.b": {}}}')
+
+    assert _calculate_manifest_version_hash(manifest_a) == _calculate_manifest_version_hash(manifest_b)
+    assert _calculate_manifest_version_hash(manifest_a) != _calculate_manifest_version_hash(manifest_c)
+
+
+@skipif_airflow_lt_3_dag_doc_hash
+@patch("cosmos.converter._create_folder_version_hash")
+@patch("cosmos.converter.DbtGraph.load")
+def test_dag_versioning_hash_folds_in_manifest_checksum_for_manifest_mode(
+    mock_load_dbt_graph, mock_hash_func, tmp_path
+):
+    """Under LoadMode.DBT_MANIFEST, the manifest's checksum must be folded into the DAG-versioning hash."""
+    mock_hash_func.return_value = "folder_hash"
+    dag = DAG("test_dag", start_date=datetime(2024, 1, 1))
+
+    project_config = ProjectConfig(dbt_project_path=SAMPLE_DBT_PROJECT)
+    profile_config = ProfileConfig(
+        profile_name="test",
+        target_name="test",
+        profile_mapping=PostgresUserPasswordProfileMapping(conn_id="test", profile_args={}),
+    )
+    execution_config = ExecutionConfig(execution_mode=ExecutionMode.LOCAL)
+
+    converter = DbtToAirflowConverter(
+        dag=dag,
+        project_config=project_config,
+        profile_config=profile_config,
+        execution_config=execution_config,
+    )
+    hash_without_manifest = dag.doc_md
+
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_bytes(b"manifest_v1")
+    converter.dbt_graph.load_method = LoadMode.DBT_MANIFEST
+    converter.dbt_graph.project.manifest_path = manifest_path
+    dag.doc_md = None
+    converter._add_dbt_project_hash_to_dag_docs(dag)
+    hash_with_manifest_v1 = dag.doc_md
+
+    manifest_path.write_bytes(b"manifest_v2")
+    dag.doc_md = None
+    converter._add_dbt_project_hash_to_dag_docs(dag)
+    hash_with_manifest_v2 = dag.doc_md
+
+    assert hash_without_manifest != hash_with_manifest_v1
+    assert hash_with_manifest_v1 != hash_with_manifest_v2
+
+
+@skipif_airflow_lt_3_dag_doc_hash
+@patch("cosmos.converter._create_folder_version_hash")
+@patch("cosmos.converter.DbtGraph.load")
+def test_dag_versioning_hash_survives_manifest_checksum_failure(mock_load_dbt_graph, mock_hash_func):
+    """A manifest read failure must not drop the folder hash that was already computed."""
+    mock_hash_func.return_value = "folder_hash"
+    dag = DAG("test_dag", start_date=datetime(2024, 1, 1))
+
+    project_config = ProjectConfig(dbt_project_path=SAMPLE_DBT_PROJECT)
+    profile_config = ProfileConfig(
+        profile_name="test",
+        target_name="test",
+        profile_mapping=PostgresUserPasswordProfileMapping(conn_id="test", profile_args={}),
+    )
+    execution_config = ExecutionConfig(execution_mode=ExecutionMode.LOCAL)
+
+    converter = DbtToAirflowConverter(
+        dag=dag,
+        project_config=project_config,
+        profile_config=profile_config,
+        execution_config=execution_config,
+    )
+
+    converter.dbt_graph.load_method = LoadMode.DBT_MANIFEST
+    converter.dbt_graph.project.manifest_path = MagicMock(open=MagicMock(side_effect=OSError("boom")))
+    dag.doc_md = None
+    converter._add_dbt_project_hash_to_dag_docs(dag)
+
+    assert dag.doc_md is not None
+    assert "folder_hash" in dag.doc_md
+
+
 @pytest.mark.skipif(
     AIRFLOW_VERSION >= Version("3.0.0"),
     reason="Airflow 2.x skips dbt project hash; behavior asserted only on Airflow 2",
@@ -1732,3 +1872,206 @@ def test_dbt_dag_renders_ephemeral_model_as_dbt_run_when_disabled():
     ephemeral_task = dag.tasks_map["model.altered_jaffle_shop.ephemeral_customers"]
     assert isinstance(ephemeral_task, DbtRunLocalOperator)
     assert not isinstance(ephemeral_task, EmptyOperator)
+
+
+@pytest.mark.parametrize(
+    "test_behavior,expected_operator_classes",
+    [
+        pytest.param(TestBehavior.AFTER_EACH, (DbtSourceLocalOperator, DbtTestLocalOperator), id="after-each"),
+        pytest.param(TestBehavior.BUILD, (DbtBuildLocalOperator, DbtSourceLocalOperator), id="build"),
+        pytest.param(TestBehavior.AFTER_ALL, (DbtSourceLocalOperator, DbtTestLocalOperator), id="after-all"),
+    ],
+)
+def test_dbt_dag_honors_on_warning_callback_from_operator_args(test_behavior, expected_operator_classes):
+    """``on_warning_callback`` is a first-class DbtDag argument, but ``operator_args`` is also forwarded to the
+    operators, so passing it there is a reasonable mental model. Every rendered operator that supports the
+    callback (dbt test, dbt source freshness, dbt build) must receive it.
+
+    See https://github.com/astronomer/astronomer-cosmos/issues/2869.
+    """
+    on_warning_callback = MagicMock()
+    dag = DbtDag(
+        dag_id=f"on_warning_callback_{test_behavior.value}",
+        start_date=datetime(2024, 4, 16),
+        project_config=ProjectConfig(
+            dbt_project_path=ALTERED_JAFFLE_SHOP_DBT_PROJECT,
+            manifest_path=ALTERED_JAFFLE_SHOP_DBT_PROJECT / "target" / "manifest.json",
+        ),
+        execution_config=ExecutionConfig(execution_mode=ExecutionMode.LOCAL),
+        render_config=RenderConfig(
+            load_method=LoadMode.DBT_MANIFEST,
+            test_behavior=test_behavior,
+            source_rendering_behavior=SourceRenderingBehavior.ALL,
+            emit_datasets=False,
+        ),
+        profile_config=sample_profile_config,
+        operator_args={"on_warning_callback": on_warning_callback},
+    )
+    tasks = [task for task in dag.tasks if isinstance(task, expected_operator_classes)]
+    # Every operator type that supports the callback is actually present in the rendered DAG.
+    assert {type(task) for task in tasks} == set(expected_operator_classes)
+    for task in tasks:
+        assert task.on_warning_callback is on_warning_callback, task.task_id
+
+
+@pytest.mark.parametrize(
+    "operator_args, expected_emit_datasets",
+    [
+        ({}, True),
+        ({"emit_datasets": False}, False),
+        ({"emit_datasets": "{{ dag_run.run_type != 'backfill' }}"}, "{{ dag_run.run_type != 'backfill' }}"),
+    ],
+)
+@patch("cosmos.converter.DbtGraph.filtered_nodes", nodes)
+@patch("cosmos.converter.DbtGraph.load")
+@patch("cosmos.converter.build_airflow_graph")
+def test_operator_args_emit_datasets_overrides_render_config(
+    mock_build_airflow_graph, mock_load_dbt_graph, operator_args, expected_emit_datasets
+):
+    """``emit_datasets`` is resolved at task execution, so ``operator_args`` must win over the
+    parse-time ``RenderConfig`` default."""
+    DbtToAirflowConverter(
+        dag=DAG("sample_dag", start_date=datetime(2024, 4, 16)),
+        nodes=nodes,
+        project_config=ProjectConfig(dbt_project_path=SAMPLE_DBT_PROJECT),
+        profile_config=ProfileConfig(
+            profile_name="my_profile_name",
+            target_name="my_target_name",
+            profiles_yml_filepath=SAMPLE_PROFILE_YML,
+        ),
+        execution_config=ExecutionConfig(execution_mode=ExecutionMode.LOCAL),
+        render_config=RenderConfig(emit_datasets=True),
+        operator_args=operator_args,
+    )
+
+    task_args = mock_build_airflow_graph.call_args.kwargs["task_args"]
+    assert task_args["emit_datasets"] == expected_emit_datasets
+
+
+def _convert_with_ai_config(execution_mode, *, ai_config=None, operator_args=None, emit_datasets=True):
+    dag = DAG("sample_dag", start_date=datetime(2024, 4, 16))
+    DbtToAirflowConverter(
+        dag=dag,
+        nodes=nodes,
+        project_config=ProjectConfig(dbt_project_path=SAMPLE_DBT_PROJECT.as_posix()),
+        profile_config=sample_profile_config,
+        execution_config=ExecutionConfig(execution_mode=execution_mode),
+        render_config=RenderConfig(emit_datasets=emit_datasets),
+        operator_args=operator_args,
+        ai_config=ai_config,
+    )
+    return dag
+
+
+@pytest.mark.parametrize(
+    "execution_mode,operator_args",
+    [(ExecutionMode.LOCAL, {}), (ExecutionMode.VIRTUALENV, {"py_requirements": ["dbt-postgres"]})],
+)
+@pytest.mark.parametrize("ai_config_source", ["argument", "operator_args"])
+@patch("cosmos.converter.DbtGraph.filtered_nodes", nodes)
+@patch("cosmos.converter.DbtGraph.load")
+def test_converter_forwards_ai_config_to_the_dbt_tasks(
+    mock_load_dbt_graph, ai_config_source, execution_mode, operator_args
+):
+    """Every dbt task of the supported modes holds the AIConfig, however it was passed."""
+    if ai_config_source == "argument":
+        dag = _convert_with_ai_config(execution_mode, ai_config=AI_CONFIG, operator_args=operator_args)
+    else:
+        dag = _convert_with_ai_config(execution_mode, operator_args={**operator_args, "ai_config": AI_CONFIG})
+
+    dbt_tasks = [task for task in dag.tasks if hasattr(task, "ai_config")]
+    assert dbt_tasks
+    assert all(task.ai_config is AI_CONFIG for task in dbt_tasks)
+
+
+@patch("cosmos.converter.DbtGraph.filtered_nodes", nodes)
+@patch("cosmos.converter.DbtGraph.load")
+def test_dbt_task_group_forwards_ai_config_to_its_tasks(mock_load_dbt_graph):
+    """``ai_config`` is a converter argument, so ``DbtTaskGroup`` must pass it on and not hand it to ``TaskGroup``."""
+    from cosmos import DbtTaskGroup
+
+    with DAG("sample_dag", start_date=datetime(2024, 4, 16)) as dag:
+        DbtTaskGroup(
+            project_config=ProjectConfig(dbt_project_path=SAMPLE_DBT_PROJECT.as_posix()),
+            profile_config=sample_profile_config,
+            execution_config=ExecutionConfig(execution_mode=ExecutionMode.LOCAL),
+            ai_config=AI_CONFIG,
+        )
+
+    dbt_tasks = [task for task in dag.tasks if hasattr(task, "ai_config")]
+    assert dbt_tasks
+    assert all(task.ai_config is AI_CONFIG for task in dbt_tasks)
+
+
+@patch("cosmos.converter.DbtGraph.filtered_nodes", nodes)
+@patch("cosmos.converter.DbtGraph.load")
+def test_converter_without_ai_config_leaves_the_tasks_unconfigured(mock_load_dbt_graph):
+    dag = _convert_with_ai_config(ExecutionMode.LOCAL)
+
+    dbt_tasks = [task for task in dag.tasks if hasattr(task, "ai_config")]
+    assert dbt_tasks
+    assert all(task.ai_config is None for task in dbt_tasks)
+
+
+@patch("cosmos.converter.DbtGraph.filtered_nodes", nodes)
+@patch("cosmos.converter.DbtGraph.load")
+def test_converter_rejects_ai_config_set_as_argument_and_in_operator_args(mock_load_dbt_graph):
+    with pytest.raises(CosmosValueError, match="both as an argument and in operator_args"):
+        _convert_with_ai_config(ExecutionMode.LOCAL, ai_config=AI_CONFIG, operator_args={"ai_config": AI_CONFIG})
+
+
+@pytest.mark.parametrize("ai_config_source", ["argument", "operator_args"])
+@patch("cosmos.converter.DbtGraph.filtered_nodes", nodes)
+@patch("cosmos.converter.DbtGraph.load")
+def test_converter_accepts_a_disabled_ai_config_in_an_unsupported_execution_mode(mock_load_dbt_graph, ai_config_source):
+    """An ``AIConfig`` that does not diagnose is harmless anywhere: those operators just don't receive it."""
+    disabled = AIConfig(llm_conn_id="my_llm_conn")
+    operator_args = {"image": "sample-image"}
+    if ai_config_source == "argument":
+        dag = _convert_with_ai_config(ExecutionMode.KUBERNETES, ai_config=disabled, operator_args=operator_args)
+    else:
+        dag = _convert_with_ai_config(ExecutionMode.KUBERNETES, operator_args={**operator_args, "ai_config": disabled})
+
+    assert dag.tasks
+    assert not any(hasattr(task, "ai_config") for task in dag.tasks)
+
+
+@patch("cosmos.converter.DbtGraph.filtered_nodes", nodes)
+@patch("cosmos.converter.DbtGraph.load")
+def test_converter_rejects_ai_config_in_operator_args_for_unsupported_execution_mode(mock_load_dbt_graph):
+    with pytest.raises(CosmosValueError, match="only supported with"):
+        _convert_with_ai_config(
+            ExecutionMode.KUBERNETES, operator_args={"ai_config": AI_CONFIG, "image": "sample-image"}
+        )
+
+
+@patch("cosmos.converter.DbtGraph.filtered_nodes", nodes)
+@patch("cosmos.converter.DbtGraph.load")
+def test_dag_with_ai_config_and_a_custom_output_type_serializes(mock_load_dbt_graph):
+    """``AIConfig`` is an operator argument that is not serialized: Airflow must keep serializing the DAG."""
+    from pydantic import BaseModel
+
+    class Diagnosis(BaseModel):
+        summary: str
+
+    ai_config = AIConfig(
+        llm_conn_id="my_llm_conn",
+        diagnose_on_failure=True,
+        diagnosis_output_type=Diagnosis,
+        redactor=lambda text: text,
+    )
+    # No dataset outlets: serializing those looks up dataset aliases in the metadata DB, which unit tests don't have.
+    dag = _convert_with_ai_config(ExecutionMode.LOCAL, ai_config=ai_config, emit_datasets=False)
+
+    import json
+
+    try:
+        from airflow.serialization.serialized_objects import DagSerialization as Serializer  # Airflow 3.2+
+    except ImportError:
+        from airflow.serialization.serialized_objects import SerializedDAG as Serializer
+
+    payload = json.loads(json.dumps(Serializer.to_dict(dag)))
+
+    assert len(payload["dag"]["tasks"]) == len(dag.tasks)
+    assert "ai_config" not in json.dumps(payload)
+    assert "my_llm_conn" not in json.dumps(payload)

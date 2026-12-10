@@ -3,7 +3,7 @@
 Scheduling
 ==========
 
-Because Cosmos uses `Apache Airflow® <https://airflow.apache.org/>`_ to power scheduling, you can leverage Airflow's scheduling capabilities to schedule your dbt projects. This includes cron-based scheduling, timetables, and data-aware scheduling. For more info on Airflow's scheduling capabilities, check out the Airflow documentation or check out the `Astronomer documentation <https://docs.astronomer.io/learn/scheduling-in-airflow>`_.
+Because Cosmos uses `Apache Airflow® <https://airflow.apache.org/>`_ to power scheduling, you can leverage Airflow's scheduling capabilities to schedule your dbt projects. This includes cron-based scheduling, timetables, and data-aware scheduling. For more info on Airflow's scheduling capabilities, check out the Airflow documentation or check out the `Astronomer documentation <https://www.astronomer.io/docs/learn/scheduling-in-airflow>`_.
 
 Time-based scheduling
 ~~~~~~~~~~~~~~~~~~~~~
@@ -27,7 +27,7 @@ Data-aware scheduling
 
 `Apache Airflow® <https://airflow.apache.org/>`_ 2.4 introduced the concept of `scheduling based on Datasets <https://airflow.apache.org/docs/apache-airflow/stable/authoring-and-scheduling/datasets.html>`_.
 
-By default, if using a version between Airflow 2.4 or higher, Cosmos emits `Airflow Datasets <https://airflow.apache.org/docs/apache-airflow/stable/concepts/datasets.html>`_ when running dbt projects. This allows you to use Airflow's data-aware scheduling capabilities to schedule your dbt projects. Cosmos emits datasets using the OpenLineage URI format, as detailed in the `OpenLineage Naming Convention <https://github.com/OpenLineage/OpenLineage/blob/main/spec/Naming.md>`_.
+By default, Cosmos emits `Airflow Datasets <https://airflow.apache.org/docs/apache-airflow/stable/concepts/datasets.html>`_ when running dbt projects. This allows you to use Airflow's data-aware scheduling capabilities to schedule your dbt projects. Cosmos emits datasets using the OpenLineage URI format, as detailed in the `OpenLineage Naming Convention <https://github.com/OpenLineage/OpenLineage/blob/main/spec/Naming.md>`_.
 
 .. important::
 
@@ -44,6 +44,12 @@ This block illustrates a Cosmos-generated dataset for Postgres:
 .. code-block:: python
 
     Dataset("postgres://host:5432/database.schema.table")
+
+The table in the URI is the relation that dbt materializes, which is the model's ``alias``. For a `versioned model <https://docs.getdbt.com/docs/mesh/govern/model-versions>`_ such as ``stg_users`` with ``v: 1``, the URI ends with ``stg_users_v1``, and a model with a custom ``alias`` uses that alias.
+
+.. note::
+
+   On Airflow 3 versions before 3.3.2, the Assets tab in the UI may appear empty even though Cosmos tasks emit asset events. Cosmos registers the per-model assets at task runtime through an ``AssetAlias``, and no DAG file declares them. Airflow treats such assets as inactive, and the Assets tab and ``GET /api/v2/assets`` hide inactive assets by default. The asset events, lineage and scheduling on the DAG run are not affected. Airflow 3.3.2 fixes this (`apache/airflow#71555 <https://github.com/apache/airflow/pull/71555>`_). On earlier versions, upgrade Airflow, or list the assets with ``GET /api/v2/assets?only_active=false`` or ``airflow assets list``.
 
 
 For example, let's say you have:
@@ -112,7 +118,7 @@ Will trigger the following DAG to be run:
         t1 >> t2
 
 
-From Cosmos 1.7 and Airflow 2.10, it is also possible to trigger DAGs be to be run by using ``DatasetAliases``:
+It is also possible to trigger DAGs to be run by using ``DatasetAliases``:
 
 .. code-block:: python
 
@@ -276,10 +282,24 @@ If you want to use the Airflow 3 URI standard while still using Airflow 2, pleas
 
 Remember to update any DAGs that are scheduled using this dataset.
 
-Airflow 2.9 and below
-^^^^^^^^^^^^^^^^^^^^^
+Slow task completion on Airflow 3.0 to 3.3.0
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-If using cosmos with an Airflow 2.9 or below, users will experience the following issues:
+On Airflow 3, Cosmos emits one asset event per dbt model through the task's ``AssetAlias``. Before Airflow 3.3.1, Airflow loads the alias's whole event history to record each event, while holding the task instance lock (`apache/airflow#66853 <https://github.com/apache/airflow/issues/66853>`_).
+
+As the alias grows, marking tasks as successful gets slower, and it can delay other tasks' heartbeats until they are killed. Tasks that run many models, such as ``DbtBuildLocalOperator`` or mapped tasks that share one alias, are the most affected.
+
+To avoid it:
+
+- Upgrade to Airflow 3.3.1 or later.
+- If nothing consumes these assets, set ``emit_datasets=False`` in ``RenderConfig`` or in the operator, or per node with ``meta.cosmos.operator_kwargs``.
+- Delete old asset events with ``airflow db clean --tables asset_event --clean-before-timestamp <timestamp>``. This only helps until the alias grows again.
+
+Airflow 2 with ``enable_dataset_alias`` set to ``False``
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+If using Cosmos with Airflow 2 and ``enable_dataset_alias`` set to ``False``,
+users will experience the following issues:
 
 - The task inlets and outlets generated by Cosmos will not be seen in the Airflow UI
 - The scheduler logs will contain many messages saying "Orphaning unreferenced dataset"
@@ -300,12 +320,12 @@ References about the root cause of these issues:
 - https://github.com/apache/airflow/issues/34206
 
 
-Airflow 2.10.0 and 2.10.1
-^^^^^^^^^^^^^^^^^^^^^^^^^
+``airflow dags test`` with DatasetAlias on Airflow 2
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-If using Cosmos with Airflow 2.10.0 or 2.10.1, the two issues previously described are resolved, since Cosmos uses ``DatasetAlias``
+With ``enable_dataset_alias`` enabled (the default), the two issues previously described are resolved, since Cosmos uses ``DatasetAlias``
 to support the dynamic creation of datasets during task execution. However, users may face ``sqlalchemy.orm.exc.FlushError``
-errors if they attempt to run Cosmos-powered DAGs using ``airflow dags test`` with these versions.
+errors if they attempt to run Cosmos-powered DAGs using ``airflow dags test``. This has been seen on Airflow 2.11.0.
 
 We've reported this issue and it will be resolved in future versions of Airflow:
 
@@ -320,7 +340,7 @@ they can set this configuration to ``False``. It can also be set in the ``airflo
     [cosmos]
     enable_dataset_alias = False
 
-Starting in Airflow 3, Cosmos users are no longer allowed to set ``AIRFLOW__COSMOS__ENABLE_DATASET_ALIAS`` to ``True``.
+Starting in Airflow 3, Cosmos users are no longer allowed to set ``AIRFLOW__COSMOS__ENABLE_DATASET_ALIAS`` to ``False``.
 
 
 Emitting Dataset URIs as XCom

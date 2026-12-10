@@ -11,13 +11,13 @@ if TYPE_CHECKING:  # pragma: no cover
 
 import cosmos.operators._k8s_common as _k8s_common
 from cosmos.airflow._override import CosmosKubernetesPodManager
-from cosmos.constants import PRODUCER_WATCHER_TASK_ID
 from cosmos.dbt.graph import DbtNode
 from cosmos.log import get_logger
 from cosmos.operators._watcher.base import BaseConsumerSensor
 from cosmos.operators.base import (
     DbtRunMixin,
     DbtSeedMixin,
+    DbtSemanticMetricViewMixin,
     DbtSnapshotMixin,
 )
 from cosmos.operators.kubernetes import (
@@ -33,36 +33,54 @@ class DbtProducerWatcherKubernetesOperator(DbtBuildKubernetesOperator):
     template_fields: tuple[str, ...] = tuple(DbtBuildKubernetesOperator.template_fields) + ("deferrable",)
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
-        task_id = kwargs.pop("task_id", PRODUCER_WATCHER_TASK_ID)
-        self._tests_per_model: dict[str, list[str]] = kwargs.pop("tests_per_model", {})
-        self._test_results_per_model: dict[str, dict[str, str]] = {}
-        # Mutable holder shared by reference with pod_manager's callback_extra_kwargs.
-        # execute() sets its "context" entry (the holder itself is never reassigned),
-        # so a pod_manager created before execute() still sees the live context.
-        self._context_holder: dict[str, Context | None] = {_k8s_common.CONTEXT_KEY: None}
-        _k8s_common.inject_watcher_callback(kwargs)
+        task_id = _k8s_common.init_watcher_producer(self, kwargs)
         super().__init__(task_id=task_id, *args, **kwargs)
-        self.dbt_cmd_flags += ["--log-format", "json"]
-        # Flush the in-memory XCom backup to a Variable on failure so the producer retry can restore it.
-        _k8s_common.compose_watcher_backup_callbacks(self)
-        # Mutable set populated by the log parser when dbt emits SkippingDetails
-        # or LogSkipBecauseError for a node; subsequent "skipped" terminal events
-        # for those unique_ids are rewritten to "failed" so the consumer sensor
-        # fails on attempt 1 (instead of SKIPPED, which Airflow will not retry).
-        # Mirrors DbtProducerWatcherOperator._upstream_failure_skipped_ids; see #2698.
-        self._upstream_failure_skipped_ids: set[str] = set()
+        _k8s_common.finalize_watcher_producer(self)
 
     @cached_property
     def pod_manager(self) -> CosmosKubernetesPodManager:
         return _k8s_common.build_watcher_pod_manager(self)
+
+    def trigger_reentry(self, context: Context, event: dict[str, Any]) -> Any:
+        """Resume after deferral on a fresh operator instance, where ``execute()`` has not run.
+
+        ``execute()`` is what normally publishes the context and per-model outlet URIs that the log-parsing
+        callback relies on, so restore them here before the provider replays the pod log.
+        """
+        _k8s_common.prepare_producer_for_reentry(self, context)
+        result = super().trigger_reentry(context, event)
+        _k8s_common.finalize_producer_reentry(context)
+        return result
+
+    def _write_logs(self, pod: Any, follow: bool = False, since_time: Any = None) -> None:  # noqa: ARG002
+        """Replace the provider's INFO-only replay (used by ``trigger_reentry`` in deferrable mode).
+
+        See ``_k8s_common.replay_pod_logs_through_callbacks``.
+        """
+        _k8s_common.replay_pod_logs_through_callbacks(self, pod, follow=follow)
 
     def execute(self, context: Context, **kwargs: Any) -> Any:
         # Bind before passing, because bare super() doesn't work inside lambdas or when called outside this method.
         parent_execute = super().execute
         return _k8s_common.execute_watcher_producer(self, context, parent_execute, **kwargs)
 
+    def on_kill(self) -> None:
+        try:
+            super().on_kill()
+        finally:
+            _k8s_common.push_watcher_producer_unfinished_dbt_events(self)
+
 
 class DbtConsumerWatcherKubernetesSensor(BaseConsumerSensor, DbtRunKubernetesOperator):
+    """Consumer sensor for ``ExecutionMode.WATCHER_KUBERNETES``.
+
+    Polls the producer's per-node status XCom and, on successful model completion, emits one
+    Airflow Asset per outlet URI the producer computed from the manifest -- making dbt model
+    lineage visible to downstream catalogs that read Airflow outlets (OpenLineage, OpenMetadata,
+    etc.). Dataset emission (``_emit_datasets`` plus the ``execute`` / ``execute_complete`` hooks)
+    is inherited from ``BaseConsumerSensor``.
+    """
+
     template_fields: tuple[str, ...] = BaseConsumerSensor.template_fields + DbtRunKubernetesOperator.template_fields  # type: ignore[operator]
 
 
@@ -113,20 +131,34 @@ class DbtRunWatcherKubernetesOperator(DbtConsumerWatcherKubernetesSensor):
         super().__init__(*args, **kwargs)
 
 
+class DbtSemanticMetricViewWatcherKubernetesOperator(DbtSemanticMetricViewMixin, DbtConsumerWatcherKubernetesSensor):
+    """
+    Watches for the progress of an adapter-native semantic metric view, run by the producer task
+    (DbtProducerWatcherOperator).
+    """
+
+    template_fields: tuple[str, ...] = DbtConsumerWatcherKubernetesSensor.template_fields + DbtSemanticMetricViewMixin.template_fields  # type: ignore[operator]
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+
+
 class DbtTestWatcherKubernetesOperator(DbtConsumerWatcherKubernetesSensor):
     """Sensor that watches the aggregated test status for a dbt model in WATCHER_KUBERNETES execution mode.
 
     The producer task collects individual test results as they finish and,
     once every test for a given model has reported, pushes a single
-    aggregated XCom (``"pass"`` or ``"fail"``) under the key returned by
-    ``get_tests_status_xcom_key(model_uid)``. This key sanitizes the dbt
+    aggregated XCom under the key returned by ``get_tests_status_xcom_key(model_uid)``:
+    a dict with ``status`` (``"pass"`` or ``"fail"``), ``passed_count``, ``failed_count``,
+    ``skipped_count``, ``total_count`` and up to ``MAX_FAILED_TESTS_IN_SUMMARY`` ``failed_tests`` unique_ids.
+    The key sanitizes the dbt
     model unique ID by replacing ``.`` with ``__`` before appending
     ``_tests_status`` (for example,
     ``model.jaffle_shop.stg_orders`` becomes
     ``model__jaffle_shop__stg_orders_tests_status``).
 
-    This sensor polls that key and returns success when ``"pass"`` or raises
-    ``AirflowException`` when ``"fail"``.
+    This sensor polls that key, logs the summary and returns success when ``status``
+    is ``"pass"`` or raises ``AirflowException`` when it is ``"fail"``.
 
     On manual clear from the Airflow UI or Airflow-level retry, the sensor falls
     back to launching a pod that runs ``dbt test --select <model>`` for this

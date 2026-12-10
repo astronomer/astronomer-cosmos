@@ -4,7 +4,7 @@ from collections import OrderedDict, defaultdict
 from collections.abc import Callable
 from copy import deepcopy
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 try:  # Airflow 3
     from airflow.sdk.bases.operator import BaseOperator
@@ -12,6 +12,7 @@ except ImportError:  # Airflow 2
     from airflow.models import BaseOperator
 
 from airflow.models.base import ID_LEN as AIRFLOW_MAX_ID_LENGTH
+from packaging.version import Version
 
 try:
     from airflow.sdk import DAG
@@ -28,6 +29,7 @@ from cosmos import settings
 from cosmos.airflow.compatibility import EMPTY_OPERATOR_CLASS_PATH
 from cosmos.config import ExecutionConfig, RenderConfig
 from cosmos.constants import (
+    AIRFLOW_VERSION,
     DBT_SETUP_ASYNC_TASK_ID,
     DBT_TEARDOWN_ASYNC_TASK_ID,
     DEFAULT_DBT_RESOURCES,
@@ -47,6 +49,9 @@ from cosmos.core.graph.entities import Task as TaskMetadata
 from cosmos.dbt.graph import DbtNode
 from cosmos.exceptions import CosmosValueError
 from cosmos.log import get_logger
+
+if TYPE_CHECKING:
+    from cosmos.operators._watcher.aggregation import TestsPerModel
 
 logger = get_logger(__name__)
 
@@ -176,6 +181,22 @@ def forward_render_exclude_to_test(task_args: dict[str, Any], render_config: Ren
     task_args["exclude"] = _convert_list_to_str(merged)
 
 
+def _honor_on_warning_callback(task_args: dict[str, Any], on_warning_callback: Callable[..., Any] | None) -> None:
+    """
+    Resolve the effective ``on_warning_callback`` for a node command that supports it, in-place.
+
+    The top-level ``DbtDag`` / ``DbtTaskGroup`` / ``DbtToAirflowConverter`` argument takes precedence. When it is
+    unset (``None``), a callback the user passed through ``operator_args`` -- which reaches us already inside
+    ``task_args`` -- is preserved instead of being silently dropped.
+
+    The key is always set, so the operator is handed an explicit ``None`` when neither source supplies a callback.
+    See https://github.com/astronomer/astronomer-cosmos/issues/2869.
+    """
+    if on_warning_callback is None:
+        on_warning_callback = task_args.get("on_warning_callback")
+    task_args["on_warning_callback"] = on_warning_callback
+
+
 def _override_profile_if_needed(task_kwargs: dict[str, Any], profile_kwargs_override: dict[str, Any]) -> None:
     """
     Changes in-place the profile configuration if it needs to be overridden.
@@ -192,6 +213,28 @@ def _override_profile_if_needed(task_kwargs: dict[str, Any], profile_kwargs_over
         task_kwargs["profile_config"] = modified_profile_config
 
 
+_WATCHER_TO_FALLBACK_EXECUTION_MODE = {
+    ExecutionMode.WATCHER: ExecutionMode.LOCAL,
+    ExecutionMode.WATCHER_KUBERNETES: ExecutionMode.KUBERNETES,
+    ExecutionMode.WATCHER_GCP_GKE: ExecutionMode.GCP_GKE,
+}
+
+
+def _calculate_test_operator_class(execution_mode: ExecutionMode, render_config: RenderConfig | None) -> str:
+    """Resolve the operator class path for a dbt test task.
+
+    For an ``AFTER_ALL`` test running under a ``WATCHER*`` execution mode, the test itself runs in the
+    corresponding concrete mode (LOCAL / KUBERNETES / GCP_GKE); otherwise it uses ``execution_mode`` directly.
+    """
+    if (
+        render_config is not None
+        and render_config.test_behavior == TestBehavior.AFTER_ALL
+        and execution_mode in _WATCHER_TO_FALLBACK_EXECUTION_MODE
+    ):
+        execution_mode = _WATCHER_TO_FALLBACK_EXECUTION_MODE[execution_mode]
+    return calculate_operator_class(execution_mode=execution_mode, dbt_class="DbtTest")
+
+
 def create_test_task_metadata(
     test_task_name: str,
     execution_mode: ExecutionMode,
@@ -202,6 +245,7 @@ def create_test_task_metadata(
     render_config: RenderConfig | None = None,
     detached_from_parent: dict[str, list[DbtNode]] | None = None,
     enable_owner_inheritance: bool | None = None,
+    test_operator_kwargs: dict[str, Any] | None = None,
 ) -> TaskMetadata:
     """
     Create the metadata that will be used to instantiate the Airflow Task that will be used to run the Dbt test node.
@@ -215,10 +259,12 @@ def create_test_task_metadata(
     :param render_config: The RenderConfig for the dbt project. Its ``exclude`` is forwarded to the test task (for
         every test behavior); its ``select`` / ``selector`` are applied only to the TestBehavior.AFTER_ALL task.
     :param detached_from_parent: Dictionary that maps node ids and their children tests that should be run detached
+    :param test_operator_kwargs: ``operator_kwargs`` declared by the dbt test nodes this task runs. They take
+        precedence over the arguments inherited from ``node``, the resource being tested.
     :returns: The metadata necessary to instantiate the source dbt node as an Airflow task.
     """
     task_args = dict(task_args)
-    task_args["on_warning_callback"] = on_warning_callback
+    _honor_on_warning_callback(task_args, on_warning_callback)
     # Test operators (DbtTest*) do not emit DatasetAlias
     task_args["emit_datasets"] = False
     extra_context = {}
@@ -255,27 +301,13 @@ def create_test_task_metadata(
     if node:
         args_to_override = node.operator_kwargs_to_override
 
-    dbt_class = "DbtTest"
-    watcher_to_test_execution_mode = {
-        ExecutionMode.WATCHER: ExecutionMode.LOCAL,
-        ExecutionMode.WATCHER_KUBERNETES: ExecutionMode.KUBERNETES,
-        ExecutionMode.WATCHER_GCP_GKE: ExecutionMode.GCP_GKE,
-    }
-    if (
-        render_config is not None
-        and render_config.test_behavior == TestBehavior.AFTER_ALL
-        and execution_mode in (ExecutionMode.WATCHER, ExecutionMode.WATCHER_KUBERNETES, ExecutionMode.WATCHER_GCP_GKE)
-    ):
-        test_execution_mode = watcher_to_test_execution_mode[execution_mode]
-        operator_class = calculate_operator_class(execution_mode=test_execution_mode, dbt_class=dbt_class)
-    else:
-        operator_class = calculate_operator_class(execution_mode=execution_mode, dbt_class=dbt_class)
+    operator_class = _calculate_test_operator_class(execution_mode, render_config)
 
     return TaskMetadata(
         id=test_task_name,
         owner=task_owner,
         operator_class=operator_class,
-        arguments={**task_args, **args_to_override},
+        arguments={**task_args, **args_to_override, **(test_operator_kwargs or {})},
         extra_context=extra_context,
     )
 
@@ -328,6 +360,7 @@ def create_dbt_resource_to_class(test_behavior: TestBehavior) -> dict[str, str]:
             DbtResourceType.MODEL: "DbtBuild",
             DbtResourceType.SNAPSHOT: "DbtBuild",
             DbtResourceType.SEED: "DbtBuild",
+            DbtResourceType.SEMANTIC_METRIC_VIEW: "DbtBuild",
             DbtResourceType.TEST: "DbtTest",
             DbtResourceType.SOURCE: "DbtSource",
         }
@@ -336,6 +369,7 @@ def create_dbt_resource_to_class(test_behavior: TestBehavior) -> dict[str, str]:
             DbtResourceType.MODEL: "DbtRun",
             DbtResourceType.SNAPSHOT: "DbtSnapshot",
             DbtResourceType.SEED: "DbtSeed",
+            DbtResourceType.SEMANTIC_METRIC_VIEW: "DbtSemanticMetricView",
             DbtResourceType.TEST: "DbtTest",
             DbtResourceType.SOURCE: "DbtSource",
         }
@@ -380,7 +414,11 @@ def create_task_metadata(  # noqa: C901
             "dbt_dag_task_group_identifier": dbt_dag_task_group_identifier,
             "package_name": node.package_name,
         }
-        resource_suffix_map = {TestBehavior.BUILD: "build", DbtResourceType.MODEL: "run"}
+        resource_suffix_map = {
+            TestBehavior.BUILD: "build",
+            DbtResourceType.MODEL: "run",
+            DbtResourceType.SEMANTIC_METRIC_VIEW: "semantic_metric_run",
+        }
         resource_suffix = (
             resource_suffix_map.get(render_config.test_behavior)
             or resource_suffix_map.get(node.resource_type)
@@ -447,14 +485,17 @@ def create_task_metadata(  # noqa: C901
                 arguments=args,
             )
 
-        if render_config.test_behavior == TestBehavior.BUILD and node.resource_type in SUPPORTED_BUILD_RESOURCES:
+        if render_config.test_behavior == TestBehavior.BUILD and (
+            node.resource_type in SUPPORTED_BUILD_RESOURCES
+            or node.resource_type == DbtResourceType.SEMANTIC_METRIC_VIEW
+        ):
             if node.fqn and len(node.fqn) > 0:
                 args[models_select_key] = f"fqn:{'.'.join(node.fqn)}"
             else:
                 args[models_select_key] = f"{node.resource_name}"
             if test_indirect_selection != TestIndirectSelection.EAGER:
                 args["indirect_selection"] = test_indirect_selection.value
-            args["on_warning_callback"] = on_warning_callback
+            _honor_on_warning_callback(args, on_warning_callback)
             # Under BUILD, tests run inline with ``dbt build`` (there is no separate per-model test task),
             # so forward the render-level exclude here too — otherwise an exclusion such as
             # exclude=["resource_type:unit_test"] would not be honored for BUILD. See #1763.
@@ -472,7 +513,7 @@ def create_task_metadata(  # noqa: C901
             )
         elif node.resource_type == DbtResourceType.SOURCE:
             args["select"] = f"source:{node.resource_name}"
-            args["on_warning_callback"] = on_warning_callback
+            _honor_on_warning_callback(args, on_warning_callback)
 
             if (render_config.source_rendering_behavior == SourceRenderingBehavior.NONE) or (
                 render_config.source_rendering_behavior == SourceRenderingBehavior.WITH_TESTS_OR_FRESHNESS
@@ -496,7 +537,7 @@ def create_task_metadata(  # noqa: C901
                 resource_suffix=r"source",
                 execution_mode=execution_mode,
             )
-            if node.has_freshness is False and render_config.source_rendering_behavior == SourceRenderingBehavior.ALL:
+            if node.has_freshness is False:
                 # render sources without freshness as empty operators
                 # empty operator does not accept custom parameters (e.g., profile_args). recreate the args.
                 if "task_display_name" in args:
@@ -505,10 +546,11 @@ def create_task_metadata(  # noqa: C901
                     args = {}
                 return TaskMetadata(
                     id=task_id,
+                    owner=node.owner if render_config.enable_owner_inheritance else "",
                     operator_class=EMPTY_OPERATOR_CLASS_PATH,
                     arguments=args,
                 )
-        else:  # DbtResourceType.MODEL, DbtResourceType.SEED and DbtResourceType.SNAPSHOT
+        else:  # DbtResourceType.MODEL, SEED, SNAPSHOT and SEMANTIC_METRIC_VIEW
             if node.fqn and len(node.fqn) > 0:
                 args[models_select_key] = f"fqn:{'.'.join(node.fqn)}"
             else:
@@ -616,6 +658,22 @@ def generate_or_convert_task(
     return task
 
 
+def _should_render_tests_in_task_group(node: DbtNode, render_config: RenderConfig) -> bool:
+    """
+    Decide if a node's non-detached tests should run in a dedicated test task, grouped with the node task.
+
+    Under TestBehavior.AFTER_EACH, this applies to every testable resource. Under TestBehavior.BUILD, the
+    tests of models, seeds and snapshots run as part of the node's own ``dbt build`` task, so they do not
+    need a separate test task. Sources are the exception: Cosmos renders them as ``dbt source freshness``
+    tasks, and the build tasks of models, seeds and snapshots select only their own node, so the tests
+    defined on a source would never be selected by any task unless they get a test task of their own, as
+    with AFTER_EACH.
+    """
+    if render_config.test_behavior == TestBehavior.AFTER_EACH:
+        return True
+    return render_config.test_behavior == TestBehavior.BUILD and node.resource_type == DbtResourceType.SOURCE
+
+
 def generate_task_or_group(
     dag: DAG,
     task_group: TaskGroup | None,
@@ -631,13 +689,14 @@ def generate_task_or_group(
     on_warning_callback: Callable[..., Any] | None = None,
     detached_from_parent: dict[str, list[DbtNode]] | None = None,
     filtered_nodes: dict[str, DbtNode] | None = None,
+    test_operator_kwargs: dict[str, dict[str, Any]] | None = None,
     **kwargs: Any,
 ) -> BaseOperator | TaskGroup | None:
     task_or_group: BaseOperator | TaskGroup | None = None
     detached_from_parent = detached_from_parent or {}
     use_task_group = (
         node.resource_type in TESTABLE_DBT_RESOURCES
-        and render_config.test_behavior == TestBehavior.AFTER_EACH
+        and _should_render_tests_in_task_group(node, render_config)
         and node.has_non_detached_test is True
     )
     convert_entire_task_group = render_config.node_conversion_by_task_group and node.resource_type in node_converters
@@ -711,6 +770,7 @@ def generate_task_or_group(
                     on_warning_callback=on_warning_callback,
                     detached_from_parent=detached_from_parent,
                     enable_owner_inheritance=render_config.enable_owner_inheritance,
+                    test_operator_kwargs=(test_operator_kwargs or {}).get(node.unique_id),
                 )
                 test_task_generate_or_convert_task_args = {
                     **generate_or_convert_task_args,
@@ -783,6 +843,77 @@ def _add_dbt_setup_async_task(
     tasks_map[DBT_SETUP_ASYNC_TASK_ID] = setup_airflow_task
 
 
+def _reject_cosmos_only_selectors(render_config: RenderConfig) -> None:
+    """
+    ``resource_type:semantic_metric_view`` is resolved by Cosmos, but the watcher producer forwards ``select`` and
+    ``exclude`` to a single ``dbt build``, which rejects it. Fail when building the DAG instead of at run time.
+    """
+    cosmos_only_selector = f"resource_type:{DbtResourceType.SEMANTIC_METRIC_VIEW.value}"  # type: ignore[attr-defined]
+    for argument, items in (("select", render_config.select), ("exclude", render_config.exclude)):
+        if any(cosmos_only_selector in item for item in items):
+            raise CosmosValueError(
+                f"RenderConfig.{argument} uses '{cosmos_only_selector}', which dbt does not know and "
+                "ExecutionMode.WATCHER passes to dbt. Use 'config.materialized:metric_view' and "
+                "'config.materialized:semantic_view' instead."
+            )
+
+
+def _is_run_by_watcher_producer(node: DbtNode, execution_mode: ExecutionMode, render_config: RenderConfig) -> bool:
+    if node.has_ephemeral_materialization:
+        return False
+    if node.resource_type == DbtResourceType.TEST:
+        return render_config.test_behavior not in (TestBehavior.NONE, TestBehavior.AFTER_ALL)
+    if node.resource_type == DbtResourceType.SOURCE:
+        # Only the local producer checks freshness; the Kubernetes and GKE source tasks check it themselves.
+        return (
+            execution_mode == ExecutionMode.WATCHER
+            and render_config.source_rendering_behavior != SourceRenderingBehavior.NONE
+            and node.has_freshness
+        )
+    return True
+
+
+def _has_profile_override(node: DbtNode) -> bool:
+    # Read the raw meta: validation belongs to task creation, and a warning must not stop the DAG from rendering.
+    meta = node.config.get("meta")
+    cosmos_meta = meta.get("cosmos") if isinstance(meta, dict) else None
+    return isinstance(cosmos_meta, dict) and bool(cosmos_meta.get("profile_config"))
+
+
+def _is_own_profile_override_applied(node: DbtNode, render_config: RenderConfig) -> bool:
+    # A test runs with the profile of the node it tests, unless it is detached into a task of its own.
+    if node.resource_type != DbtResourceType.TEST:
+        return True
+    return should_create_detached_nodes(render_config) and is_detached_test(node)
+
+
+_MAX_LISTED_PROFILE_OVERRIDES = 10
+
+
+def _warn_about_profile_overrides_ignored_by_watcher_producer(
+    nodes: dict[str, DbtNode], execution_mode: ExecutionMode, render_config: RenderConfig
+) -> None:
+    overridden_node_ids = [
+        node_id
+        for node_id, node in nodes.items()
+        if _is_run_by_watcher_producer(node, execution_mode, render_config)
+        and _is_own_profile_override_applied(node, render_config)
+        and _has_profile_override(node)
+    ]
+    if overridden_node_ids:
+        listed_node_ids = ", ".join(overridden_node_ids[:_MAX_LISTED_PROFILE_OVERRIDES])
+        unlisted_count = len(overridden_node_ids) - _MAX_LISTED_PROFILE_OVERRIDES
+        if unlisted_count > 0:
+            listed_node_ids += f" and {unlisted_count} more"
+        logger.warning(
+            "ExecutionMode.%s runs these nodes in the producer, which ignores their meta.cosmos.profile_config: %s. "
+            "See https://astronomer.github.io/astronomer-cosmos/guides/run_dbt/airflow-worker/watcher-execution-mode.html"
+            "#per-node-profile-overrides",
+            execution_mode.name,
+            listed_node_ids,
+        )
+
+
 def _add_watcher_producer_task(
     dag: DAG,
     task_args: dict[str, Any],
@@ -790,7 +921,7 @@ def _add_watcher_producer_task(
     task_group: TaskGroup | None,
     render_config: RenderConfig | None = None,
     execution_mode: ExecutionMode = ExecutionMode.WATCHER,
-    tests_per_model: dict[str, list[str]] | None = None,
+    tests_per_model: TestsPerModel | None = None,
 ) -> BaseOperator:
     """
     Create the producer task for the watcher execution mode and add it to the tasks_map.
@@ -809,6 +940,7 @@ def _add_watcher_producer_task(
         producer_task_args["_check_source_freshness"] = True
 
     if render_config is not None:
+        _reject_cosmos_only_selectors(render_config)
         producer_task_args["select"] = _convert_list_to_str(render_config.select)
         producer_task_args["selector"] = render_config.selector
         producer_task_args["exclude"] = _convert_list_to_str(render_config.exclude)
@@ -946,6 +1078,47 @@ def identify_detached_nodes(
                 detached_nodes[node_id] = node
                 for parent_id in node.depends_on:
                     detached_from_parent[parent_id].append(node)
+
+
+def calculate_test_operator_kwargs(
+    nodes: dict[str, DbtNode],
+    detached_nodes: dict[str, DbtNode],
+    render_config: RenderConfig | None = None,
+) -> dict[str, dict[str, Any]]:
+    """
+    Map each tested node ID to the ``operator_kwargs`` declared by the test nodes that run alongside it
+    (under TestBehavior.AFTER_EACH, or for source tests under TestBehavior.BUILD). Detached tests are
+    skipped: they run in their own task, using their own kwargs. When ``render_config`` is given, only the
+    parents whose tests get a task of their own (see ``_should_render_tests_in_task_group``) are collected,
+    so the tests that run inside their parent's own ``dbt build`` task are left alone.
+
+    Since a node's tests all run in a single Airflow task, when they declare the same kwarg with different values the
+    last one wins.
+    """
+    test_operator_kwargs: dict[str, dict[str, Any]] = {}
+    for node_id, node in nodes.items():
+        if node.resource_type != DbtResourceType.TEST or node_id in detached_nodes:
+            continue
+        node_kwargs = node.operator_kwargs_to_override
+        if not node_kwargs:
+            continue
+        for parent_id in node.depends_on:
+            if render_config is not None:
+                parent = nodes.get(parent_id)
+                if parent is None or not _should_render_tests_in_task_group(parent, render_config):
+                    continue
+            parent_kwargs = test_operator_kwargs.setdefault(parent_id, {})
+            for kwarg, value in node_kwargs.items():
+                if kwarg in parent_kwargs and parent_kwargs[kwarg] != value:
+                    logger.warning(
+                        "Tests of <%s> declare conflicting values for the operator_kwarg <%s>. Using <%s>, from <%s>.",
+                        parent_id,
+                        kwarg,
+                        value,
+                        node_id,
+                    )
+                parent_kwargs[kwarg] = value
+    return test_operator_kwargs
 
 
 def create_task_groups_based_on_folder(
@@ -1128,7 +1301,7 @@ def build_airflow_graph(
     on_warning_callback: Callable[..., Any] | None = None,  # argument specific to the DBT test command
     async_py_requirements: list[str] | None = None,
     execution_config: ExecutionConfig | None = None,
-    tests_per_model: dict[str, list[str]] | None = None,
+    tests_per_model: TestsPerModel | None = None,
 ) -> dict[str, TaskGroup | BaseOperator]:
     """
     Instantiate dbt `nodes` as Airflow tasks within the given `task_group` (optional) or `dag` (mandatory).
@@ -1169,12 +1342,22 @@ def build_airflow_graph(
     detached_from_parent: dict[str, list[DbtNode]] = defaultdict(list)
     identify_detached_nodes(nodes, render_config, detached_nodes, detached_from_parent)
 
+    # Operator kwargs declared by the test nodes, so a test task rendered alongside its parent node
+    # (TestBehavior.AFTER_EACH, or source tests under TestBehavior.BUILD) can override the arguments
+    # it inherits from the resource being tested
+    test_operator_kwargs = (
+        calculate_test_operator_kwargs(nodes, detached_nodes, render_config)
+        if render_config.test_behavior in (TestBehavior.AFTER_EACH, TestBehavior.BUILD)
+        else {}
+    )
+
     virtualenv_dir = None
 
     if execution_mode == ExecutionMode.AIRFLOW_ASYNC:
         # This property is only relevant for the setup task, not the other tasks:
         virtualenv_dir = task_args.pop("virtualenv_dir", None)
     elif execution_mode in (ExecutionMode.WATCHER, ExecutionMode.WATCHER_KUBERNETES, ExecutionMode.WATCHER_GCP_GKE):
+        _warn_about_profile_overrides_ignored_by_watcher_producer(nodes, execution_mode, render_config)
         setup_operator_args = getattr(execution_config, "setup_operator_args", None) or {}
         # We are intentionally creating the producer task ahead of the consumer tasks
         # Airflow priority weight is not being respected in multiple versions of the library, including 3.1
@@ -1211,6 +1394,7 @@ def build_airflow_graph(
             # Calculated in this method:
             "detached_from_parent": detached_from_parent,
             "node_converters": render_config.node_converters or {},
+            "test_operator_kwargs": test_operator_kwargs,
         }
 
         task_or_group = generate_task_or_group(**task_or_group_args, filtered_nodes=nodes)
@@ -1234,6 +1418,8 @@ def build_airflow_graph(
     )
 
     create_airflow_task_dependencies(nodes, tasks_map)
+    if group_nodes_by_folder and AIRFLOW_VERSION >= Version("3.3.1"):
+        warn_about_folder_task_group_cycles(nodes, tasks_map)
 
     if producer_task:
         _add_watcher_dependencies(
@@ -1265,6 +1451,117 @@ def build_airflow_graph(
             async_py_requirements=async_py_requirements,
         )
     return tasks_map
+
+
+def _folder_task_group_path(task_or_group: TaskGroup | BaseOperator) -> list[str]:
+    group = task_or_group.parent_group if isinstance(task_or_group, TaskGroup) else task_or_group.task_group
+    path: list[str] = []
+    while group is not None and group.group_id is not None:
+        path.append(group.group_id)
+        group = group.parent_group
+    return path[::-1]
+
+
+def _task_or_group_id(task_or_group: TaskGroup | BaseOperator) -> str:
+    return str(task_or_group.group_id) if isinstance(task_or_group, TaskGroup) else task_or_group.task_id
+
+
+def _depth_first_finish_order(graph: dict[str, set[str]]) -> list[str]:
+    finished: list[str] = []
+    visited: set[str] = set()
+    for start in sorted(graph):
+        if start in visited:
+            continue
+        visited.add(start)
+        work = [(start, iter(sorted(graph[start])))]
+        while work:
+            vertex, successors = work[-1]
+            successor = next((unit for unit in successors if unit not in visited), None)
+            if successor is None:
+                work.pop()
+                finished.append(vertex)
+                continue
+            visited.add(successor)
+            work.append((successor, iter(sorted(graph.get(successor, ())))))
+    return finished
+
+
+def _cyclic_unit_sets(graph: dict[str, set[str]]) -> list[set[str]]:
+    """Return the strongly connected components with more than one unit (Kosaraju, linear in the graph size)."""
+    reversed_graph: dict[str, set[str]] = defaultdict(set)
+    for unit, successors in graph.items():
+        for successor in successors:
+            reversed_graph[successor].add(unit)
+    assigned: set[str] = set()
+    cycles: list[set[str]] = []
+    for start in reversed(_depth_first_finish_order(graph)):
+        if start in assigned:
+            continue
+        component = {start}
+        pending = [start]
+        assigned.add(start)
+        while pending:
+            for predecessor in reversed_graph.get(pending.pop(), ()):
+                if predecessor not in assigned:
+                    assigned.add(predecessor)
+                    component.add(predecessor)
+                    pending.append(predecessor)
+        if len(component) > 1:
+            cycles.append(component)
+    return cycles
+
+
+def warn_about_folder_task_group_cycles(
+    nodes: dict[str, DbtNode],
+    tasks_map: dict[str, TaskGroup | BaseOperator],
+) -> None:
+    """
+    Log a warning for every set of folder TaskGroups whose dependencies form a cycle.
+
+    ``RenderConfig.group_nodes_by_folder`` creates one TaskGroup per folder, so models that reference each other
+    across folders in both directions can make the groups cyclic even though the dbt graph is acyclic.
+    """
+    graphs: dict[str | None, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
+    model_edges: dict[str | None, list[tuple[str, str, str, str]]] = defaultdict(list)
+    for node_id, node in nodes.items():
+        for parent_node_id in node.depends_on:
+            if node_id not in tasks_map or parent_node_id not in tasks_map:
+                continue
+            parent_path = _folder_task_group_path(tasks_map[parent_node_id])
+            child_path = _folder_task_group_path(tasks_map[node_id])
+            depth = 0
+            while depth < min(len(parent_path), len(child_path)) and parent_path[depth] == child_path[depth]:
+                depth += 1
+            scope = parent_path[depth - 1] if depth else None
+            parent_unit = (
+                parent_path[depth] if depth < len(parent_path) else _task_or_group_id(tasks_map[parent_node_id])
+            )
+            child_unit = child_path[depth] if depth < len(child_path) else _task_or_group_id(tasks_map[node_id])
+            graphs[scope][parent_unit].add(child_unit)
+            graphs[scope].setdefault(child_unit, set())
+            model_edges[scope].append((parent_unit, child_unit, parent_node_id, node_id))
+
+    for scope, graph in graphs.items():
+        cycles = _cyclic_unit_sets(graph)
+        cycle_of_unit = {unit: index for index, members in enumerate(cycles) for unit in members}
+        edges_by_cycle: dict[int, list[str]] = defaultdict(list)
+        for parent_unit, child_unit, parent_node_id, node_id in model_edges[scope]:
+            cycle_index = cycle_of_unit.get(parent_unit)
+            if cycle_index is not None and cycle_of_unit.get(child_unit) == cycle_index:
+                edges_by_cycle[cycle_index].append(f"{parent_node_id} -> {node_id}")
+        for cycle_index, members in enumerate(cycles):
+            unit_names = sorted(members)
+            edges = sorted(edges_by_cycle[cycle_index])
+            logger.warning(
+                "The folder TaskGroups %s depend on each other in a cycle through these dbt dependencies: %s. "
+                "The dbt graph is acyclic, but Airflow orders TaskGroups as units: Airflow 3.3.1 and 3.3.2 fail to "
+                "render the Grid and Graph views, Airflow 3.4 renders them with a DAG warning, and Airflow 3.5 is "
+                "expected to reject the DAG at parse time. Move these models so the folder task groups no longer "
+                "depend on each other in a cycle, or disable RenderConfig.group_nodes_by_folder. "
+                "See https://github.com/astronomer/astronomer-cosmos/issues/3082.",
+                ", ".join(unit_names),
+                "; ".join(edges),
+            )
 
 
 def create_airflow_task_dependencies(

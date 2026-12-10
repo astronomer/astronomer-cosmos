@@ -3,8 +3,9 @@ from pathlib import Path
 from unittest.mock import Mock, PropertyMock, call, patch
 
 import pytest
+from packaging.version import Version
 
-from cosmos.config import CosmosConfigException, ExecutionConfig, ProfileConfig, ProjectConfig, RenderConfig
+from cosmos.config import AIConfig, CosmosConfigException, ExecutionConfig, ProfileConfig, ProjectConfig, RenderConfig
 from cosmos.constants import ExecutionMode, InvocationMode, SeedRenderingBehavior, SourceRenderingBehavior, TestBehavior
 from cosmos.exceptions import CosmosValueError
 from cosmos.profiles.athena.access_key import AthenaAccessKeyProfileMapping
@@ -22,12 +23,158 @@ def test_init_with_project_path_only():
     """
     project_config = ProjectConfig(dbt_project_path="path/to/dbt/project")
     assert project_config.dbt_project_path == Path("path/to/dbt/project")
-    assert project_config.models_path == Path("path/to/dbt/project/models")
-    assert project_config.seeds_path == Path("path/to/dbt/project/seeds")
-    assert project_config.snapshots_path == Path("path/to/dbt/project/snapshots")
+    assert project_config.models_paths == [Path("path/to/dbt/project/models")]
+    assert project_config.seeds_paths == [Path("path/to/dbt/project/seeds")]
+    assert project_config.snapshots_paths == [Path("path/to/dbt/project/snapshots")]
     assert project_config.project_name == "project"
     assert project_config.manifest_path is None
     assert project_config.install_dbt_deps is True
+
+
+def test_init_with_project_path_and_list_relative_paths():
+    """
+    Passing a list of paths to models_relative_paths/seeds_relative_paths/snapshots_relative_paths should
+    populate the corresponding *_paths list with one entry per item.
+    """
+    project_config = ProjectConfig(
+        dbt_project_path="path/to/dbt/project",
+        models_relative_paths=["models", "models_v2"],
+        seeds_relative_paths=["seeds"],
+        snapshots_relative_paths=["snapshots", "snapshots_v2"],
+    )
+    assert project_config.models_paths == [
+        Path("path/to/dbt/project/models"),
+        Path("path/to/dbt/project/models_v2"),
+    ]
+    assert project_config.seeds_paths == [Path("path/to/dbt/project/seeds")]
+    assert project_config.snapshots_paths == [
+        Path("path/to/dbt/project/snapshots"),
+        Path("path/to/dbt/project/snapshots_v2"),
+    ]
+
+
+def test_relative_paths_kept_without_project_path():
+    """
+    The configured relative paths must survive even when ProjectConfig.dbt_project_path is not set,
+    because the project root may instead come from RenderConfig/ExecutionConfig. Previously they were
+    silently discarded and rendering fell back to the default `models`/`seeds`/`snapshots` folders.
+    """
+    project_config = ProjectConfig(
+        manifest_path=DBT_PROJECTS_ROOT_DIR / "manifest.json",
+        project_name="split_path_project",
+        models_relative_paths=["custom/models"],
+        seeds_relative_paths=["custom/seeds"],
+        snapshots_relative_paths=["custom/snapshots"],
+    )
+
+    assert project_config.dbt_project_path is None
+    assert project_config.models_paths == []
+    assert project_config.models_relative_paths == [Path("custom/models")]
+    assert project_config.seeds_relative_paths == [Path("custom/seeds")]
+    assert project_config.snapshots_relative_paths == [Path("custom/snapshots")]
+
+
+def test_relative_paths_default_when_not_configured():
+    """An omitted relative path falls back to the dbt default, an explicitly empty list stays empty."""
+    defaulted = ProjectConfig(manifest_path=DBT_PROJECTS_ROOT_DIR / "manifest.json", project_name="p")
+    assert defaulted.models_relative_paths == [Path("models")]
+
+    emptied = ProjectConfig(
+        manifest_path=DBT_PROJECTS_ROOT_DIR / "manifest.json", project_name="p", models_relative_paths=[]
+    )
+    assert emptied.models_relative_paths == []
+
+
+def test_models_paths_not_shared_across_instances():
+    """
+    models_paths/seeds_paths/snapshots_paths must not be a shared mutable default - mutating one
+    ProjectConfig instance's list should not affect another's.
+    """
+    config_a = ProjectConfig(manifest_path="a/manifest.json", project_name="a")
+    config_b = ProjectConfig(manifest_path="b/manifest.json", project_name="b")
+
+    config_a.models_paths.append(Path("unexpected"))
+
+    assert config_b.models_paths == []
+
+
+@pytest.mark.parametrize(
+    "deprecated_kwarg,plural_attr,expected",
+    [
+        ("models_relative_path", "models_paths", [Path("path/to/dbt/project/custom_models")]),
+        ("seeds_relative_path", "seeds_paths", [Path("path/to/dbt/project/custom_seeds")]),
+        ("snapshots_relative_path", "snapshots_paths", [Path("path/to/dbt/project/custom_snapshots")]),
+    ],
+)
+def test_init_with_deprecated_singular_relative_path_still_works(deprecated_kwarg, plural_attr, expected):
+    """
+    The deprecated singular *_relative_path kwargs should still work, but should raise a DeprecationWarning
+    and populate the plural *_paths attribute with a single-item list.
+    """
+    kwargs = {"dbt_project_path": "path/to/dbt/project", deprecated_kwarg: f"custom_{deprecated_kwarg.split('_')[0]}"}
+    with pytest.deprecated_call():
+        project_config = ProjectConfig(**kwargs)
+    assert getattr(project_config, plural_attr) == expected
+
+
+@pytest.mark.parametrize(
+    "deprecated_attr,expected",
+    [
+        ("models_path", Path("path/to/dbt/project/models")),
+        ("seeds_path", Path("path/to/dbt/project/seeds")),
+        ("snapshots_path", Path("path/to/dbt/project/snapshots")),
+    ],
+)
+def test_deprecated_singular_path_property_still_works(deprecated_attr, expected):
+    """
+    Accessing the deprecated singular *_path property should raise a DeprecationWarning and return the
+    first entry of the corresponding plural *_paths list.
+    """
+    project_config = ProjectConfig(dbt_project_path="path/to/dbt/project")
+    with pytest.deprecated_call():
+        assert getattr(project_config, deprecated_attr) == expected
+
+
+@pytest.mark.parametrize(
+    "plural_kwarg,deprecated_kwarg",
+    [
+        ("models_relative_paths", "models_relative_path"),
+        ("seeds_relative_paths", "seeds_relative_path"),
+        ("snapshots_relative_paths", "snapshots_relative_path"),
+    ],
+)
+def test_init_with_both_plural_and_deprecated_singular_relative_path_raises(plural_kwarg, deprecated_kwarg):
+    """
+    Passing both a plural *_relative_paths kwarg and its deprecated singular counterpart is ambiguous -
+    it should raise instead of silently preferring the deprecated one and discarding the plural value.
+    """
+    kwargs = {
+        "dbt_project_path": "path/to/dbt/project",
+        plural_kwarg: ["custom"],
+        deprecated_kwarg: "custom",
+    }
+    with pytest.raises(CosmosValueError, match=deprecated_kwarg):
+        ProjectConfig(**kwargs)
+
+
+@pytest.mark.parametrize(
+    "deprecated_attr,plural_attr",
+    [
+        ("models_path", "models_paths"),
+        ("seeds_path", "seeds_paths"),
+        ("snapshots_path", "snapshots_paths"),
+    ],
+)
+def test_deprecated_singular_path_property_setter_still_works(deprecated_attr, plural_attr):
+    """
+    Setting the deprecated singular *_path property - previously a plain writable attribute - should
+    still work: it must raise a DeprecationWarning and replace the plural *_paths list with a
+    single-item list, rather than raising AttributeError now that *_path is a property.
+    """
+    project_config = ProjectConfig(dbt_project_path="path/to/dbt/project")
+    with pytest.deprecated_call():
+        setattr(project_config, deprecated_attr, Path("elsewhere"))
+    assert getattr(project_config, plural_attr) == [Path("elsewhere")]
 
 
 def test_init_with_project_path_and_install_dbt_deps_succeeds():
@@ -121,7 +268,40 @@ def test_validate_project_missing_fails():
     project_config = ProjectConfig(dbt_project_path=Path("/tmp"))
     with pytest.raises(CosmosValueError) as err_info:
         assert project_config.validate_project() is None
+    # On Airflow 3 an absolute path also gets an appended DAG-bundle hint, so match only the prefix.
+    assert err_info.value.args[0].startswith("Could not find dbt_project.yml at /tmp/dbt_project.yml")
+
+
+def test_validate_project_missing_appends_bundle_hint_on_airflow3():
+    """On Airflow 3, a missing absolute dbt_project_path error carries the DAG-bundle relocation hint."""
+    project_config = ProjectConfig(dbt_project_path=Path("/tmp"))
+    with patch("cosmos.dbt.project.AIRFLOW_VERSION", Version("3.0.0")), patch("cosmos.settings.in_astro", False):
+        with pytest.raises(CosmosValueError) as err_info:
+            project_config.validate_project()
+    assert "Path(__file__).parent" in err_info.value.args[0]
+
+
+def test_validate_project_missing_no_bundle_hint_on_airflow2():
+    """On Airflow 2 the DAG-bundle hint is not appended -- bundles do not exist there."""
+    project_config = ProjectConfig(dbt_project_path=Path("/tmp"))
+    with patch("cosmos.dbt.project.AIRFLOW_VERSION", Version("2.11.0")):
+        with pytest.raises(CosmosValueError) as err_info:
+            project_config.validate_project()
     assert err_info.value.args[0] == "Could not find dbt_project.yml at /tmp/dbt_project.yml"
+
+
+def test_validate_project_one_of_multiple_models_paths_missing_fails():
+    """
+    When multiple models_relative_paths are configured, validate_project should fail if any one of them
+    does not exist, naming the specific missing directory.
+    """
+    project_config = ProjectConfig(
+        dbt_project_path=DBT_PROJECTS_ROOT_DIR,
+        models_relative_paths=["models", "does_not_exist"],
+    )
+    with pytest.raises(CosmosValueError) as err_info:
+        project_config.validate_project()
+    assert "does_not_exist" in err_info.value.args[0]
 
 
 def test_is_manifest_available_is_true():
@@ -369,3 +549,104 @@ def test_render_config_seed_rendering_when_seed_changes_allowed_with_non_build(t
 
 def test_render_config_seed_rendering_behavior_defaults_to_always():
     assert RenderConfig().seed_rendering_behavior == SeedRenderingBehavior.ALWAYS
+
+
+def test_ai_config_defaults():
+    ai_config = AIConfig(llm_conn_id="my_llm_conn")
+    assert ai_config.llm_conn_id == "my_llm_conn"
+    assert ai_config.diagnose_on_failure is False
+    assert ai_config.introspect_schema is False
+    assert ai_config.timeout_seconds == 30.0
+    assert (ai_config.max_requests, ai_config.max_failed_nodes) == (8, 5)
+    assert (ai_config.max_message_chars, ai_config.max_sql_chars, ai_config.max_output_chars) == (4000, 8000, 8000)
+    assert ai_config.max_artifact_mb == 50
+    assert ai_config.diagnosis_output_type is None
+    assert ai_config.diagnosis_instructions is None
+    assert ai_config.redactor is None
+
+
+def test_ai_config_custom_values():
+    from pydantic import BaseModel
+
+    class CustomDiagnosis(BaseModel):
+        summary: str
+
+    ai_config = AIConfig(
+        llm_conn_id="my_llm_conn",
+        diagnose_on_failure=True,
+        introspect_schema=True,
+        timeout_seconds=10.0,
+        diagnosis_output_type=CustomDiagnosis,
+        diagnosis_instructions="Be concise.",
+        redactor=str.upper,
+    )
+    assert ai_config.diagnose_on_failure is True
+    assert ai_config.introspect_schema is True
+    assert ai_config.timeout_seconds == 10.0
+    assert ai_config.diagnosis_output_type is CustomDiagnosis
+    assert ai_config.diagnosis_instructions == "Be concise."
+    assert ai_config.redactor is str.upper
+
+
+@pytest.mark.parametrize(
+    "kwargs, message",
+    [
+        ({"llm_conn_id": ""}, "llm_conn_id must be a non-empty Airflow connection ID"),
+        ({"llm_conn_id": None}, "llm_conn_id must be a non-empty Airflow connection ID"),
+        ({"llm_conn_id": "c", "timeout_seconds": 0}, "timeout_seconds must be a finite number above 0"),
+        ({"llm_conn_id": "c", "timeout_seconds": -5}, "timeout_seconds must be a finite number above 0"),
+        ({"llm_conn_id": "c", "timeout_seconds": float("nan")}, "timeout_seconds must be a finite number above 0"),
+        ({"llm_conn_id": "c", "timeout_seconds": float("inf")}, "timeout_seconds must be a finite number above 0"),
+        ({"llm_conn_id": "c", "timeout_seconds": None}, "timeout_seconds must be a finite number above 0"),
+        ({"llm_conn_id": "c", "timeout_seconds": "30"}, "timeout_seconds must be a finite number above 0"),
+        ({"llm_conn_id": "c", "timeout_seconds": True}, "timeout_seconds must be a finite number above 0"),
+        ({"llm_conn_id": "c", "diagnosis_output_type": str}, "must be a pydantic model class"),
+        ({"llm_conn_id": "c", "diagnosis_output_type": "DbtFailureDiagnosis"}, "must be a pydantic model class"),
+        ({"llm_conn_id": "c", "redactor": "not callable"}, "redactor must be callable"),
+    ],
+)
+def test_ai_config_rejects_invalid_values(kwargs, message):
+    with pytest.raises(CosmosValueError, match=message):
+        AIConfig(**kwargs)
+
+
+def test_cosmos_config_does_not_import_pydantic_at_module_level():
+    """pydantic is not a dependency of Cosmos, nor of Airflow 2: ``import cosmos`` must not need it."""
+    import ast
+
+    import cosmos.config
+
+    tree = ast.parse(Path(cosmos.config.__file__).read_text())
+    imported = [
+        node.module if isinstance(node, ast.ImportFrom) else alias.name
+        for node in tree.body  # only the top level: imports under ``if TYPE_CHECKING`` or in functions are fine
+        if isinstance(node, (ast.Import, ast.ImportFrom))
+        for alias in getattr(node, "names", [])
+    ]
+
+    assert not [name for name in imported if name and name.split(".")[0] == "pydantic"]
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["max_requests", "max_failed_nodes", "max_message_chars", "max_sql_chars", "max_output_chars", "max_artifact_mb"],
+)
+@pytest.mark.parametrize("value", [0, -1, 2.5, "10", None, True])
+def test_ai_config_limits_must_be_whole_numbers_of_at_least_one(name, value):
+    with pytest.raises(CosmosValueError, match=f"AIConfig.{name} must be a whole number of at least 1"):
+        AIConfig(llm_conn_id="c", **{name: value})
+
+
+def test_ai_config_accepts_the_limits_the_user_chooses():
+    ai_config = AIConfig(
+        llm_conn_id="c",
+        max_requests=1,
+        max_failed_nodes=20,
+        max_message_chars=100_000,
+        max_sql_chars=1,
+        max_output_chars=2,
+        max_artifact_mb=500,
+    )
+
+    assert (ai_config.max_requests, ai_config.max_failed_nodes, ai_config.max_artifact_mb) == (1, 20, 500)
+    assert (ai_config.max_message_chars, ai_config.max_sql_chars, ai_config.max_output_chars) == (100_000, 1, 2)

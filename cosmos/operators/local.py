@@ -3,28 +3,33 @@ from __future__ import annotations
 import base64
 import inspect
 import json
+import mimetypes
 import os
 import tempfile
 import time
 import warnings
 import zlib
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
+from copy import deepcopy
+from dataclasses import replace
 from functools import cached_property
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlparse
 
 import jinja2
-from airflow.exceptions import AirflowException
+from airflow.exceptions import AirflowException, AirflowTaskTimeout
 from airflow.models.taskinstance import TaskInstance
-from airflow.utils.strings import to_boolean
-from packaging.version import Version
+from packaging.version import InvalidVersion, Version
 
 from cosmos.airflow.compatibility import AirflowSkipException
 from cosmos.io import _construct_dest_file_path
 
 if TYPE_CHECKING:  # pragma: no cover
+    from cosmos.ai.diagnostics import DiagnosisHandle
+
     try:
         from airflow.sdk.definitions.context import Context
     except ImportError:
@@ -38,6 +43,7 @@ except ImportError:
     from airflow.io.path import ObjectStoragePath
 
 from cosmos import cache, settings
+from cosmos._openlineage import merge_datasets, merge_test_run_facets
 from cosmos._utils.importer import load_method_from_module
 from cosmos.cache import (
     _copy_cached_package_lockfile_to_project,
@@ -58,11 +64,13 @@ from cosmos.dbt.project import (
     copy_dbt_packages,
     copy_manifest_file_if_exists,
     create_symlinks_for_extra_paths,
+    environ,
     get_partial_parse_path,
     has_non_empty_dependencies_file,
     prepare_dbt_project_clone_dir,
+    remove_dags_folder_from_pythonpath,
 )
-from cosmos.exceptions import AirflowCompatibilityError, CosmosDbtRunError, CosmosValueError
+from cosmos.exceptions import CosmosDbtRunError, CosmosValueError
 from cosmos.settings import (
     remote_target_path,
     remote_target_path_conn_id,
@@ -91,11 +99,12 @@ if TYPE_CHECKING:  # pragma: no cover
 from sqlalchemy.orm import Session
 
 import cosmos.dbt.runner as dbt_runner
-from cosmos.config import ProfileConfig
+from cosmos.config import AIConfig, ProfileConfig
 from cosmos.constants import (
     OPENLINEAGE_PRODUCER,
 )
 from cosmos.dbt.parser.output import (
+    extract_dbt_failure_details,
     extract_freshness_warn_msg,
     extract_log_issues,
     parse_number_of_warnings_subprocess,
@@ -115,13 +124,34 @@ from cosmos.operators.base import (
     DbtRunMixin,
     DbtRunOperationMixin,
     DbtSeedMixin,
+    DbtSemanticMetricViewMixin,
     DbtSnapshotMixin,
     DbtSourceMixin,
     DbtTestMixin,
     _sanitize_xcom_key,
+    resolve_templated_bool,
 )
+from cosmos.profiles.base import is_jinja_template
 
 logger = get_logger(__name__)
+
+
+def render_templated_conn_id(operator: BaseOperator, profile_config: ProfileConfig, context: Context) -> ProfileConfig:
+    profile_mapping = profile_config.profile_mapping
+    if profile_mapping is None or not is_jinja_template(profile_mapping.conn_id):
+        return profile_config
+    # Always render to a string: render_template_as_native_obj would turn IDs such as "1e3" into numbers.
+    dag = operator.get_dag()
+    jinja_env = dag.get_template_env(force_sandboxed=True) if dag else operator.get_template_env()
+    rendered_conn_id = jinja_env.from_string(profile_mapping.conn_id).render(context).strip()
+    if not rendered_conn_id:
+        raise CosmosValueError(
+            f"conn_id {profile_mapping.conn_id!r} rendered to an empty string in task {operator.task_id!r}. "
+            "Check that every variable in the template is defined."
+        )
+    rendered_profile_mapping = deepcopy(profile_mapping)
+    rendered_profile_mapping.conn_id = rendered_conn_id
+    return replace(profile_config, profile_mapping=rendered_profile_mapping)
 
 
 def _read_target_sources_json(project_root: Path) -> dict[str, Any] | None:
@@ -136,6 +166,8 @@ def _read_target_sources_json(project_root: Path) -> dict[str, Any] | None:
         logger.warning("Could not parse JSON from %s", path)
         return None
 
+
+# TODO: Move all the OpenLineage-related code of this module into ``cosmos._openlineage``, in a separate PR.
 
 # The following is related to the ability of Airflow to emit OpenLineage events
 # This will decide if the method `get_openlineage_facets_on_complete` will be called by the Airflow OpenLineage listener or not
@@ -220,10 +252,14 @@ class AbstractDbtLocalBase(AbstractDbtBase):
         should_upload_compiled_sql: bool = False,
         append_env: bool = True,
         dbt_runner_callbacks: list[Callable] | None = None,  # type: ignore[type-arg]
+        ai_config: AIConfig | None = None,
         **kwargs: Any,
     ) -> None:
         self.task_id = task_id
         self.profile_config = profile_config
+        self.ai_config = ai_config
+        # Set while an AI diagnosis runs, so ``on_kill`` can cancel it.
+        self._ai_diagnosis_handle: DiagnosisHandle | None = None
         self.callback = callback
         self.callback_args = callback_args or {}
         self.compiled_sql = ""
@@ -260,11 +296,7 @@ class AbstractDbtLocalBase(AbstractDbtBase):
         """Resolve the effective ``install_deps`` flag, normalizing a rendered template string to a bool."""
         if not self._has_dependencies_file:
             return False
-        value = self.install_deps
-        if isinstance(value, str):
-            # ``to_boolean`` does not strip whitespace, so a rendered " true " would otherwise be False.
-            return bool(to_boolean(value.strip()))
-        return bool(value)
+        return resolve_templated_bool(self.install_deps)
 
     @cached_property
     def subprocess_hook(self) -> FullOutputSubprocessHook:
@@ -306,7 +338,11 @@ class AbstractDbtLocalBase(AbstractDbtBase):
             raise AirflowSkipException(f"dbt command returned exit code {self.skip_exit_code}. Skipping.")
         elif result.exit_code != 0:
             self.log.error("\n".join(result.full_output))
-            raise AirflowException(f"dbt command failed. The command returned a non-zero exit code {result.exit_code}.")
+            message = f"dbt command failed. The command returned a non-zero exit code {result.exit_code}."
+            failure_details = extract_dbt_failure_details(result.full_output)
+            if failure_details:
+                message += " Details:\n" + "\n".join(failure_details)
+            raise AirflowException(message)
 
     def handle_exception_dbt_runner(self, result: dbtRunnerResult) -> None:
         """dbtRunnerResult has an attribute `success` that is False if the command failed."""
@@ -484,6 +520,9 @@ class AbstractDbtLocalBase(AbstractDbtBase):
         self, command: list[str], env: dict[str, str], cwd: str, **kwargs: Any
     ) -> FullOutputSubprocessResult:
         self.log.info("Trying to run the command:\n %s\nFrom %s", command, cwd)
+        # Keep the Airflow DAGs folder off the dbt subprocess's PYTHONPATH so dbt's dbt_* plugin
+        # discovery does not import (and crash on) DAG files. See https://github.com/astronomer/astronomer-cosmos/issues/1673
+        env = remove_dags_folder_from_pythonpath(env)
         subprocess_result: FullOutputSubprocessResult = self.subprocess_hook.run_command(
             command=command,
             env=env,
@@ -498,7 +537,7 @@ class AbstractDbtLocalBase(AbstractDbtBase):
         """Invokes the dbt command programmatically."""
         if not dbt_runner.is_available():
             raise CosmosDbtRunError(
-                "Could not import dbt core. Ensure that dbt-core >= v1.5 is installed and available in the environment where the operator is running."
+                "Could not import dbt core. Ensure that dbt-core is installed and available in the environment where the operator is running."
             )
 
         return dbt_runner.run_command(command, env, cwd, callbacks=self._dbt_runner_callbacks, **kwargs)
@@ -569,17 +608,16 @@ class AbstractDbtLocalBase(AbstractDbtBase):
             "--target",
             self.profile_config.target_name,
         ]
-        if self.invocation_mode == InvocationMode.DBT_RUNNER:
-            from dbt.version import __version__ as dbt_version
-
-            if Version(dbt_version) >= Version("1.5.6"):
-                # PR #1484 introduced the use of dbtRunner during DAG parsing. As a result, invoking dbtRunner again
-                # during task execution can lead to task hangs—especially on Airflow 2.x. Investigation revealed that
-                # the issue stems from how dbtRunner handles static parsing. Cosmos copies the dbt project to temporary
-                # directories, and the use of different temp paths between parsing and execution appears to interfere
-                # with dbt's static parsing behavior. As a workaround, passing the --no-static-parser flag avoids these
-                # hangs and ensures reliable task execution.
-                dbt_flags.append("--no-static-parser")
+        # dbt 2 has no static parser: it rejects the flag with a "no longer supported" warning on every command, which
+        # ``--warn-error`` turns into a failure.
+        if self.invocation_mode == InvocationMode.DBT_RUNNER and not dbt_runner.is_dbt_v2():
+            # PR #1484 introduced the use of dbtRunner during DAG parsing. As a result, invoking dbtRunner again
+            # during task execution can lead to task hangs—especially on Airflow 2.x. Investigation revealed that
+            # the issue stems from how dbtRunner handles static parsing. Cosmos copies the dbt project to temporary
+            # directories, and the use of different temp paths between parsing and execution appears to interfere
+            # with dbt's static parsing behavior. As a workaround, passing the --no-static-parser flag avoids these
+            # hangs and ensures reliable task execution.
+            dbt_flags.append("--no-static-parser")
         return dbt_flags
 
     def _install_dependencies(
@@ -593,7 +631,23 @@ class AbstractDbtLocalBase(AbstractDbtBase):
                 self.log.debug("Checking for the %s dependencies file.", str(filename))
                 self.log.debug("Contents of the <%s> dependencies file:\n %s", str(filepath), str(filepath.read_text()))
 
-        self.invoke_dbt(command=deps_command, env=env, cwd=tmp_dir_path)
+        result = self.invoke_dbt(command=deps_command, env=env, cwd=tmp_dir_path)
+        self._handle_dbt_deps_result(result)
+
+    def _handle_dbt_deps_result(self, result: FullOutputSubprocessResult | dbtRunnerResult) -> None:
+        """Fail on any ``dbt deps`` error, ignoring ``skip_exit_code``, so dbt never runs with outdated packages."""
+        if isinstance(result, FullOutputSubprocessResult):
+            if result.exit_code == 0:
+                return
+            self.log.error("\n".join(result.full_output))
+            message = f"dbt deps failed with exit code {result.exit_code}, so the dbt command was not run."
+            failure_details = extract_dbt_failure_details(result.full_output)
+            if failure_details:
+                message += " Details:\n" + "\n".join(failure_details)
+            raise AirflowException(message)
+        if not result.success:
+            cause = f": {result.exception}" if result.exception else "."
+            raise CosmosDbtRunError(f"dbt deps failed, so the dbt command was not run{cause}")
 
     @staticmethod
     def _mock_dbt_adapter(async_context: dict[str, Any] | None) -> None:
@@ -692,6 +746,83 @@ class AbstractDbtLocalBase(AbstractDbtBase):
             async_op_configurator(self, sql=sql)
             async_context["async_operator"].execute(self, context)
 
+    def _handle_exception_and_diagnose(self, result: Any, tmp_project_dir: str, context: Context) -> None:
+        """
+        Raise the dbt failure, if any, enriched with an AI diagnosis when ``AIConfig`` asks for it.
+
+        This runs while the temporary project is still there, so the diagnosis can read the dbt artifacts. The
+        original exception is re-raised, with the diagnosis added after its message, so its type, traceback and the
+        failing node details come first, as the retry policies and callbacks expect.
+        """
+        try:
+            self.handle_exception(result)
+        except AirflowSkipException:
+            raise
+        except (AirflowException, CosmosDbtRunError) as exc:  # the subprocess and the dbt runner invocation modes
+            ai_config = self.ai_config
+            try:
+                if ai_config and ai_config.diagnose_on_failure and self._is_last_attempt(context):
+                    self._append_ai_diagnosis(ai_config, exc, result, tmp_project_dir)
+            except AirflowTaskTimeout:
+                # ``execution_timeout`` is a ``BaseException``. The task failed because of dbt, so callbacks should see
+                # that and not a timeout of the diagnosis.
+                self.log.warning("execution_timeout was reached during the AI diagnosis; raising the dbt error.")
+            except Exception:
+                # Deliberately broad. The diagnosis handles the failures it expects, so this is a bug in Cosmos, a
+                # version of the provider it doesn't support, or an error of the model SDK that has no common base
+                # class, such as the ``DefaultCredentialsError`` of Google or the ``NoCredentialsError`` of boto. Log it
+                # loudly, but never let it replace the dbt failure.
+                self.log.error(
+                    "AI diagnosis failed unexpectedly (see the error below: a bug, an unsupported provider version "
+                    "or a credentials error of the model SDK); falling back to the standard error message.",
+                    exc_info=True,
+                )
+            finally:
+                self._ai_diagnosis_handle = None
+            raise
+
+    def _is_last_attempt(self, context: Context) -> bool:
+        """Diagnose only on the final attempt: every attempt would pay for an LLM call, and retries may fix it."""
+        task_instance = context.get("ti")
+        try_number = getattr(task_instance, "try_number", None)
+        max_tries = getattr(task_instance, "max_tries", None)
+        if not (isinstance(try_number, int) and isinstance(max_tries, int)):
+            return True
+        # Same rule Airflow uses to decide whether a failed task is retried.
+        if try_number <= max_tries:
+            self.log.info(
+                "Skipping AI diagnosis: attempt %s of %s, the task will be retried.", try_number, max_tries + 1
+            )
+            return False
+        return True
+
+    def _append_ai_diagnosis(self, ai_config: AIConfig, exc: Exception, result: Any, tmp_project_dir: str) -> None:
+        """Add the AI diagnosis to the message of ``exc``."""
+        try:
+            # Imported only here: ``cosmos.ai`` needs pydantic, which Airflow 2 and Cosmos themselves don't require.
+            from cosmos.ai.context import build_failure_context
+            from cosmos.ai.diagnostics import DiagnosisHandle, diagnose_dbt_failure, redact
+        except ImportError:
+            self.log.warning(
+                "AI diagnosis requires pydantic and apache-airflow-providers-common-ai>=1.0.0; skipping. "
+                "Install them with: pip install 'astronomer-cosmos[ai]'",
+                exc_info=True,
+            )
+            return
+
+        output = "\n".join(getattr(result, "full_output", [])) or str(exc)
+        self._ai_diagnosis_handle = DiagnosisHandle()
+        diagnosis = diagnose_dbt_failure(
+            ai_config=ai_config,
+            profile_config=self.profile_config,
+            failure_context=build_failure_context(
+                tmp_project_dir, output, ai_config, lambda text: redact(text, ai_config)
+            ),
+            handle=self._ai_diagnosis_handle,
+        )
+        if diagnosis and exc.args and isinstance(exc.args[0], str):
+            exc.args = (f"{exc.args[0]}\n\n{diagnosis}", *exc.args[1:])
+
     def run_command(  # noqa: C901
         self,
         cmd: list[str],
@@ -716,7 +847,8 @@ class AbstractDbtLocalBase(AbstractDbtBase):
 
             # ``_clone_project`` may nest the clone inside the temporary directory to make ``extra_paths`` that live
             # above the project root resolvable; use the returned directory as the effective dbt project root.
-            tmp_dir_path = self._clone_project(tmp_dir_path)
+            with environ(env):
+                tmp_dir_path = self._clone_project(tmp_dir_path)
             tmp_project_dir = str(tmp_dir_path)
 
             if self.partial_parse:
@@ -755,14 +887,14 @@ class AbstractDbtLocalBase(AbstractDbtBase):
                     # in that case we're storing as self.openlineage_events_completes
                     context["task_instance"].openlineage_events_completes = self.openlineage_events_completes  # type: ignore[attr-defined]
 
-                if self.emit_datasets:
+                if resolve_templated_bool(self.emit_datasets):
                     self._handle_datasets(context)
 
                 if self.partial_parse:
                     self._update_partial_parse_cache(tmp_dir_path)
 
                 self._handle_post_execution(tmp_project_dir, context, push_run_results_to_xcom)
-                self.handle_exception(result)
+                self._handle_exception_and_diagnose(result, tmp_project_dir, context)
 
                 if run_as_async and async_context:
                     self._handle_async_execution(tmp_project_dir, context, async_context)
@@ -787,6 +919,98 @@ class AbstractDbtLocalBase(AbstractDbtBase):
             # Exercised only when ``openlineage-integration-common`` is absent/broken, which CI always installs.
             return None
 
+    @staticmethod
+    def _openlineage_requires_profiles_dir_in_run_results() -> bool:
+        """
+        Return whether the installed ``openlineage-integration-common`` requires ``args.profiles_dir`` in ``run_results.json``.
+
+        1.43.0 and older read it without a fallback; 1.44.0 and later catch the ``KeyError`` and use the
+        ``--profiles-dir`` lookup. An unknown version is treated as requiring it.
+        """
+        try:
+            return Version(version("openlineage-integration-common")) < Version("1.44.0")
+        except (PackageNotFoundError, InvalidVersion):
+            return True
+
+    @staticmethod
+    def _openlineage_names_datasets_after_model_name() -> bool:
+        """
+        Return whether the installed ``openlineage-integration-common`` names model datasets after the dbt ``name``.
+
+        1.37.0 and older use the ``name`` of models, seeds and snapshots, which leaves out the version suffix of
+        versioned models and ignores custom aliases; 1.38.0 and later use the ``alias``, which is the relation dbt
+        materializes. An unknown version is treated as using the ``name``.
+        """
+        try:
+            return Version(version("openlineage-integration-common")) < Version("1.38.0")
+        except (PackageNotFoundError, InvalidVersion):
+            return True
+
+    @staticmethod
+    def _name_openlineage_datasets_after_alias(openlineage_processor: Any) -> None:
+        """
+        Make ``openlineage-integration-common`` 1.37.0 or older processor name model datasets after the dbt ``alias``.
+
+        The processor names the dataset of a model, seed or snapshot with the ``name`` of its manifest node, so a
+        versioned model ``stg_users`` materialized as ``stg_users_v1`` gets the dataset ``stg_users`` (#2525). The
+        processor reads the manifest with ``get_dbt_metadata``; this wraps it on the instance so that each of these
+        nodes has its ``alias`` as ``name``. Nodes are matched by ``unique_id``, so several versions of one model keep
+        separate datasets. Sources have no alias and keep their ``name``. The manifest file is not changed.
+        """
+        get_dbt_metadata = openlineage_processor.get_dbt_metadata
+
+        def get_dbt_metadata_with_aliases() -> Any:
+            manifest, *other_metadata = get_dbt_metadata()
+            nodes: dict[str, Any] = {}
+
+            for unique_id, node in manifest.get("nodes", {}).items():
+                if unique_id.startswith(("model.", "seed.", "snapshot.")) and node.get("alias"):
+                    node = {**node, "name": node["alias"]}
+
+                nodes[unique_id] = node
+
+            return {**manifest, "nodes": nodes}, *other_metadata
+
+        openlineage_processor.get_dbt_metadata = get_dbt_metadata_with_aliases
+
+    @staticmethod
+    def _add_missing_profiles_dir_to_run_results(run_results_path: Any, dbt_command_line: list[str] | None) -> None:
+        """
+        Add ``args.profiles_dir`` to ``run_results.json`` when dbt did not write it.
+
+        dbt 2 (dbt-oss) leaves ``profiles_dir`` out of the run results ``args``. ``openlineage-integration-common``
+        1.43.0 and older read it without a fallback, so the ``KeyError`` left the task with no inlets or outlets;
+        1.44.0 and later use the same ``--profiles-dir`` lookup instead.
+
+        Only called when dbt 2 is installed in the Airflow environment (``is_dbt_v2``) and the library needs it
+        (``_openlineage_requires_profiles_dir_in_run_results``). ``is_dbt_v2`` does not inspect
+        ``dbt_executable_path``: a dbt 2 executable next to a dbt 1.x environment is not covered, and the dbt Fusion
+        binary used with a dbt 2 environment is. The directory is the one passed with ``--profiles-dir`` (the last
+        occurrence, as dbt 1.x does) or ``DBT_PROFILES_DIR``; nothing is added when neither is set. The file is in the
+        temporary project directory of the task.
+        """
+        if not isinstance(run_results_path, (str, os.PathLike)):
+            return
+        # The executable (and other items) can be a ``Path``, as in the watcher producer's command.
+        command = [str(argument) for argument in dbt_command_line or []]
+        profiles_dir = os.environ.get("DBT_PROFILES_DIR")
+        for index, argument in enumerate(command):
+            if argument == "--profiles-dir" and index + 1 < len(command):
+                profiles_dir = command[index + 1]
+            elif argument.startswith("--profiles-dir="):
+                profiles_dir = argument.split("=", 1)[1]
+        if not profiles_dir:
+            return
+        try:
+            run_results = json.loads(Path(run_results_path).read_text())
+            args = run_results.get("args")
+            if not isinstance(args, dict) or "profiles_dir" in args:
+                return
+            args["profiles_dir"] = profiles_dir
+            Path(run_results_path).write_text(json.dumps(run_results))
+        except (OSError, ValueError):
+            logger.debug("Unable to add profiles_dir to %s", run_results_path, exc_info=True)
+
     def calculate_openlineage_events_completes(
         self,
         env: dict[str, str | os.PathLike[Any] | bytes],
@@ -804,37 +1028,51 @@ class AbstractDbtLocalBase(AbstractDbtBase):
         processor is available (parsing was attempted; individual parse failures are caught and logged), and ``False``
         without doing any work when ``openlineage-integration-common`` is unavailable.
         """
-        DbtLocalArtifactProcessor = self._get_dbt_local_artifact_processor()
-        if DbtLocalArtifactProcessor is None:  # pragma: no cover
-            # Reached only when ``openlineage-integration-common`` is unavailable, which CI always installs.
-            self.log.debug("openlineage-integration-common is unavailable; skipping OpenLineage event parsing.")
-            return False
-
-        # Since openlineage-integration-common relies on the profiles definition, we need to make these newly introduced
-        # environment variables to the library. As of 1.0.0, DbtLocalArtifactProcessor did not allow passing environment
-        # variables as an argument, so we need to inject them to the system environment variables.
-        for key, value in env.items():
-            os.environ[key] = str(value)
-
-        processor_kwargs: dict[str, Any] = dict(
-            producer=OPENLINEAGE_PRODUCER,
-            job_namespace=settings.LINEAGE_NAMESPACE,
-            project_dir=project_dir,
-            profile_name=self.profile_config.profile_name,
-            target=self.profile_config.target_name,
-        )
-        sig = inspect.signature(DbtLocalArtifactProcessor.__init__)
-        if "dbt_command_line" in sig.parameters and dbt_command_line is not None:
-            processor_kwargs["dbt_command_line"] = dbt_command_line
-        openlineage_processor = DbtLocalArtifactProcessor(**processor_kwargs)
-        # Do not raise exception if a command is unsupported, following the openlineage-dbt processor:
-        # https://github.com/OpenLineage/OpenLineage/blob/bdcaf828ebc117e0e5ffc5fab44ff8886eb7836b/integration/common/openlineage/common/provider/dbt/processor.py#L141
-        openlineage_processor.should_raise_on_unsupported_command = False
+        self.openlineage_events_completes = []
         try:
-            events = openlineage_processor.parse()
-            self.openlineage_events_completes = events.completes
+            DbtLocalArtifactProcessor = self._get_dbt_local_artifact_processor()
+            if DbtLocalArtifactProcessor is None:  # pragma: no cover
+                # Reached only when ``openlineage-integration-common`` is unavailable, which CI always installs.
+                self.log.debug("openlineage-integration-common is unavailable; skipping OpenLineage event parsing.")
+                return False
+
+            processor_kwargs: dict[str, Any] = dict(
+                producer=OPENLINEAGE_PRODUCER,
+                job_namespace=settings.LINEAGE_NAMESPACE,
+                project_dir=project_dir,
+                profile_name=self.profile_config.profile_name,
+                target=self.profile_config.target_name,
+            )
+            sig = inspect.signature(DbtLocalArtifactProcessor.__init__)
+            if "dbt_command_line" in sig.parameters and dbt_command_line is not None:
+                processor_kwargs["dbt_command_line"] = dbt_command_line
+            # DbtLocalArtifactProcessor reads environment variables only from ``os.environ``, so set them while parsing.
+            with environ(env):
+                openlineage_processor = DbtLocalArtifactProcessor(**processor_kwargs)
+                # Do not raise exception if a command is unsupported, following the openlineage-dbt processor:
+                # https://github.com/OpenLineage/OpenLineage/blob/bdcaf828ebc117e0e5ffc5fab44ff8886eb7836b/integration/common/openlineage/common/provider/dbt/processor.py#L141
+                openlineage_processor.should_raise_on_unsupported_command = False
+                # Name OL datasets after alias (if openlineage-integration-common < 1.38.0)
+                if self._openlineage_names_datasets_after_model_name():
+                    self._name_openlineage_datasets_after_alias(openlineage_processor)
+                if dbt_runner.is_dbt_v2() and self._openlineage_requires_profiles_dir_in_run_results():
+                    self._add_missing_profiles_dir_to_run_results(
+                        getattr(openlineage_processor, "run_result_path", None), dbt_command_line
+                    )
+                events = openlineage_processor.parse()
+            # Failed and skipped dbt tests are FAIL and ABORT events; older versions may lack these attributes.
+            parsed_events = [
+                *events.completes,
+                *(getattr(events, "fails", None) or []),
+                *(getattr(events, "aborts", None) or []),
+            ]
         except (FileNotFoundError, NotImplementedError, ValueError, KeyError, jinja2.exceptions.UndefinedError):
-            self.log.debug("Unable to parse OpenLineage events", stack_info=True)
+            self.log.debug("Unable to parse OpenLineage events", exc_info=True)
+        except Exception:
+            # Lineage must never fail the task.
+            self.log.warning("Unable to parse OpenLineage events", exc_info=True)
+        else:
+            self.openlineage_events_completes = parsed_events
         return True
 
     def get_datasets(self, source: Literal["inputs", "outputs"]) -> list[Asset]:
@@ -857,7 +1095,8 @@ class AbstractDbtLocalBase(AbstractDbtBase):
                 uris.append(build_uri(output.namespace, output.name))
         self.log.debug("URIs to be converted to Asset: %s", uris)
 
-        assets = [Asset(uri) for uri in uris]
+        # Several dbt nodes can share a dataset, and the Assets carry only the URI: create each one once.
+        assets = [Asset(uri) for uri in dict.fromkeys(uris)]
 
         return assets
 
@@ -865,67 +1104,13 @@ class AbstractDbtLocalBase(AbstractDbtBase):
         """
         Register a list of datasets as outlets of the current task, when possible.
 
-        Until Airflow 2.7, there was not a better interface to associate outlets to a task during execution.
-        This works in Cosmos with versions before Airflow 2.10 with a few limitations, as described in the ticket:
-        https://github.com/astronomer/astronomer-cosmos/issues/522
-
-        Since Airflow 2.10, Cosmos uses DatasetAlias by default, to generate datasets. This resolved the limitations
-        described before.
-
-        The only limitation is that with Airflow 2.10.0 and 2.10.1, the `airflow dags test` command will not work
-        with DatasetAlias:
-        https://github.com/apache/airflow/issues/42495
+        Thin wrapper around ``cosmos.dataset.register_dataset_on_task`` so other
+        execution modes (e.g. ``WATCHER_KUBERNETES``) can reuse the same logic
+        without inheriting from this operator.
         """
-        try:
-            from airflow.sdk import DAG
-        except ImportError:
-            from airflow.models.dag import DAG  # type: ignore[assignment]
+        from cosmos.dataset import register_dataset_on_task
 
-        if AIRFLOW_VERSION.major >= 3 and not settings.enable_dataset_alias:
-            self.log.error(
-                "To emit datasets with Airflow 3, the setting `enable_dataset_alias` must be True (default)."
-            )
-            raise AirflowCompatibilityError(
-                "To emit datasets with Airflow 3, the setting `enable_dataset_alias` must be True (default)."
-            )
-        elif AIRFLOW_VERSION < Version("2.10") or not settings.enable_dataset_alias:
-            from airflow.utils.session import create_session
-
-            self.log.info("Assigning inlets/outlets without DatasetAlias")
-            with create_session() as session:
-                self.outlets.extend(new_outlets)  # type: ignore[attr-defined]
-                self.inlets.extend(new_inlets)  # type: ignore[attr-defined]
-                for task in self.dag.tasks:  # type: ignore[attr-defined]
-                    if task.task_id == self.task_id:
-                        task.outlets.extend(new_outlets)
-                        task.inlets.extend(new_inlets)
-                DAG.bulk_write_to_db([self.dag], session=session)  # type: ignore[attr-defined]
-                session.commit()
-        else:
-            dataset_alias_name = get_dataset_alias_name(self.dag, self.task_group, self.task_id)  # type: ignore[attr-defined]
-
-            if AIRFLOW_VERSION.major == 2:
-                self.log.info("Assigning inlets/outlets with DatasetAlias in Airflow 2")
-                from airflow.datasets import DatasetAlias
-
-                alias_names = {dataset_alias_name} | {
-                    outlet.name
-                    for outlet in self.outlets  # type: ignore[attr-defined]
-                    if isinstance(outlet, DatasetAlias) and outlet.name != dataset_alias_name
-                }
-
-                for alias_name in alias_names:
-                    for outlet in new_outlets:
-                        context["outlet_events"][alias_name].add(outlet)  # type: ignore[index]
-
-            else:  # AIRFLOW_VERSION.major == 3
-                self.log.info("Assigning outlets with DatasetAlias in Airflow 3")
-                from airflow.sdk.definitions.asset import AssetAlias
-
-                # This line was necessary in Airflow 3.0.0, but this may become automatic in newer versions
-                self.outlets.append(AssetAlias(dataset_alias_name))  # type: ignore[attr-defined]
-                for outlet in new_outlets:
-                    context["outlet_events"][AssetAlias(dataset_alias_name)].add(outlet)
+        register_dataset_on_task(self, list(new_inlets), list(new_outlets), context)
 
     def get_openlineage_facets_on_complete(self, task_instance: TaskInstance) -> OperatorLineage:
         """
@@ -950,15 +1135,18 @@ class AbstractDbtLocalBase(AbstractDbtBase):
             self.log.info("Unable to emit OpenLineage events due to lack of data.")
 
         if openlineage_events_completes is not None:
-            for completed in openlineage_events_completes:
-                for input_ in completed.inputs:
-                    if input_ not in inputs:
-                        inputs.append(input_)
-                for output in completed.outputs:
-                    if output not in outputs:
-                        outputs.append(output)
-                run_facets = {**run_facets, **completed.run.facets}
-                job_facets = {**job_facets, **completed.job.facets}
+            events = openlineage_events_completes
+            # Several dbt nodes can share a dataset: report it once.
+            inputs = merge_datasets(input_ for event in events for input_ in event.inputs)
+            outputs = merge_datasets(output for event in events for output in event.outputs)
+            for event in events:
+                # TODO: Per-node facets (e.g. ``sql``, ``dbt_node``) are overwritten when a task covers several dbt
+                #  nodes; how to handle this is still open, especially in WATCHER mode.
+                run_facets = {**run_facets, **event.run.facets}
+                job_facets = {**job_facets, **event.job.facets}
+            test_run_facets = [event.run.facets["test"] for event in events if "test" in event.run.facets]
+            if len(test_run_facets) > 1:
+                run_facets["test"] = merge_test_run_facets(test_run_facets)
         else:
             self.log.info("Unable to emit OpenLineage events due to lack of dependencies or data.")
 
@@ -997,7 +1185,13 @@ class AbstractDbtLocalBase(AbstractDbtBase):
         )
         return result
 
+    def _cancel_ai_diagnosis(self) -> None:
+        """Cancel the AI diagnosis in flight, if any. Operators that override ``on_kill`` must call it."""
+        if self._ai_diagnosis_handle is not None:
+            self._ai_diagnosis_handle.cancel()
+
     def on_kill(self) -> None:
+        self._cancel_ai_diagnosis()
         if self.invocation_mode == InvocationMode.SUBPROCESS:
             if self.cancel_query_on_kill:
                 self.subprocess_hook.send_sigint()
@@ -1048,11 +1242,7 @@ class DbtLocalBaseOperator(AbstractDbtLocalBase, BaseOperator):
 
         AbstractDbtLocalBase.__init__(self, **base_kwargs)
         if AIRFLOW_VERSION.major < _AIRFLOW3_MAJOR_VERSION:
-            if (
-                kwargs.get("emit_datasets", True)
-                and settings.enable_dataset_alias
-                and AIRFLOW_VERSION >= Version("2.10")
-            ):
+            if kwargs.get("emit_datasets", True) and settings.enable_dataset_alias:
                 from airflow.datasets import Dataset, DatasetAlias
                 from airflow.models.dataset import DatasetAliasModel
 
@@ -1071,7 +1261,7 @@ class DbtLocalBaseOperator(AbstractDbtLocalBase, BaseOperator):
                         dataset_alias_name = outlet.uri
                         outlets.append(DatasetAlias(name=dataset_alias_name))
 
-                    # Handle DatasetAliasModel, which is not JSON serializable in 2.10
+                    # Handle DatasetAliasModel, which is not JSON serializable in Airflow 2
                     elif isinstance(outlet, DatasetAliasModel):
                         dataset_alias_name = outlet.name
                         outlets.append(DatasetAlias(name=dataset_alias_name))
@@ -1086,6 +1276,19 @@ class DbtLocalBaseOperator(AbstractDbtLocalBase, BaseOperator):
         if "task_id" in operator_kwargs:
             operator_kwargs.pop("task_id")
         BaseOperator.__init__(self, task_id=self.task_id, **operator_kwargs)
+
+    def _do_render_template_fields(
+        self,
+        parent: Any,
+        template_fields: Iterable[str],
+        context: Context,
+        jinja_env: jinja2.Environment,
+        seen_oids: set[int],
+    ) -> None:
+        # Mapped tasks render through this method, not through render_template_fields.
+        super()._do_render_template_fields(parent, template_fields, context, jinja_env, seen_oids)
+        if parent is self and self.profile_config is not None:
+            self.profile_config = render_templated_conn_id(self, self.profile_config, context)
 
 
 class DbtBuildLocalOperator(DbtBuildMixin, DbtLocalBaseOperator):
@@ -1183,10 +1386,7 @@ class DbtSeedLocalOperator(DbtSeedMixin, DbtLocalBaseOperator):
 
     def _is_full_refresh(self) -> bool:
         """Return whether --full-refresh is requested, mirroring DbtSeedMixin.add_cmd_flags handling."""
-        if isinstance(self.full_refresh, str):
-            # `to_boolean` does not strip whitespace, so a rendered " true " would otherwise be False.
-            return bool(to_boolean(self.full_refresh.strip()))
-        return bool(self.full_refresh)
+        return resolve_templated_bool(self.full_refresh)
 
 
 class DbtSnapshotLocalOperator(DbtSnapshotMixin, DbtLocalBaseOperator):
@@ -1245,6 +1445,17 @@ class DbtRunLocalOperator(DbtRunMixin, DbtLocalBaseOperator):
     """
 
     template_fields: Sequence[str] = DbtLocalBaseOperator.template_fields + DbtRunMixin.template_fields  # type: ignore[operator]
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+
+
+class DbtSemanticMetricViewLocalOperator(DbtSemanticMetricViewMixin, DbtLocalBaseOperator):
+    """
+    Executes a dbt core run command against an adapter-native semantic metric view.
+    """
+
+    template_fields: Sequence[str] = DbtLocalBaseOperator.template_fields + DbtSemanticMetricViewMixin.template_fields  # type: ignore[operator]
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -1317,6 +1528,16 @@ class DbtRunOperationLocalOperator(DbtRunOperationMixin, DbtLocalBaseOperator):
         super().__init__(*args, **kwargs)
 
 
+# What `dbt docs generate` of dbt-oss writes for the docs site, next to the files it also writes into target/ (compiled SQL,
+# dbt's own state, ...) that are not part of the site.
+_DBT_OSS_DOCS_FILES = ["index.html", "manifest.json"]
+_DBT_OSS_DOCS_FOLDERS = ["assets", "info_schema"]
+
+
+def _content_type(filename: str) -> str:
+    return mimetypes.guess_type(filename)[0] or "application/octet-stream"
+
+
 class DbtDocsLocalOperator(DbtLocalBaseOperator):
     """
     Executes `dbt docs generate` command.
@@ -1341,6 +1562,35 @@ class DbtDocsLocalOperator(DbtLocalBaseOperator):
         if self.dbt_cmd_global_flags:
             if "--no-write-json" in self.dbt_cmd_global_flags and "graph.gpickle" in self.required_files:
                 self.required_files.remove("graph.gpickle")
+
+    @staticmethod
+    def _is_dbt_oss_docs_layout(target_dir: str) -> bool:
+        """
+        Whether ``target_dir`` holds the docs site written by dbt-oss rather than by dbt 1.
+
+        dbt-oss writes no ``catalog.json``: ``index.html`` loads its ``assets/`` and the ``info_schema/`` parquet files.
+        The layout is read from the files, not from the dbt version, because the dbt executable may not be the one
+        installed next to Airflow.
+        """
+        target = Path(target_dir)
+        return (target / "info_schema").is_dir() and not (target / "catalog.json").exists()
+
+    def _files_to_upload(self, target_dir: str) -> list[str]:
+        """
+        Paths, relative to ``target_dir``, of the generated docs to upload.
+
+        This is ``required_files`` for dbt 1. For dbt-oss it is the files of the site, which are in sub-folders.
+        """
+        if not self._is_dbt_oss_docs_layout(target_dir):
+            return list(self.required_files)
+        target = Path(target_dir)
+        site_files = [
+            path.relative_to(target).as_posix()
+            for folder in _DBT_OSS_DOCS_FOLDERS
+            for path in sorted((target / folder).rglob("*"))
+            if path.is_file()
+        ]
+        return [*_DBT_OSS_DOCS_FILES, *site_files]
 
 
 class DbtDocsCloudLocalOperator(DbtDocsLocalOperator, ABC):
@@ -1410,14 +1660,15 @@ class DbtDocsS3LocalOperator(DbtDocsCloudLocalOperator):
 
         target_dir = f"{project_dir}/target"
 
-        hook = S3Hook(
-            self.connection_id,
-            extra_args={
-                "ContentType": "text/html",
-            },
-        )
+        # dbt 1 files are all uploaded as text/html. dbt-oss site files need their own type, or a browser will not run them.
+        dbt_oss_layout = self._is_dbt_oss_docs_layout(target_dir)
+        hooks: dict[str, S3Hook] = {}
 
-        for filename in self.required_files:
+        for filename in self._files_to_upload(target_dir):
+            content_type = _content_type(filename) if dbt_oss_layout else "text/html"
+            if content_type not in hooks:
+                hooks[content_type] = S3Hook(self.connection_id, extra_args={"ContentType": content_type})
+            hook = hooks[content_type]
             key = f"{self.folder_dir}/{filename}" if self.folder_dir else filename
             s3_path = f"s3://{self.bucket_name}/{key}"
             self.log.info("Uploading %s to %s", filename, s3_path)
@@ -1479,8 +1730,9 @@ class DbtDocsAzureStorageLocalOperator(DbtDocsCloudLocalOperator):
         hook = WasbHook(
             self.connection_id,
         )
+        dbt_oss_layout = self._is_dbt_oss_docs_layout(target_dir)
 
-        for filename in self.required_files:
+        for filename in self._files_to_upload(target_dir):
             self.log.info(
                 "Uploading %s to %s",
                 filename,
@@ -1489,11 +1741,18 @@ class DbtDocsAzureStorageLocalOperator(DbtDocsCloudLocalOperator):
 
             blob_name = f"{self.folder_dir}/{filename}" if self.folder_dir else filename
 
+            upload_kwargs: dict[str, Any] = {}
+            if dbt_oss_layout:
+                from azure.storage.blob import ContentSettings
+
+                upload_kwargs["content_settings"] = ContentSettings(content_type=_content_type(filename))
+
             hook.load_file(
                 file_path=f"{target_dir}/{filename}",
                 container_name=self.bucket_name,
                 blob_name=blob_name,
                 overwrite=True,
+                **upload_kwargs,
             )
 
 
@@ -1520,14 +1779,19 @@ class DbtDocsGCSLocalOperator(DbtDocsCloudLocalOperator):
 
         target_dir = f"{project_dir}/target"
         hook = GCSHook(self.connection_id)
+        dbt_oss_layout = self._is_dbt_oss_docs_layout(target_dir)
 
-        for filename in self.required_files:
+        for filename in self._files_to_upload(target_dir):
             blob_name = f"{self.folder_dir}/{filename}" if self.folder_dir else filename
             self.log.info("Uploading %s to %s", filename, f"gs://{self.bucket_name}/{blob_name}")
+            # GCSHook.upload sends application/octet-stream when no mime_type is given, which stops a browser from
+            # running the JavaScript of the dbt-oss site. The dbt 1 files keep the hook's default.
+            upload_kwargs: dict[str, Any] = {"mime_type": _content_type(filename)} if dbt_oss_layout else {}
             hook.upload(
                 filename=f"{target_dir}/{filename}",
                 bucket_name=self.bucket_name,
                 object_name=blob_name,
+                **upload_kwargs,
             )
 
 

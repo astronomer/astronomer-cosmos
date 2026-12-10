@@ -1,9 +1,15 @@
+import json
 from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 from airflow.exceptions import AirflowException, AirflowSkipException
 
-from cosmos.operators._watcher.base import BaseConsumerSensor, _process_dbt_log_event
+from cosmos.operators._watcher.base import (
+    BaseConsumerSensor,
+    _process_dbt_log_event,
+    store_dbt_resource_status_from_log,
+)
+from cosmos.operators._watcher.state import get_unfinished_dbt_events, push_unfinished_dbt_events
 from cosmos.operators.local import DbtRunLocalOperator
 
 
@@ -256,15 +262,42 @@ class TestHandleNoDbtNodeStatus:
         with pytest.raises(AirflowException, match="dbt build command failed"):
             sensor._handle_no_dbt_node_status("failed", try_number=1, context=MagicMock())
 
+    @pytest.mark.parametrize("producer_state", ["skipped", "upstream_failed", "removed"])
     @patch("cosmos.operators._watcher.base.BaseConsumerSensor._fallback_to_non_watcher_run", return_value=True)
-    def test_producer_skipped_falls_back(self, mock_fallback):
+    def test_producer_not_run_falls_back(self, mock_fallback, producer_state):
         sensor = self._make_sensor()
         context = MagicMock()
 
-        result = sensor._handle_no_dbt_node_status("skipped", try_number=1, context=context)
+        result = sensor._handle_no_dbt_node_status(producer_state, try_number=1, context=context)
 
         assert result is True
         mock_fallback.assert_called_once_with(1, context)
+
+    @patch("cosmos.operators._watcher.base.BaseConsumerSensor._fallback_to_non_watcher_run", return_value=True)
+    @patch("cosmos.operators._watcher.base.get_xcom_val")
+    def test_producer_ended_logs_last_dbt_event_and_pointer(self, mock_get_xcom_val, mock_fallback, caplog):
+        mock_get_xcom_val.return_value = {
+            "status": "started",
+            "start_time": "2026-11-16T10:00:00",
+            "finish_time": None,
+            "msg": "",
+        }
+        sensor = self._make_sensor()
+        sensor.poke_retry_number = 0
+
+        with caplog.at_level("INFO"):
+            sensor._handle_no_dbt_node_status("failed", try_number=1, context=MagicMock())
+
+        assert "[STARTED] Start: 10:00:00, Finish: N/A" in caplog.text
+        assert "Search the log of task 'dbt_run_local' for 'model.jaffle_shop.stg_orders'" in caplog.text
+
+    @patch("cosmos.operators._watcher.base.get_xcom_val")
+    def test_producer_running_does_not_log_dbt_event(self, mock_get_xcom_val):
+        sensor = self._make_sensor()
+
+        sensor._handle_no_dbt_node_status("running", try_number=1, context=MagicMock())
+
+        mock_get_xcom_val.assert_not_called()
 
     def test_no_status_increments_poke_retry(self):
         sensor = self._make_sensor()
@@ -274,3 +307,161 @@ class TestHandleNoDbtNodeStatus:
 
         assert result is False
         assert sensor.poke_retry_number == 1
+
+
+class TestBaseConsumerSensorEmitDatasets:
+    """Tests for the dataset-emission logic hoisted into BaseConsumerSensor and shared by every
+    ExecutionMode.WATCHER* consumer (SUBPROCESS, Kubernetes, GCP GKE)."""
+
+    def _make_sensor(self, emit_datasets=True):
+        class SubclassBaseConsumerSensor(BaseConsumerSensor, DbtRunLocalOperator):
+            something_to_be_implemented = True
+
+        sensor = SubclassBaseConsumerSensor(
+            task_id="test_sensor",
+            producer_task_id="dbt_run_local",
+            profile_config=None,
+            project_dir="/tmp/sample_project",
+            extra_context={"dbt_node_config": {"unique_id": "model.pkg.my_model"}},
+            deferrable=False,
+        )
+        sensor.emit_datasets = emit_datasets
+        return sensor
+
+    @patch("cosmos.dataset.register_dataset_on_task")
+    def test_emit_datasets_skipped_when_disabled(self, mock_register):
+        sensor = self._make_sensor(emit_datasets=False)
+        sensor._outlet_uris = ["postgres://host:5432/db/schema/table"]
+        sensor._emit_datasets({"ti": MagicMock()})
+        mock_register.assert_not_called()
+
+    @patch("cosmos.dataset.register_dataset_on_task")
+    def test_emit_datasets_skipped_when_no_uris(self, mock_register):
+        sensor = self._make_sensor()
+        sensor._outlet_uris = []
+        sensor._emit_datasets({"ti": MagicMock()})
+        mock_register.assert_not_called()
+
+    @patch("cosmos.dataset.register_dataset_on_task")
+    def test_emit_datasets_calls_register_dataset_on_task(self, mock_register):
+        sensor = self._make_sensor()
+        sensor._outlet_uris = ["postgres://host:5432/db/schema/table"]
+        context = {"ti": MagicMock()}
+        sensor._emit_datasets(context)
+
+        mock_register.assert_called_once()
+        task_arg, inlets, outlets, ctx = mock_register.call_args[0]
+        assert task_arg is sensor
+        assert inlets == []
+        assert [o.uri for o in outlets] == ["postgres://host:5432/db/schema/table"]
+        assert ctx is context
+
+    @patch("cosmos.settings.enable_uri_xcom", True)
+    @patch("cosmos.dataset.register_dataset_on_task")
+    def test_emit_datasets_pushes_uri_xcom_when_enabled(self, mock_register):
+        sensor = self._make_sensor()
+        sensor._outlet_uris = ["postgres://host:5432/db/schema/table"]
+        ti = MagicMock()
+        sensor._emit_datasets({"ti": ti})
+        ti.xcom_push.assert_called_once_with(key="uri", value=["postgres://host:5432/db/schema/table"])
+
+    @patch.object(BaseConsumerSensor, "_emit_datasets")
+    @patch.object(BaseConsumerSensor, "_execute_core")
+    def test_execute_emits_after_core_resolves(self, mock_core, mock_emit):
+        """The non-deferred execute path emits datasets after the sensor loop resolves."""
+        sensor = self._make_sensor()
+        context = {"ti": MagicMock()}
+        sensor.execute(context)
+        mock_core.assert_called_once_with(context)
+        mock_emit.assert_called_once_with(context)
+
+    @patch.object(BaseConsumerSensor, "_emit_datasets")
+    @patch.object(BaseConsumerSensor, "_execute_core")
+    def test_execute_does_not_emit_when_deferred(self, mock_core, mock_emit):
+        """When the sensor defers (TaskDeferred), datasets are emitted later in execute_complete."""
+        from airflow.exceptions import TaskDeferred
+
+        mock_core.side_effect = TaskDeferred(trigger=MagicMock(), method_name="execute_complete")
+        sensor = self._make_sensor()
+        with pytest.raises(TaskDeferred):
+            sensor.execute({"ti": MagicMock()})
+        mock_emit.assert_not_called()
+
+    @patch.object(BaseConsumerSensor, "_emit_datasets")
+    @patch.object(BaseConsumerSensor, "_process_completion_event")
+    def test_execute_complete_extracts_outlets_and_emits(self, mock_process, mock_emit):
+        sensor = self._make_sensor()
+        context = {"ti": MagicMock()}
+        event = {"status": "success", "outlet_uris": ["postgres://host:5432/db/schema/table"]}
+
+        sensor.execute_complete(context, event)
+
+        assert sensor._outlet_uris == ["postgres://host:5432/db/schema/table"]
+        mock_process.assert_called_once_with(context, event)
+        mock_emit.assert_called_once_with(context)
+
+    @patch.object(BaseConsumerSensor, "_emit_datasets")
+    @patch.object(BaseConsumerSensor, "_process_completion_event")
+    def test_execute_complete_does_not_emit_when_status_raises(self, mock_process, mock_emit):
+        """A failed/skipped model raises during status handling, so no datasets are emitted."""
+        mock_process.side_effect = AirflowException("model failed")
+        sensor = self._make_sensor()
+        with pytest.raises(AirflowException):
+            sensor.execute_complete({"ti": MagicMock()}, {"status": "failed", "outlet_uris": ["x"]})
+        mock_emit.assert_not_called()
+
+
+def test_store_dbt_resource_status_from_log_buffers_started_node_until_it_finishes():
+    task_instance = MagicMock()
+    extra_kwargs = {"context": {"ti": task_instance}}
+    node_info = {
+        "unique_id": "model.pkg.my_model",
+        "node_status": "started",
+        "node_started_at": "2026-11-16T10:00:00",
+        "resource_type": "model",
+    }
+    start_line = json.dumps({"data": {"node_info": node_info}, "info": {"name": "LogStartLine", "msg": "1 of 1 START"}})
+    finish_line = json.dumps(
+        {
+            "data": {"node_info": {**node_info, "node_status": "success"}},
+            "info": {"name": "LogModelResult", "msg": "1 of 1 OK"},
+        }
+    )
+
+    store_dbt_resource_status_from_log(start_line, extra_kwargs, should_generate_model_uris=False)
+
+    assert get_unfinished_dbt_events(task_instance) == {
+        "model.pkg.my_model": {
+            "status": "started",
+            "start_time": "10:00:00",
+            "finish_time": None,
+            "msg": "1 of 1 START",
+        }
+    }
+
+    store_dbt_resource_status_from_log(finish_line, extra_kwargs, should_generate_model_uris=False)
+
+    assert get_unfinished_dbt_events(task_instance) == {}
+
+
+def _dbt_node_log(event_name: str, node_status: str) -> dict:
+    node_info = {
+        "unique_id": "model.pkg.my_model",
+        "node_status": node_status,
+        "node_started_at": "2026-11-16T10:00:00",
+    }
+    return {"data": {"node_info": node_info}, "info": {"name": event_name, "msg": event_name}}
+
+
+def test_push_unfinished_dbt_events_keeps_a_later_pushed_dbt_event():
+    xcoms = {}
+    task_instance = MagicMock()
+    task_instance.xcom_push.side_effect = lambda key, value: xcoms.__setitem__(key, value)
+    _process_dbt_log_event(task_instance, _dbt_node_log("NodeStart", "started"))
+    _process_dbt_log_event(task_instance, _dbt_node_log("LogStartLine", "started"))
+    _process_dbt_log_event(task_instance, _dbt_node_log("NodeCompiling", "compiling"))
+    _process_dbt_log_event(task_instance, _dbt_node_log("NodeExecuting", "executing"))
+
+    push_unfinished_dbt_events({"ti": task_instance})
+
+    assert xcoms["model__pkg__my_model_dbt_event"]["status"] == "executing"

@@ -37,12 +37,29 @@ This page lists all available `Apache Airflow® <https://airflow.apache.org/>`_ 
 `enable_dag_versioning`_:
     **Airflow 3+ only:** when enabled (default), Cosmos computes a hash of the dbt project directory and appends
     it to the DAG's ``doc_md`` so that Airflow 3's DAG versioning can detect when dbt project files change.
+    Under ``LoadMode.DBT_MANIFEST``, the manifest file's own content checksum is folded into this hash as well,
+    since the manifest conventionally lives under ``target/``, which is excluded from the directory walk.
     On Airflow 2.x, ``doc_md`` is not modified for this purpose (the setting has no effect there).
     When disabled on Airflow 3+, the hash is not computed (faster DAG parsing) and DAG versioning will not
     reflect dbt project content changes from this mechanism.
 
     - Default: ``True``
     - Environment Variable: ``AIRFLOW__COSMOS__ENABLE_DAG_VERSIONING``
+
+.. _project_hash_excluded_dirs:
+
+`project_hash_excluded_dirs`_:
+    Comma-separated list of additional directory names that Cosmos skips when hashing the dbt project
+    directory (used by ``enable_dag_versioning`` and the partial-parse/dbt-ls cache keys). Generated
+    folders such as ``target/`` and ``dbt_packages/`` can be large, and reading them on every DAG parse
+    is expensive on network-backed storage. This setting is additive: ``.git``, ``target``,
+    ``dbt_packages`` and ``logs`` are always excluded, regardless of this value. A matching directory
+    name is skipped wherever it appears in the project tree. Cosmos emits a ``UserWarning`` (but does not
+    block) if this includes a dbt project content directory, such as ``models`` or ``macros``, since
+    excluding one means real changes there won't be detected.
+
+    - Default: unset (only the always-excluded ``.git, target, dbt_packages, logs`` apply)
+    - Environment Variable: ``AIRFLOW__COSMOS__PROJECT_HASH_EXCLUDED_DIRS``
 
 .. _enable_cache_dbt_ls:
 
@@ -73,6 +90,23 @@ This page lists all available `Apache Airflow® <https://airflow.apache.org/>`_ 
     - Default: ``False``
     - Environment Variable: ``AIRFLOW__COSMOS__ENABLE_LAX_SELECTOR_PARSING``
 
+.. _enable_dags_folder_exclusion_from_dbt:
+
+`enable_dags_folder_exclusion_from_dbt`_:
+    dbt-core discovers plugins by importing every top-level ``dbt_*`` module reachable from ``sys.path`` /
+    ``PYTHONPATH``. Airflow puts its DAGs folder on that path, so a DAG file named ``dbt_*.py`` gets imported
+    as a side effect of Cosmos running dbt, leaking or duplicating DAGs (in-process) or crashing the dbt
+    command (subprocess). When enabled, Cosmos removes the Airflow DAGs folder from dbt's import path for the
+    duration of each dbt invocation. Genuinely installed dbt plugins (which live in site-packages, not the
+    DAGs folder) are unaffected.
+
+    .. note::
+        Disable this only if you intentionally keep a real dbt plugin named ``dbt_*`` inside the DAGs folder
+        and need dbt to keep discovering it. While this setting is enabled, such a plugin will not be found.
+
+    - Default: ``True``
+    - Environment Variable: ``AIRFLOW__COSMOS__ENABLE_DAGS_FOLDER_EXCLUSION_FROM_DBT``
+
 .. _enable_hierarchical_naming_for_group_nodes_by_folder:
 
 `enable_hierarchical_naming_for_group_nodes_by_folder`_:
@@ -88,6 +122,22 @@ This page lists all available `Apache Airflow® <https://airflow.apache.org/>`_ 
 
     - Default: ``False``
     - Environment Variable: ``AIRFLOW__COSMOS__ENABLE_HIERARCHICAL_NAMING_FOR_GROUP_NODES_BY_FOLDER``
+
+.. _enable_semantic_metric_view_reclassification:
+
+`enable_semantic_metric_view_reclassification`_:
+    Opt-in. Reclassifies adapter-native semantic metric views (``config.materialized: metric_view`` on Databricks,
+    ``semantic_view`` on Snowflake) from a plain ``model`` node to ``DbtResourceType.SEMANTIC_METRIC_VIEW``. This
+    changes the task's id (adds a ``_semantic_metric_run`` suffix) and operator class (a ``DbtSemanticMetricView*``
+    operator instead of ``DbtRun*``; the underlying dbt command is unchanged), and makes ``resource_type:model``
+    selectors stop matching the node in favor of ``resource_type:semantic_metric_view``.
+
+    .. note::
+        Enabling this changes the task ids of existing ``metric_view`` and ``semantic_view`` models. See
+        :doc:`Managing semantic metric views </guides/translate_dbt_to_airflow/managing-semantic-metric-views>`.
+
+    - Default: ``False``
+    - Environment Variable: ``AIRFLOW__COSMOS__ENABLE_SEMANTIC_METRIC_VIEW_RECLASSIFICATION``
 
 .. _enable_cache_partial_parse:
 
@@ -311,7 +361,7 @@ This page lists all available `Apache Airflow® <https://airflow.apache.org/>`_ 
 
 `enable_dataset_alias`_:
     Enable or disable Airflow Dataset alias support when emitting datasets from Cosmos operators.
-    Requires Airflow >= 2.10. When disabled on Airflow 3+, dataset emission will fail with an error.
+    When disabled on Airflow 3+, dataset emission will fail with an error.
 
     - Default: ``True``
     - Environment Variable: ``AIRFLOW__COSMOS__ENABLE_DATASET_ALIAS``
@@ -452,7 +502,7 @@ This page lists all available `Apache Airflow® <https://airflow.apache.org/>`_ 
 
     When ``False``, the backup is written once, when the producer is retried, via the producer's ``on_retry_callback`` (a graceful failure with retries left is ``UP_FOR_RETRY``, not ``FAILED``). This removes the per-node Variable I/O and improves producer performance. A graceful producer failure (for example a dbt model error) still flushes the backup, so consumers recover as in the reliable mode; only a hard kill (``SIGKILL``/OOM, where Airflow cannot run the callback) loses the in-memory statuses, in which case the affected consumer sensors re-run their dbt node locally. Results stay correct.
 
-    A future approach that delivers reliability and performance together is tracked in `#2771 <https://github.com/astronomer/astronomer-cosmos/issues/2771>`_ (Airflow 3.3 Task & Asset Store, AIP-103).
+    On Airflow 3.3 and later (Cosmos 1.16.0+), ``True`` keeps the per-node backup in the Airflow task store instead of a Variable, which makes no secrets-backend calls; ``False`` behaves as described above. See :ref:`producer-status-backup-task-store`.
 
     - Default: ``True``
     - Environment Variable: ``AIRFLOW__COSMOS__ENABLE_WATCHER_RELIABLE_RETRY``

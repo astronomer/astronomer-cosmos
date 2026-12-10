@@ -560,7 +560,7 @@ def replay_pod_logs_through_callbacks(
                 )
     except (HTTPError, ApiException) as e:
         operator.log.warning(
-            "Reading of logs interrupted with error %r; will retry. Set log level to DEBUG for traceback.",
+            "Reading of logs interrupted with error %r. Set log level to DEBUG for traceback.",
             e if not isinstance(e, ApiException) else e.reason,
         )
 

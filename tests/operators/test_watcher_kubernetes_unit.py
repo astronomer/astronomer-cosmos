@@ -6,7 +6,9 @@ import pytest
 from airflow.exceptions import AirflowException, AirflowSkipException
 from airflow.providers.cncf.kubernetes import __version__ as airflow_k8s_provider_version
 from airflow.providers.cncf.kubernetes.secret import Secret
+from kubernetes.client.exceptions import ApiException
 from packaging.version import Version
+from urllib3.exceptions import HTTPError
 
 from cosmos.config import ProfileConfig, ProjectConfig, RenderConfig
 from cosmos.constants import (
@@ -23,6 +25,7 @@ if Version(airflow_k8s_provider_version) < _K8s_WATCHER_MIN_K8S_PROVIDER_VERSION
         allow_module_level=True,
     )
 else:
+    from cosmos.operators import _k8s_common
     from cosmos.operators._k8s_common import CONTEXT_HOLDER_KEY, CONTEXT_KEY
     from cosmos.operators.watcher_kubernetes import (
         DbtBuildWatcherKubernetesOperator,
@@ -642,7 +645,7 @@ def variable_store():
         yield store
 
 
-def _run_deferrable_trigger_reentry(log_lines, status="failed", prime_context_holder=True):
+def _run_deferrable_trigger_reentry(log_lines, status="failed", prime_context_holder=True, configure=None):
     """Drive the provider's ``trigger_reentry`` on a deferrable producer, with the pod log stubbed out."""
     op = DbtProducerWatcherKubernetesOperator(
         project_dir=".",
@@ -651,6 +654,8 @@ def _run_deferrable_trigger_reentry(log_lines, status="failed", prime_context_ho
         deferrable=True,
         get_logs=True,
     )
+    if configure:
+        configure(op)
     ti = MagicMock()
     ti.xcom_pull.return_value = None
     ti.dag_id = "dbt_dag"
@@ -710,6 +715,69 @@ def test_deferrable_producer_publishes_status_after_fresh_reentry(variable_store
     assert "model__pkg__orders_status" in pushed_keys
 
 
+@patch("cosmos.dataset.compute_model_outlet_uris", return_value={"model.pkg.orders": ["postgres://h:5432/db.s.orders"]})
+@patch("cosmos.dataset.get_dataset_namespace", return_value="postgres://h:5432")
+def test_deferrable_reentry_restores_model_outlet_uris(mock_namespace, mock_compute, variable_store):
+    """``execute()`` fills the outlet URI map; after re-entry it must be rebuilt so status values carry the URIs."""
+
+    def configure(op):
+        op.profile_config = MagicMock()
+        op.manifest_filepath = "manifest.json"
+
+    ti = _run_deferrable_trigger_reentry([_DBT_FAILED_MODEL_LINE], prime_context_holder=False, configure=configure)
+
+    pushed = {call.kwargs["key"]: call.kwargs["value"] for call in ti.xcom_push.call_args_list}
+    assert pushed["model__pkg__orders_status"]["outlet_uris"] == ["postgres://h:5432/db.s.orders"]
+
+
+def test_deferrable_reentry_clears_stale_upstream_failure_skipped_ids(variable_store):
+    ops = []
+
+    def configure(op):
+        op._upstream_failure_skipped_ids.add("model.pkg.stale")
+        ops.append(op)
+
+    _run_deferrable_trigger_reentry([_DBT_FAILED_MODEL_LINE], prime_context_holder=False, configure=configure)
+
+    assert "model.pkg.stale" not in ops[0]._upstream_failure_skipped_ids
+
+
+def _replay_operator(read_side_effect=None, raw_lines=()):
+    op = MagicMock()
+    callback = MagicMock()
+    op.callbacks = [callback]
+    op.pod_manager._extra_kwargs_for.return_value = {}
+    op.base_container_name = "base"
+    if read_side_effect is not None:
+        op.client.read_namespaced_pod_log.side_effect = read_side_effect
+    else:
+        op.client.read_namespaced_pod_log.return_value = list(raw_lines)
+    return op, callback
+
+
+def test_replay_pod_logs_skips_empty_lines_and_forwards_follow():
+    op, callback = _replay_operator(raw_lines=[b"first\n", b"\n", b"second\n"])
+
+    _k8s_common.replay_pod_logs_through_callbacks(op, MagicMock(), follow=True)
+
+    assert [c.kwargs["line"] for c in callback.progress_callback.call_args_list] == ["first", "second"]
+    assert op.client.read_namespaced_pod_log.call_args.kwargs["follow"] is True
+
+
+@pytest.mark.parametrize(
+    "error",
+    [ApiException(status=500, reason="Internal Server Error"), HTTPError("connection reset")],
+)
+def test_replay_pod_logs_logs_warning_instead_of_raising_on_read_error(error):
+    op, callback = _replay_operator(read_side_effect=error)
+
+    _k8s_common.replay_pod_logs_through_callbacks(op, MagicMock())
+
+    callback.progress_callback.assert_not_called()
+    op.log.warning.assert_called_once()
+    assert "will retry" not in op.log.warning.call_args.args[0]
+
+
 @patch("cosmos.settings.enable_watcher_reliable_retry", True)
 @patch("cosmos.operators._k8s_common._delete_xcom_backup")
 def test_deferrable_producer_deletes_xcom_backup_on_successful_reentry(mock_delete, variable_store):
@@ -728,7 +796,9 @@ def test_deferrable_producer_keeps_xcom_backup_on_failed_reentry(mock_delete, va
     ti = _run_deferrable_trigger_reentry([_DBT_FAILED_MODEL_LINE], status="failed", prime_context_holder=False)
 
     mock_delete.assert_not_called()
-    assert ti._cosmos_xcom_backup_buffer, "status XCom pushes should be buffered for the failure-path flush"
+    assert (
+        "model__pkg__orders_status" in ti._cosmos_xcom_backup_buffer
+    ), "status XCom pushes should be buffered for the failure-path flush"
 
 
 @patch("cosmos.settings.enable_watcher_reliable_retry", False)

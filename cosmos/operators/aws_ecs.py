@@ -111,8 +111,8 @@ class DbtAwsEcsBaseOperator(AbstractDbtBase, EcsRunTaskOperator):  # type: ignor
                     base_kwargs[arg] = default_args[arg]
                 except KeyError:
                     pass
-        # The host's default path may not exist in the ECS image.
         executable = base_kwargs.get("dbt_executable_path")
+        # Treat the ExecutionConfig default as unset: use dbt because the host path may not exist in the ECS image.
         if not executable or str(executable) == get_system_dbt():
             base_kwargs["dbt_executable_path"] = "dbt"
         else:

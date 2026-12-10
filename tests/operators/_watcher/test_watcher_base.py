@@ -310,17 +310,24 @@ class TestHandleNoDbtNodeStatus:
         assert sensor.poke_retry_number == 1
 
     @patch("cosmos.operators._watcher.base.BaseConsumerSensor._fallback_to_non_watcher_run", return_value=True)
-    def test_producer_up_for_retry_falls_back(self, mock_fallback):
+    def test_producer_up_for_retry_raises_on_try_one_falls_back_on_retry(self, mock_fallback):
         """A producer waiting on its own retry self-skips on that retry, so no node
-        status can ever arrive — fall back instead of polling until the skip lands."""
+        status can ever arrive. Try 1 raises so the sensor's own retry (queued via
+        watcher_dbt_retry_queue) runs the fallback; retries=0 surfaces the failure
+        instead of re-running a failed model on try 1."""
         sensor = self._make_sensor()
         sensor.poke_retry_number = 0
         context = MagicMock()
 
-        result = sensor._handle_no_dbt_node_status("up_for_retry", try_number=1, context=context)
+        with pytest.raises(AirflowException, match="retries before falling back"):
+            sensor._handle_no_dbt_node_status("up_for_retry", try_number=1, context=context)
+        mock_fallback.assert_not_called()
+        assert sensor.poke_retry_number == 0
+
+        result = sensor._handle_no_dbt_node_status("up_for_retry", try_number=2, context=context)
 
         assert result is True
-        mock_fallback.assert_called_once_with(1, context)
+        mock_fallback.assert_called_once_with(2, context)
         assert sensor.poke_retry_number == 0
 
 
@@ -480,7 +487,10 @@ class TestExecuteCompleteProducerUpForRetry:
         )
         return sensor
 
-    def test_falls_back_on_producer_up_for_retry_event(self):
+    def test_producer_up_for_retry_event_raises_on_try_one_falls_back_on_retry(self):
+        """Try 1 raises so the sensor's own retry (queued via watcher_dbt_retry_queue)
+        runs the fallback; the try-1 fallback would re-run a failed model even with
+        retries=0 and bypass the retry queue."""
         sensor = self._make_sensor()
         mock_ti = Mock()
         mock_ti.try_number = 1
@@ -491,9 +501,14 @@ class TestExecuteCompleteProducerUpForRetry:
             patch("cosmos.operators._watcher.base.get_xcom_val", return_value=None),
             patch.object(sensor, "_fallback_to_non_watcher_run") as mock_fallback,
         ):
+            with pytest.raises(AirflowException, match="retries before falling back"):
+                sensor._process_completion_event(context, event)
+            mock_fallback.assert_not_called()
+
+            mock_ti.try_number = 2
             sensor._process_completion_event(context, event)
 
-        mock_fallback.assert_called_once_with(try_number=1, context=context)
+        mock_fallback.assert_called_once_with(try_number=2, context=context)
 
     @pytest.mark.parametrize("retries", [0, 1])
     @pytest.mark.parametrize("retry_queue", [None, "dbt_retry"])

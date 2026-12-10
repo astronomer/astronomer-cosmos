@@ -25,6 +25,7 @@ Bug Fixes
 * ``RedshiftUserPasswordProfileMapping`` now passes the connection Extra ``timeout`` to the dbt profile as ``connect_timeout``, the field dbt-redshift reads. Previously it was written as ``timeout``, which dbt ignored. ``profile_args`` can still override it, by @jroachgolf84 in #3182
 * Include the ``dbt ls`` output keys in the ``dbt ls`` cache key, so changing ``source_rendering_behavior`` or upgrading to a Cosmos release that requests different keys no longer serves cached output with the old keys. Every existing ``dbt ls`` cache entry is rebuilt once after upgrading, so the first DAG parse reruns ``dbt ls`` for every project, by @sohailshk in #3179
 * Fall back in ``ExecutionMode.WATCHER`` consumer sensors, including deferrable ones, when the producer ends ``upstream_failed`` or ``removed``, instead of polling or waiting until the timeout. The consumers now run their own ``dbt run --select <node>``, which fails with the dbt error if the upstream data is broken. When clearing a producer that never ran, clear it together with its consumers, by @pankajkoti in #3219
+* Fix the deferrable ``DbtProducerWatcherKubernetesOperator`` after it resumes from deferral: it now replays the dbt pod log through its callbacks, so dbt severities are kept (errors are no longer logged as INFO) and per-model status reaches the consumers, and it restores its state and deletes the XCom backup, by @pankajastro in #3233
 
 Docs
 

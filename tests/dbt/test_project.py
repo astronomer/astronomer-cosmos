@@ -23,6 +23,7 @@ from cosmos.dbt.project import (
     environ,
     exclude_dags_folder_from_sys_path,
     find_paths_outside_project,
+    find_relative_path_references,
     get_dbt_packages_subpath,
     has_non_empty_dependencies_file,
     prepare_dbt_project_clone_dir,
@@ -612,7 +613,7 @@ def _make_project(root: Path, dbt_project_yml: str, packages_yml: str | None = N
     return project_path
 
 
-def test_find_paths_outside_project_reads_paths_and_local_packages(tmp_path):
+def test_find_relative_path_references_reads_paths_and_local_packages(tmp_path):
     project_path = _make_project(
         tmp_path,
         "name: my_project\n"
@@ -628,15 +629,33 @@ def test_find_paths_outside_project_reads_paths_and_local_packages(tmp_path):
     )
     (project_path / "dependencies.yml").write_text("packages:\n  - local: ../dep_package\n")
 
-    assert find_paths_outside_project(project_path) == sorted(
+    assert find_relative_path_references(project_path) == sorted(
         [
             "../../packages/my_utils",
             "../../shared_seeds",
             "../dep_package",
             "../shared_models",
-            "../shared_sources",
+            "local_inside",
+            "macros",
+            "models",
+            "models/../../shared_sources",
         ]
     )
+
+
+def test_find_paths_outside_project_keeps_references_starting_above_the_project(tmp_path):
+    project_path = _make_project(
+        tmp_path,
+        'model-paths: ["models", "./../shared_models", "models/../../shared_sources", "../shared/subdir/../models"]\n',
+        "packages:\n  - local: ../../packages/my_utils\n",
+    )
+    # ``models/../../shared_sources`` goes through the ``models`` link of the copy into the real project, so the
+    # operating system resolves it without help.
+    assert find_paths_outside_project(project_path) == [
+        "../../packages/my_utils",
+        "../shared/subdir/../models",
+        "./../shared_models",
+    ]
 
 
 def test_find_paths_outside_project_without_outside_references(tmp_path):
@@ -663,19 +682,33 @@ def test_find_paths_outside_project_ignores_unusable_project_files(tmp_path, dbt
     assert find_paths_outside_project(project_path) == []
 
 
-def test_find_paths_outside_project_drops_references_inside_other_references(tmp_path):
-    project_path = _make_project(
-        tmp_path,
-        'model-paths: ["../shared/models"]\n',
-        "packages:\n  - local: ../shared\n  - local: ../shared_other\n",
-    )
-    assert find_paths_outside_project(project_path) == ["../shared", "../shared_other"]
-
-
 def test_find_paths_outside_project_renders_env_var(tmp_path, monkeypatch):
     monkeypatch.setenv("SHARED_DIR", "team_a")
     project_path = _make_project(tmp_path, "model-paths: [\"models\", \"../{{ env_var('SHARED_DIR', 'default') }}\"]\n")
     assert find_paths_outside_project(project_path) == ["../team_a"]
+
+
+def test_find_paths_outside_project_renders_env_var_with_given_env_only(tmp_path, monkeypatch):
+    """With an explicit environment, as for a dbt subprocess, variables of the worker process are not used."""
+    monkeypatch.setenv("SHARED_DIR", "team_a")
+    project_path = _make_project(
+        tmp_path, "model-paths: [\"../{{ env_var('SHARED_DIR', 'team_b') }}\", \"../{{ env_var('OTHER') }}\"]\n"
+    )
+    assert find_paths_outside_project(project_path, env={"OTHER": "team_c"}) == ["../team_b", "../team_c"]
+
+
+def test_find_paths_outside_project_skips_values_it_cannot_render(tmp_path, caplog):
+    """Values using dbt context Cosmos does not have, such as ``var()`` or ``target``, never stop loading the project."""
+    project_path = _make_project(
+        tmp_path,
+        "model-paths:\n"
+        "  - \"{{ var('model_dir', 'models') }}\"\n"
+        '  - "../{{ target.name }}_models"\n'
+        '  - "{{ unknown_macro() }}"\n'
+        "  - ../shared_models\n",
+    )
+    assert find_paths_outside_project(project_path) == ["../shared_models"]
+    assert "cannot evaluate the dbt project path" in caplog.text
 
 
 def test_find_paths_outside_project_skips_parent_of_project(tmp_path, caplog):
@@ -686,7 +719,7 @@ def test_find_paths_outside_project_skips_parent_of_project(tmp_path, caplog):
 
 @pytest.mark.parametrize(
     "paths,expected",
-    [([], 0), (["../shared"], 1), (["../shared", "../../packages/my_utils"], 2)],
+    [([], 0), (["../shared"], 1), (["../shared", "../../packages/my_utils"], 2), (["./../shared/../../x"], 1)],
 )
 def test_compute_parent_depth(paths, expected):
     assert compute_parent_depth(paths) == expected
@@ -702,6 +735,14 @@ def test_prepare_dbt_project_clone_dir_nests_clone(tmp_path):
     assert clone_dir.parent.parent == tmp_path
 
 
+def _assert_resolves_like_project(project_path: Path, clone_dir: Path, reference: str) -> None:
+    """The reference must reach the same file or directory from the clone as from the project."""
+    assert os.path.realpath(os.path.join(clone_dir, reference)) == os.path.realpath(
+        os.path.join(project_path, reference)
+    )
+    assert os.path.exists(os.path.join(clone_dir, reference))
+
+
 def test_create_symlinks_for_paths_outside_project(tmp_path):
     (tmp_path / "shared_models").mkdir()
     (tmp_path / "shared_models" / "shared.sql").write_text("select 1")
@@ -713,46 +754,40 @@ def test_create_symlinks_for_paths_outside_project(tmp_path):
     create_symlinks_for_paths_outside_project(project_path, clone_dir, references)
 
     assert (clone_dir / "../../shared_models/shared.sql").read_text() == "select 1"
-    assert (clone_dir.parent.parent / "packages" / "my_utils").is_symlink()
-    # Every link lives inside the temporary directory.
-    assert clone_dir.parent.parent == tmp_path / "tmp"
+    for reference in references:
+        _assert_resolves_like_project(project_path, clone_dir, reference)
+    # Only the first component after the ``..`` components is linked, inside the temporary directory.
+    assert sorted(os.listdir(tmp_path / "tmp")) == ["__cosmos_parent_0__", "packages", "shared_models"]
+    assert (tmp_path / "tmp" / "packages").is_symlink()
 
 
-def test_create_symlinks_for_paths_outside_project_skips_missing_source(tmp_path, caplog):
+def test_create_symlinks_for_paths_outside_project_keeps_traversal_through_subdirectories(tmp_path):
+    """``../shared/subdir/../models`` needs ``shared/subdir`` to exist, as it does for dbt in the project."""
+    (tmp_path / "projects" / "shared" / "subdir").mkdir(parents=True)
+    (tmp_path / "projects" / "shared" / "models").mkdir()
     project_path = _make_project(tmp_path, "")
-    clone_dir = prepare_dbt_project_clone_dir(tmp_path / "tmp", ["../missing"])
+    reference = "../shared/subdir/../models"
+    clone_dir = prepare_dbt_project_clone_dir(tmp_path / "tmp", [reference])
 
-    create_symlinks_for_paths_outside_project(project_path, clone_dir, ["../missing"])
+    create_symlinks_for_paths_outside_project(project_path, clone_dir, [reference])
 
-    assert not (clone_dir.parent / "missing").exists()
-    assert "does not exist" in caplog.text
+    _assert_resolves_like_project(project_path, clone_dir, reference)
 
 
-def test_create_symlinks_for_paths_outside_project_existing_link_to_same_source_is_a_no_op(tmp_path, caplog):
-    """A destination that already points at the source (for example a repeated call) is reused without a warning."""
+def test_create_symlinks_for_paths_outside_project_follows_symlinks_like_the_project(tmp_path):
+    """With a symbolic link inside the reference, ``..`` after it resolves from the link target, as for dbt."""
+    (tmp_path / "elsewhere" / "target").mkdir(parents=True)
+    (tmp_path / "elsewhere" / "models").mkdir()
     (tmp_path / "projects" / "shared").mkdir(parents=True)
+    os.symlink(tmp_path / "elsewhere" / "target", tmp_path / "projects" / "shared" / "link")
     project_path = _make_project(tmp_path, "")
-    clone_dir = prepare_dbt_project_clone_dir(tmp_path / "tmp", ["../shared"])
+    reference = "../shared/link/../models"
+    clone_dir = prepare_dbt_project_clone_dir(tmp_path / "tmp", [reference])
 
-    create_symlinks_for_paths_outside_project(project_path, clone_dir, ["../shared"])
-    create_symlinks_for_paths_outside_project(project_path, clone_dir, ["../shared"])
+    create_symlinks_for_paths_outside_project(project_path, clone_dir, [reference])
 
-    assert (clone_dir.parent / "shared").is_symlink()
-    assert "already exists" not in caplog.text
-
-
-def test_create_symlinks_for_paths_outside_project_does_not_replace_other_content(tmp_path, caplog):
-    (tmp_path / "projects" / "shared").mkdir(parents=True)
-    project_path = _make_project(tmp_path, "")
-    clone_dir = prepare_dbt_project_clone_dir(tmp_path / "tmp", ["../shared"])
-    conflict = clone_dir.parent / "shared"
-    conflict.mkdir()
-    (conflict / "unrelated.txt").write_text("keep me")
-
-    create_symlinks_for_paths_outside_project(project_path, clone_dir, ["../shared"])
-
-    assert "already exists" in caplog.text
-    assert (conflict / "unrelated.txt").read_text() == "keep me"
+    _assert_resolves_like_project(project_path, clone_dir, reference)
+    assert os.path.realpath(os.path.join(clone_dir, reference)) == str((tmp_path / "elsewhere" / "models").resolve())
 
 
 def test_create_symlinks_for_paths_outside_project_keeps_symlinked_reference_in_place(tmp_path):
@@ -776,8 +811,47 @@ def test_create_symlinks_for_paths_outside_project_with_symlinked_project_dir(tm
     real_project = _make_project(real_root, "")
     (tmp_path / "linked").mkdir()
     os.symlink(real_project, tmp_path / "linked" / "my_project")
+    linked_project = tmp_path / "linked" / "my_project"
     clone_dir = prepare_dbt_project_clone_dir(tmp_path / "tmp", ["../../shared"])
 
-    create_symlinks_for_paths_outside_project(tmp_path / "linked" / "my_project", clone_dir, ["../../shared"])
+    create_symlinks_for_paths_outside_project(linked_project, clone_dir, ["../../shared"])
 
     assert (clone_dir.parent.parent / "shared" / "shared.sql").read_text() == "select 1"
+    _assert_resolves_like_project(linked_project, clone_dir, "../../shared")
+
+
+def test_create_symlinks_for_paths_outside_project_skips_missing_source(tmp_path, caplog):
+    project_path = _make_project(tmp_path, "")
+    clone_dir = prepare_dbt_project_clone_dir(tmp_path / "tmp", ["../missing"])
+
+    create_symlinks_for_paths_outside_project(project_path, clone_dir, ["../missing"])
+
+    assert not (clone_dir.parent / "missing").exists()
+    assert "does not exist" in caplog.text
+
+
+def test_create_symlinks_for_paths_outside_project_existing_link_to_same_source_is_a_no_op(tmp_path, caplog):
+    """A destination that already points at the source (for example a repeated call) is reused without a warning."""
+    (tmp_path / "projects" / "shared").mkdir(parents=True)
+    project_path = _make_project(tmp_path, "")
+    clone_dir = prepare_dbt_project_clone_dir(tmp_path / "tmp", ["../shared"])
+
+    create_symlinks_for_paths_outside_project(project_path, clone_dir, ["../shared"])
+    create_symlinks_for_paths_outside_project(project_path, clone_dir, ["../shared/models", "../shared"])
+
+    assert (clone_dir.parent / "shared").is_symlink()
+    assert "already exists" not in caplog.text
+
+
+def test_create_symlinks_for_paths_outside_project_does_not_replace_other_content(tmp_path, caplog):
+    (tmp_path / "projects" / "shared").mkdir(parents=True)
+    project_path = _make_project(tmp_path, "")
+    clone_dir = prepare_dbt_project_clone_dir(tmp_path / "tmp", ["../shared"])
+    conflict = clone_dir.parent / "shared"
+    conflict.mkdir()
+    (conflict / "unrelated.txt").write_text("keep me")
+
+    create_symlinks_for_paths_outside_project(project_path, clone_dir, ["../shared"])
+
+    assert "already exists" in caplog.text
+    assert (conflict / "unrelated.txt").read_text() == "keep me"

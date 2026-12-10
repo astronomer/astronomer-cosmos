@@ -12,6 +12,7 @@ if version.parse(airflow_version).major >= _AIRFLOW3_MAJOR_VERSION:
 
 import errno
 import logging
+import os
 import shutil
 import tempfile
 import time
@@ -692,3 +693,24 @@ def test_calculate_dbt_ls_cache_current_version_changes_with_paths_outside_proje
     (tmp_path / "shared_models" / "new_model.sql").write_text("select 1")
 
     assert _calculate_dbt_ls_cache_current_version("cache_id", project_path, ["--select", "tag:x"]) != before
+
+
+def test_create_dbt_project_version_hash_follows_references_as_dbt_resolves_them(tmp_path):
+    """A reference through a symlinked project folder (``models/../../shared``) is hashed where it really points."""
+    (tmp_path / "real" / "models").mkdir(parents=True)
+    (tmp_path / "shared").mkdir()
+    (tmp_path / "shared" / "shared.sql").write_text("select 1")
+    project_path = tmp_path / "project"
+    project_path.mkdir()
+    os.symlink(tmp_path / "real" / "models", project_path / "models")
+    (project_path / "dbt_project.yml").write_text('model-paths: ["models/../../shared"]\n')
+    before = _create_dbt_project_version_hash(project_path)
+
+    (tmp_path / "shared" / "shared.sql").write_text("select 2")
+
+    assert _create_dbt_project_version_hash(project_path) != before
+
+
+def test_create_dbt_project_version_hash_ignores_references_it_cannot_render(tmp_path):
+    (tmp_path / "dbt_project.yml").write_text("model-paths: [\"{{ var('model_dir', 'models') }}\"]\n")
+    assert _create_dbt_project_version_hash(tmp_path) == _create_folder_version_hash(tmp_path)

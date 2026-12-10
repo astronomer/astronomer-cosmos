@@ -45,7 +45,7 @@ from cosmos.constants import (
     FILE_SCHEME_AIRFLOW_DEFAULT_CONN_ID_MAP,
     PACKAGE_LOCKFILE_YML,
 )
-from cosmos.dbt.project import find_paths_outside_project, get_partial_parse_path
+from cosmos.dbt.project import find_relative_path_references, get_partial_parse_path
 from cosmos.log import get_logger
 from cosmos.settings import (
     cache_dir,
@@ -382,27 +382,34 @@ def _calculate_yaml_selectors_cache_current_version(
 
 def _create_dbt_project_version_hash(project_dir: Path) -> str:
     """
-    Return a hash of the dbt project contents, including the paths the project references above its root.
+    Return a hash of the dbt project contents, including the paths the project references outside its directory.
 
     dbt reads those paths (``../shared_models`` in ``model-paths``, ``- local: ../shared_package`` in
-    ``packages.yml``) as part of the project, so a change there must refresh the dbt ls cache as well. Projects
-    without such references get the same hash as :func:`cosmos.versioning._create_folder_version_hash`, so their
-    existing caches stay valid.
+    ``packages.yml``) as part of the project, so a change there must refresh the dbt ls cache as well. A reference
+    counts as outside when it resolves, following symbolic links as the operating system does for dbt, to a location
+    outside the project directory. Projects without such references get the same hash as
+    :func:`cosmos.versioning._create_folder_version_hash`, so their existing caches stay valid.
 
     :param project_dir: Path to the dbt project directory
     """
     dbt_project_hash = _create_folder_version_hash(project_dir)
-    paths_outside_project = find_paths_outside_project(project_dir)
+    project_dir = Path(project_dir).absolute()
+    real_project_dir = Path(os.path.realpath(project_dir))
+
+    paths_outside_project = []
+    for reference in find_relative_path_references(project_dir):
+        path = Path(os.path.join(project_dir, reference))
+        if path.exists() and not Path(os.path.realpath(path)).is_relative_to(real_project_dir):
+            paths_outside_project.append((reference, path))
     if not paths_outside_project:
         return dbt_project_hash
 
     hasher = hashlib.md5(dbt_project_hash.encode())
-    for reference in paths_outside_project:
-        path = Path(os.path.join(Path(project_dir).absolute(), reference))
+    for reference, path in paths_outside_project:
         hasher.update(b"\0" + reference.encode() + b"\0")
         if path.is_dir():
             hasher.update(_create_folder_version_hash(path).encode())
-        elif path.is_file():
+        else:
             hasher.update(path.read_bytes())
     return hasher.hexdigest()
 

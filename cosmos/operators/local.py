@@ -557,7 +557,7 @@ class AbstractDbtLocalBase(AbstractDbtBase):
             sql_content: str = sql_file.read()
         return sql_content
 
-    def _clone_project(self, tmp_dir_path: Path) -> Path:
+    def _clone_project(self, tmp_dir_path: Path, env: dict[str, Any] | None = None) -> Path:
         """
         Clone the dbt project into a writable temporary directory and return the directory dbt should treat as the
         project root.
@@ -566,8 +566,13 @@ class AbstractDbtLocalBase(AbstractDbtBase):
         ``- local: ../../dbt_utils`` in ``packages.yml``), the clone is nested inside ``tmp_dir_path`` and those paths
         are linked next to it, so the ``..`` references resolve inside the temporary tree instead of escaping to the
         filesystem root. Without such references the returned directory is ``tmp_dir_path`` itself.
+
+        :param tmp_dir_path: The temporary directory to clone the project into.
+        :param env: The environment dbt runs with when it only sees that environment (``InvocationMode.SUBPROCESS``),
+            so ``env_var()`` in the project paths is rendered as dbt renders it. When None, the process environment
+            is used, which is what ``InvocationMode.DBT_RUNNER`` sees.
         """
-        paths_outside_project = find_paths_outside_project(Path(self.project_dir))
+        paths_outside_project = find_paths_outside_project(Path(self.project_dir), env)
         clone_dir = prepare_dbt_project_clone_dir(tmp_dir_path, paths_outside_project)
         self.log.info(
             "Cloning project to writable temp directory %s from %s",
@@ -848,7 +853,10 @@ class AbstractDbtLocalBase(AbstractDbtBase):
             # ``_clone_project`` may nest the clone inside the temporary directory so that paths referenced above the
             # project root resolve; use the returned directory as the effective dbt project root.
             with environ(env):
-                tmp_dir_path = self._clone_project(tmp_dir_path)
+                # A dbt subprocess sees only ``env``; dbtRunner sees the process environment updated with ``env``.
+                tmp_dir_path = self._clone_project(
+                    tmp_dir_path, env=env if self.invocation_mode == InvocationMode.SUBPROCESS else None
+                )
             tmp_project_dir = str(tmp_dir_path)
 
             if self.partial_parse:

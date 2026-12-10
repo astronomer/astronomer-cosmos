@@ -3,13 +3,13 @@ from __future__ import annotations
 import os
 import shutil
 import sys
-from collections.abc import Generator
+from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 import yaml
-from jinja2 import Environment
+from jinja2 import Environment, TemplateError
 
 from cosmos import settings
 from cosmos.constants import (
@@ -55,10 +55,16 @@ def has_non_empty_dependencies_file(project_path: Path) -> bool:
     return False
 
 
-def _render_env_var(template_str: str, environment: Environment) -> str:
-    """Render a Jinja string with dbt's ``env_var`` function."""
+def _render_env_var(template_str: str, environment: Environment, env: Mapping[str, Any] | None = None) -> str:
+    """
+    Render a Jinja string with dbt's ``env_var`` function.
+
+    ``env_var`` reads ``env`` when it is given, and the process environment otherwise.
+    """
 
     def env_var(name: str, default: str = "") -> str:
+        if env is not None:
+            return str(env.get(name, default))
         return os.getenv(name, default)
 
     template = environment.from_string(template_str)
@@ -66,7 +72,7 @@ def _render_env_var(template_str: str, environment: Environment) -> str:
     return rendered
 
 
-def _resolve_env_var(template_str: str) -> str:
+def _resolve_env_var(template_str: str, env: Mapping[str, Any] | None = None) -> str:
     """
     Given a Jinja template string, resolve the environment variables, declared using the dbt syntax,
     and return the rendered string.
@@ -77,9 +83,11 @@ def _resolve_env_var(template_str: str) -> str:
 
     Then, the rendered string will be:
     '/usr/local/airflow/dags/dbt/dbt_packages_test'
+
+    ``env_var`` reads ``env`` when it is given, and the process environment otherwise.
     """
 
-    return _render_env_var(template_str, _JINJA_ENV)
+    return _render_env_var(template_str, _JINJA_ENV, env)
 
 
 def _resolve_profiles_yml_env_var(template_str: str) -> str:
@@ -224,7 +232,7 @@ def _load_yaml_mapping(file_path: Path) -> dict[str, Any]:
 
 
 def _parent_depth(relative_path: str) -> int:
-    """Return how many leading ``..`` components a lexically normalised relative path has."""
+    """Return how many ``..`` components a relative path starts with (``.`` components are ignored)."""
     depth = 0
     for part in Path(relative_path).parts:
         if part != os.pardir:
@@ -233,28 +241,24 @@ def _parent_depth(relative_path: str) -> int:
     return depth
 
 
-def find_paths_outside_project(project_path: Path) -> list[str]:
+def find_relative_path_references(project_path: Path, env: Mapping[str, Any] | None = None) -> list[str]:
     """
-    Return the paths that the dbt project references above its own root.
+    Return the relative paths the dbt project files reference, as dbt reads them.
 
-    Cosmos runs dbt from a temporary copy of the project that contains only the project directory. dbt resolves the
-    relative paths in the project files against the project root, so a reference above the root breaks in that copy.
-    This helper finds those references in:
+    The references come from:
 
     * every ``*-paths`` list in ``dbt_project.yml`` (``model-paths``, ``macro-paths``, ``seed-paths``,
-      ``snapshot-paths``, ``test-paths``, ``analysis-paths``, ``docs-paths``, ``asset-paths`` and so on), for example
-      ``model-paths: ["models", "../shared_models"]``;
-    * every ``local:`` package in ``packages.yml`` and ``dependencies.yml``, for example
-      ``- local: ../../shared_package``.
+      ``snapshot-paths``, ``test-paths``, ``analysis-paths``, ``docs-paths``, ``asset-paths`` and so on);
+    * every ``local:`` package in ``packages.yml`` and ``dependencies.yml``.
 
-    Values are rendered with ``env_var()`` support, like ``packages-install-path``. Absolute paths are left out,
-    because dbt reads them directly and they work from the temporary copy unchanged. Paths inside the project are left
-    out too, as they are already in the copy.
+    ``env_var()`` in a value is rendered with ``env`` when it is given, and with the process environment otherwise.
+    A value that uses anything else dbt provides at parse time, such as ``var()`` or ``target``, cannot be rendered
+    here: it is skipped, so it never stops Cosmos from loading or running the project. Absolute paths are left out,
+    because dbt reads them directly.
 
     :param project_path: The dbt project root directory.
-    :returns: The references as lexically normalised paths relative to the project root, each starting with ``..``
-        (for example ``../shared_models``). A reference inside another returned one is dropped, since it comes along
-        with its parent. The list is sorted.
+    :param env: The environment dbt will run with, when it is not the process environment.
+    :returns: The rendered references, as written apart from the rendering, without duplicates and sorted.
     """
     project_path = Path(project_path)
     references: list[str] = []
@@ -273,39 +277,60 @@ def find_paths_outside_project(project_path: Path) -> list[str]:
                 if isinstance(package, dict) and isinstance(package.get("local"), str)
             )
 
-    outside: set[str] = set()
+    rendered_references: set[str] = set()
     for reference in references:
-        rendered = _resolve_env_var(reference) if "{{" in reference else reference
-        if not rendered or os.path.isabs(rendered):
+        if "{{" in reference or "{%" in reference:
+            try:
+                reference = _resolve_env_var(reference, env)
+            except (TemplateError, TypeError, ValueError) as error:
+                logger.info(
+                    "Cosmos cannot evaluate the dbt project path %s (%s), so it does not check whether it is outside "
+                    "the project directory.",
+                    reference,
+                    error,
+                )
+                continue
+        reference = reference.strip()
+        if reference and not os.path.isabs(reference):
+            rendered_references.add(reference)
+    return sorted(rendered_references)
+
+
+def find_paths_outside_project(project_path: Path, env: Mapping[str, Any] | None = None) -> list[str]:
+    """
+    Return the references of the dbt project that start above its root and so must exist next to its temporary copy.
+
+    Cosmos runs dbt from a temporary copy of the project, made of symbolic links to the project's own files. A
+    reference such as ``models/../../shared`` keeps working in the copy, because the operating system follows the
+    ``models`` link into the real project before resolving ``..``. A reference that starts with ``..``, such as
+    ``../shared_models`` or ``../../packages/my_utils``, starts from the copy's own directory instead, so Cosmos has to
+    provide its first component next to the copy (see :func:`create_symlinks_for_paths_outside_project`).
+
+    :param project_path: The dbt project root directory.
+    :param env: The environment dbt will run with, when it is not the process environment.
+    :returns: Those references, as returned by :func:`find_relative_path_references`.
+    """
+    outside = []
+    for reference in find_relative_path_references(project_path, env):
+        depth = _parent_depth(reference)
+        if depth == 0:
             continue
-        normalised = os.path.normpath(rendered)
-        if _parent_depth(normalised) == 0:
-            continue
-        if len(Path(normalised).parts) == _parent_depth(normalised):
+        if depth == len(Path(reference).parts):
             # A bare ``..`` (or ``../..``) is an ancestor of the project itself, which the copy cannot reproduce.
             logger.warning(
                 "Cosmos cannot include %s in the temporary dbt project copy: it is a parent of the project.", reference
             )
             continue
-        outside.add(normalised)
-
-    return sorted(
-        reference
-        for reference in outside
-        if not any(
-            other != reference and Path(reference).parts[: len(Path(other).parts)] == Path(other).parts
-            for other in outside
-        )
-    )
+        outside.append(reference)
+    return outside
 
 
 def compute_parent_depth(paths_outside_project: list[str]) -> int:
     """
-    Return how many levels above the project root the deepest of ``paths_outside_project`` reaches.
+    Return how many levels above the project root the deepest of ``paths_outside_project`` starts.
 
-    ``../shared`` reaches one level and ``../../dbt_utils`` reaches two. The entries are the relative references that
-    :func:`find_paths_outside_project` returns, so the depth comes from how each path is written, not from where it
-    points on disk: a symbolic link anywhere along the way does not change it.
+    ``../shared`` starts one level up and ``../../dbt_utils`` two. The depth comes from how each reference is written,
+    as dbt resolves it from the project directory, so symbolic links on disk do not change it.
     """
     return max((_parent_depth(path) for path in paths_outside_project), default=0)
 
@@ -340,33 +365,40 @@ def create_symlinks_for_paths_outside_project(
     project_path: Path, clone_dir: Path, paths_outside_project: list[str]
 ) -> None:
     """
-    Make each of ``paths_outside_project`` available in the project clone, at the same position relative to the
-    clone's root as it has relative to the project root, so the references in the project files keep resolving.
+    Make the references in ``paths_outside_project`` resolve from the project clone as they do from the project.
+
+    For each reference, Cosmos links only its first component after the leading ``..`` components: for
+    ``../shared/subdir/../models`` that is ``../shared``. The link is created at that position relative to
+    ``clone_dir`` and points at ``project_path`` joined with the same components, such as
+    ``/dags/dbt/my_project/../shared``, without resolving anything first. From there on, the operating system resolves
+    the rest of the reference inside the real directory, so ``..`` components and symbolic links behave exactly as
+    when dbt runs in the project directory, also when the project directory is itself a symbolic link.
 
     ``clone_dir`` must already be nested deeply enough (see :func:`prepare_dbt_project_clone_dir`) that every link
-    created here lives inside the temporary directory. Symbolic links are used, like :func:`create_symlinks`, so the
-    user's directories are never copied and read-only sources work.
-
-    Each link points at ``project_path`` joined with the reference as written (for example
-    ``/dags/dbt/my_project/../shared``), without resolving symbolic links first. The operating system then resolves
-    the ``..`` exactly as it does when dbt runs in the project directory itself, also when the project directory is a
-    symbolic link.
+    created here lives inside the temporary directory. Nothing is copied, so read-only sources work.
 
     :param project_path: The dbt project root the clone is built from.
     :param clone_dir: The directory the project was cloned into, which is the clone's project root.
     :param paths_outside_project: References returned by :func:`find_paths_outside_project`.
     """
     clone_dir = Path(clone_dir)
-    for reference in paths_outside_project:
-        source = Path(os.path.join(Path(project_path).absolute(), reference))
+    project_path = Path(project_path).absolute()
+    entries = sorted(
+        {
+            os.path.join(*([os.pardir] * _parent_depth(reference)), Path(reference).parts[_parent_depth(reference)])
+            for reference in paths_outside_project
+        }
+    )
+    for entry in entries:
+        source = Path(os.path.join(project_path, entry))
         if not source.exists():
             logger.warning("Skipping %s, referenced by the dbt project, because it does not exist.", source)
             continue
 
-        destination = Path(os.path.normpath(clone_dir / reference))
+        destination = Path(os.path.normpath(clone_dir / entry))
         if destination.exists() or destination.is_symlink():
             if os.path.realpath(destination) == os.path.realpath(source):
-                # Already available in the clone, for example through a link created for another reference.
+                # Already available in the clone, for example after a repeated call.
                 continue
             logger.warning(
                 "Skipping %s, referenced by the dbt project, because %s already exists in the temporary project copy.",

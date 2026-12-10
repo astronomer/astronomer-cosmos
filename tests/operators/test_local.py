@@ -4598,3 +4598,46 @@ def test_clone_project_without_paths_outside_project_returns_tmp_dir(tmp_path):
     )
 
     assert operator._clone_project(tmp_dir) == tmp_dir
+
+
+@pytest.mark.parametrize(
+    "invocation_mode, expected_env",
+    [(InvocationMode.SUBPROCESS, {"SHARED_DIR": "team_b"}), (InvocationMode.DBT_RUNNER, None)],
+)
+@patch("cosmos.operators.local.DbtLocalBaseOperator._clone_project", side_effect=RuntimeError("stop after cloning"))
+def test_run_command_finds_paths_outside_project_with_the_env_dbt_sees(
+    mock_clone_project, invocation_mode, expected_env
+):
+    """A dbt subprocess only sees ``env``; dbtRunner sees the process environment updated with ``env``."""
+    operator = ConcreteDbtLocalBaseOperator(
+        profile_config=profile_config,
+        task_id="my-task",
+        project_dir="my/dir",
+        install_deps=False,
+        invocation_mode=invocation_mode,
+    )
+
+    with pytest.raises(RuntimeError, match="stop after cloning"):
+        operator.run_command(cmd=["dbt", "cmd"], env={"SHARED_DIR": "team_b"}, context={"run_id": "id"})
+
+    assert mock_clone_project.call_args.kwargs["env"] == expected_env
+
+
+def test_clone_project_renders_paths_with_given_env(tmp_path, monkeypatch):
+    monkeypatch.setenv("SHARED_DIR", "team_a")
+    root = tmp_path / "dags"
+    (root / "team_a").mkdir(parents=True)
+    (root / "team_b").mkdir()
+    project_path = root / "my_project"
+    project_path.mkdir()
+    (project_path / "dbt_project.yml").write_text("model-paths: [\"../{{ env_var('SHARED_DIR', 'team_b') }}\"]\n")
+    tmp_dir = tmp_path / "tmp"
+    tmp_dir.mkdir()
+    operator = DbtRunLocalOperator(
+        task_id="test", project_dir=project_path, install_deps=False, profile_config=profile_config
+    )
+
+    clone_dir = operator._clone_project(tmp_dir, env={})
+
+    assert (clone_dir.parent / "team_b").is_symlink()
+    assert not (clone_dir.parent / "team_a").exists()

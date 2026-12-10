@@ -239,6 +239,9 @@ When the ``dbt build`` command run by ``DbtProducerWatcherOperator`` fails, it w
 The individual watcher tasks that subclass ``DbtConsumerWatcherSensor`` can retry the dbt command themselves, using the same behavior as ``ExecutionMode.LOCAL``.
 
 If a branch of the DAG fails, users can clear the status of a failed consumer task, including its downstream tasks, via the Airflow UI, and each of them will run in ``ExecutionMode.LOCAL``.
+The downstream tasks run in ``ExecutionMode.LOCAL`` even when they never had an attempt of their own and the task has no
+``retries``. When ``watcher_dbt_retry_queue`` is set, such a task fails its first attempt and builds the node on a retry, which
+the cluster policy moves to that queue. If the task has no ``retries``, it builds the node on its own queue instead.
 
 **Producer retry behavior**
 
@@ -286,7 +289,9 @@ and later, the per-node backup uses the Airflow task store instead of a Variable
   (without its consumers) while they are still running, it runs its first attempt, a full ``dbt build``, and the
   two can build the same model at the same time. Clear the producer together with its consumers, as the Airflow
   UI does by default.
-- During the retry of the sensor tasks, they will effectively run the corresponding dbt commands.
+- During the retry of the sensor tasks, they will effectively run the corresponding dbt commands. A sensor whose node
+  dbt skipped for an upstream failure runs it on its first attempt instead, for example a downstream task cleared
+  together with its failed upstream.
 
 The overall retry behavior will be further improved once `#1978 <https://github.com/astronomer/astronomer-cosmos/issues/1978>`_ is implemented.
 
@@ -436,6 +441,7 @@ In watcher execution mode there are three different "types" of tasks that are ex
 - Producer tasks: execute a ``dbt build`` for the dbt project being rendered and orchestrated with watcher execution mode
 - Consumer tasks: (first try) lightweight sensors that wait for the producer task to complete
 - Consumer tasks: (retries) executes a dbt command for a specific node, **only when there is failure for that node**
+  (on the first attempt, when dbt skipped the node for an upstream failure)
 
 Producer tasks typically require a high-memory worker to execute the ``dbt build`` command. On their first attempt, the consumer sensors require minimal CPU and memory resources. However, if these tasks retry, they execute the dbt command for the node, which may require significantly more resources.
 

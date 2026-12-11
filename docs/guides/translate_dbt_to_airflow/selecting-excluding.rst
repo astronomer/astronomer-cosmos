@@ -60,6 +60,26 @@ The ``select`` and ``exclude`` parameters are lists, with values like the follow
 
     If you're using the ``custom`` parsing method, Cosmos does not currently read the ``dbt_project.yml`` file. You can still select/exclude models if you're selecting on metadata defined in the model code or ``.yml`` files in the models directory.
 
+Task ordering across excluded nodes
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+When the selection removes a node that sits between two rendered nodes, Cosmos still wires the
+two rendered nodes together, so the Airflow tasks keep the ordering that dbt enforces. For
+example, with ``raw_orders`` (seed) -> ``stg_orders`` -> ``orders`` and ``exclude=["tag:staging"]``,
+the ``orders`` task depends on the ``raw_orders`` seed task even though ``stg_orders`` is not
+rendered.
+
+The additional edges affect Airflow task ordering only; they do not change dbt lineage.
+Manifest and custom-parser loads can use the full graph they already have. With
+``LoadMode.DBT_LS``, a selected node that references a missing model, seed, or snapshot
+can trigger one unfiltered ``dbt ls`` to look for a rendered ancestor. This lookup can
+be needed even when it finds no edge to add. A valid cache hit still supplies the selected
+nodes, so the selected command is not rerun and the selected cache is not rewritten.
+
+A ``LoadMode.DBT_LS_FILE`` generated with selection filters cannot restore ordering through
+nodes missing from the file. Likewise, when a cache hit has no ``profile_config`` for a live
+lookup, Cosmos keeps the cached graph and warns that task dependencies may be incomplete.
+
 Examples:
 
 .. code-block:: python

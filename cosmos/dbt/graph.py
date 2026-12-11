@@ -62,10 +62,13 @@ from cosmos.dbt.parser.project import LegacyDbtProject
 from cosmos.dbt.project import (
     copy_dbt_packages,
     create_symlinks,
+    create_symlinks_for_paths_outside_project,
     environ,
+    find_paths_outside_project,
     get_dbt_packages_subpath,
     get_partial_parse_path,
     has_non_empty_dependencies_file,
+    prepare_dbt_project_clone_dir,
     remove_dags_folder_from_pythonpath,
 )
 from cosmos.dbt.selector import YamlSelectors, get_nodes_from_subset, select_node_ids, select_nodes
@@ -781,10 +784,13 @@ class DbtGraph:
         compressed_data = zlib.compress(dbt_ls_output.encode("utf-8"))
         encoded_data = base64.b64encode(compressed_data)
         dbt_ls_compressed = encoded_data.decode("utf-8")
-        cache_dict = {
-            "version": cache._calculate_dbt_ls_cache_current_version(
+        # ``env_var()`` in the project files is rendered with ``ProjectConfig.env_vars``, as when dbt ls ran.
+        with environ(self.env_vars):
+            cache_version = cache._calculate_dbt_ls_cache_current_version(
                 self.cache_key, self.project_path, self.dbt_ls_cache_key_args
-            ),
+            )
+        cache_dict = {
+            "version": cache_version,
             "dbt_ls_compressed": dbt_ls_compressed,
             "last_modified": datetime.datetime.now(datetime.UTC).isoformat(),
             **self.airflow_metadata,
@@ -939,9 +945,10 @@ class DbtGraph:
             cache_version = cache_dict.get("version")
             dbt_ls_cache = cache_dict.get("dbt_ls")
 
-            current_version = cache._calculate_dbt_ls_cache_current_version(
-                self.cache_key, project_path, self.dbt_ls_cache_key_args
-            )
+            with environ(self.env_vars):
+                current_version = cache._calculate_dbt_ls_cache_current_version(
+                    self.cache_key, project_path, self.dbt_ls_cache_key_args
+                )
 
             if dbt_ls_cache and not cache.was_project_modified(cache_version, current_version):
                 logger.info(
@@ -974,9 +981,14 @@ class DbtGraph:
         self._add_vars_arg(deps_command)
         run_command(deps_command, dbt_project_path, env, self.render_config.invocation_mode, self.log_dir)
 
-    def _copy_or_create_symbolic_links(self, source_dir_path: Path, dest_dir_path: Path) -> None:
+    def _copy_or_create_symbolic_links(self, source_dir_path: Path, dest_dir_path: Path) -> Path:
         """
         This method handles creating symbolic links and/or copying files from the original file to a destination folder.
+
+        It returns the directory dbt should treat as the project root. When the project references paths above its
+        root (in a ``*-paths`` list of ``dbt_project.yml`` or a ``local:`` package), the clone is nested inside
+        ``dest_dir_path`` and those paths are linked next to it, so the ``..`` references resolve inside the temporary
+        tree. Otherwise the returned directory is ``dest_dir_path`` itself.
 
         Create symbolic links related to:
         * overall dbt project
@@ -1023,12 +1035,19 @@ class DbtGraph:
         # D. Middle performance and up-to-date deps: Users run `dbt deps` outside of Cosmos and give pre-generated dbt packages. Cosmos runs dbt deps taking into account those user-generated files.
 
         with environ(self.env_vars):
-            create_symlinks(
-                source_dir_path, dest_dir_path, ignore_dbt_packages=should_not_create_dbt_deps_symbolic_link
-            )
+            paths_outside_project = find_paths_outside_project(source_dir_path)
+            clone_dir = prepare_dbt_project_clone_dir(dest_dir_path, paths_outside_project)
+
+            create_symlinks(source_dir_path, clone_dir, ignore_dbt_packages=should_not_create_dbt_deps_symbolic_link)
 
             if self.project.copy_dbt_packages:
-                copy_dbt_packages(source_dir_path, dest_dir_path)
+                copy_dbt_packages(source_dir_path, clone_dir)
+
+            if paths_outside_project:
+                logger.info("Including paths outside the dbt project in temporary folder: %s", paths_outside_project)
+                create_symlinks_for_paths_outside_project(source_dir_path, clone_dir, paths_outside_project)
+
+        return clone_dir
 
     def load_via_dbt_ls_without_cache(self) -> None:
         """
@@ -1053,7 +1072,10 @@ class DbtGraph:
             logger.debug("Content of the dbt project dir %s: `%s`", project_path, os.listdir(project_path))
             tmpdir_path = Path(tmpdir)
 
-            self._copy_or_create_symbolic_links(project_path, tmpdir_path)
+            # ``_copy_or_create_symbolic_links`` may nest the clone inside the temporary directory so that paths
+            # referenced above the project root resolve inside the temporary tree; from here on ``tmpdir_path``
+            # refers to the effective dbt project root (the temporary directory itself when there are none).
+            tmpdir_path = self._copy_or_create_symbolic_links(project_path, tmpdir_path)
 
             latest_partial_parse = None
             if self.project.partial_parse:
@@ -1078,7 +1100,7 @@ class DbtGraph:
 
                 self.local_flags = [
                     "--project-dir",
-                    str(tmpdir),
+                    str(tmpdir_path),
                     "--profiles-dir",
                     str(profile_path.parent),
                     "--profile",

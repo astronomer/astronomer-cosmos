@@ -4356,6 +4356,8 @@ def test_run_command_diagnoses_a_failed_dbt_command_inside_the_project_directory
     tmp_path,
 ):
     mock_tmp_dir.return_value.__enter__.return_value = str(tmp_path)
+    # ``_clone_project`` returns the effective project root (the temp dir itself for this project).
+    mock_clone_project.return_value = tmp_path
     mock_ensure_profile.return_value.__enter__.return_value = (tmp_path / "profiles.yml", {})
     mock_invoke_dbt.return_value = _failed_subprocess_result()
     operator = ConcreteDbtLocalBaseOperator(
@@ -4558,3 +4560,84 @@ def test_mapped_task_renders_templated_conn_id():
     mapped_operator.render_template_fields(context)
 
     assert context["task"].profile_config.profile_mapping.conn_id == "rendered_conn"
+
+
+def _make_project_with_shared_models(root: Path) -> Path:
+    """Create ``root/projects/my_project`` whose ``model-paths`` include ``../../shared_models``."""
+    (root / "shared_models").mkdir(parents=True)
+    (root / "shared_models" / "shared.sql").write_text("select 1")
+    project_path = root / "projects" / "my_project"
+    (project_path / "models").mkdir(parents=True)
+    (project_path / "dbt_project.yml").write_text('name: my_project\nmodel-paths: ["models", "../../shared_models"]\n')
+    return project_path
+
+
+def test_clone_project_includes_paths_outside_project(tmp_path):
+    project_path = _make_project_with_shared_models(tmp_path / "dags")
+    tmp_dir = tmp_path / "tmp"
+    tmp_dir.mkdir()
+    operator = DbtRunLocalOperator(
+        task_id="test", project_dir=project_path, install_deps=False, profile_config=profile_config
+    )
+
+    clone_dir = operator._clone_project(tmp_dir)
+
+    assert clone_dir.parent.parent == tmp_dir
+    assert (clone_dir / "dbt_project.yml").is_symlink()
+    assert (clone_dir / "../../shared_models/shared.sql").read_text() == "select 1"
+
+
+def test_clone_project_without_paths_outside_project_returns_tmp_dir(tmp_path):
+    project_path = tmp_path / "project"
+    (project_path / "models").mkdir(parents=True)
+    (project_path / "dbt_project.yml").write_text("name: project\n")
+    tmp_dir = tmp_path / "tmp"
+    tmp_dir.mkdir()
+    operator = DbtRunLocalOperator(
+        task_id="test", project_dir=project_path, install_deps=False, profile_config=profile_config
+    )
+
+    assert operator._clone_project(tmp_dir) == tmp_dir
+
+
+@pytest.mark.parametrize(
+    "invocation_mode, expected_env",
+    [(InvocationMode.SUBPROCESS, {"SHARED_DIR": "team_b"}), (InvocationMode.DBT_RUNNER, None)],
+)
+@patch("cosmos.operators.local.DbtLocalBaseOperator._clone_project", side_effect=RuntimeError("stop after cloning"))
+def test_run_command_finds_paths_outside_project_with_the_env_dbt_sees(
+    mock_clone_project, invocation_mode, expected_env
+):
+    """A dbt subprocess only sees ``env``; dbtRunner sees the process environment updated with ``env``."""
+    operator = ConcreteDbtLocalBaseOperator(
+        profile_config=profile_config,
+        task_id="my-task",
+        project_dir="my/dir",
+        install_deps=False,
+        invocation_mode=invocation_mode,
+    )
+
+    with pytest.raises(RuntimeError, match="stop after cloning"):
+        operator.run_command(cmd=["dbt", "cmd"], env={"SHARED_DIR": "team_b"}, context={"run_id": "id"})
+
+    assert mock_clone_project.call_args.kwargs["env"] == expected_env
+
+
+def test_clone_project_renders_paths_with_given_env(tmp_path, monkeypatch):
+    monkeypatch.setenv("SHARED_DIR", "team_a")
+    root = tmp_path / "dags"
+    (root / "team_a").mkdir(parents=True)
+    (root / "team_b").mkdir()
+    project_path = root / "my_project"
+    project_path.mkdir()
+    (project_path / "dbt_project.yml").write_text("model-paths: [\"../{{ env_var('SHARED_DIR', 'team_b') }}\"]\n")
+    tmp_dir = tmp_path / "tmp"
+    tmp_dir.mkdir()
+    operator = DbtRunLocalOperator(
+        task_id="test", project_dir=project_path, install_deps=False, profile_config=profile_config
+    )
+
+    clone_dir = operator._clone_project(tmp_dir, env={})
+
+    assert (clone_dir.parent / "team_b").is_symlink()
+    assert not (clone_dir.parent / "team_a").exists()

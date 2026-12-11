@@ -16,6 +16,7 @@ Behaviour Changes
 Features
 
 * Accept a Jinja template as the profile mapping ``conn_id``, rendered when each task runs, so the connection can come from a DAG param or ``dag_run.conf``. Supported with ``ExecutionMode.LOCAL``, ``VIRTUALENV`` and ``WATCHER``, and with ``AIRFLOW_ASYNC`` on BigQuery, by @tatiana in #3198
+* Cosmos now detects paths that a dbt project references above its own directory, in the ``*-paths`` lists of ``dbt_project.yml`` and in ``local:`` packages, and makes them available in the temporary project copy it runs dbt from. Previously, references such as ``model-paths: ["models", "../shared_models"]`` or ``- local: ../../shared_package`` failed with ``LoadMode.DBT_LS`` and at task execution. Changes to those paths also refresh the ``dbt ls`` cache. Applies to ``LoadMode.DBT_LS`` and to ``ExecutionMode.LOCAL``, ``VIRTUALENV``, ``WATCHER`` and ``AIRFLOW_ASYNC``. Closes #1357. See #2888.
 
 Bug Fixes
 

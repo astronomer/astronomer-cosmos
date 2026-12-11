@@ -11,6 +11,8 @@ variables that should be used for rendering and execution. It takes the followin
   location can differ between DAG parsing and task execution, so a hardcoded absolute path may not exist on the
   worker. Derive the path from your DAG file instead, e.g.
   ``(Path(__file__).parent / "dbt/my_dbt_project").absolute().as_posix()``. See :doc:`/getting_started/astro`.
+  If the project references paths outside this directory, for example ``model-paths: ["../shared"]`` or a
+  ``local:`` package, Cosmos makes them available automatically. See :ref:`paths-outside-project`.
 - ``models_relative_paths``: (new in v1.16) The path(s) to your models directories, relative to the ``dbt_project_path``. Accepts a
   single path or a list of paths, mirroring dbt's own support for multiple ``model-paths``. This defaults to ``["models"]``.
   Replaces ``models_relative_path``, deprecated since v1.16 and will be removed in Cosmos 2.0. The relative paths are

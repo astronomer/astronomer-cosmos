@@ -12,6 +12,7 @@ if version.parse(airflow_version).major >= _AIRFLOW3_MAJOR_VERSION:
 
 import errno
 import logging
+import os
 import shutil
 import tempfile
 import time
@@ -27,10 +28,12 @@ from airflow.utils.task_group import TaskGroup
 
 from cosmos.cache import (
     VAR_KEY_SEED_CHECKSUM_PREFIX,
+    _calculate_dbt_ls_cache_current_version,
     _calculate_yaml_selectors_cache_current_version,
     _configure_remote_cache_dir,
     _copy_partial_parse_to_project,
     _create_cache_identifier,
+    _create_dbt_project_version_hash,
     _create_seed_checksum_key,
     _get_latest_cached_package_lockfile,
     _get_latest_partial_parse,
@@ -55,6 +58,7 @@ from cosmos.constants import (
 )
 from cosmos.dbt.project import get_partial_parse_path
 from cosmos.settings import dbt_profile_cache_dir_name
+from cosmos.versioning import _create_folder_version_hash
 
 START_DATE = datetime(2024, 4, 16)
 example_dag = DAG("dag", start_date=START_DATE)
@@ -656,3 +660,57 @@ def test_store_cache_seed_checksum_swallows_backend_errors(mock_variable, caplog
     caplog.set_level(logging.WARNING)
     store_cache_seed_checksum("my_dag", "seed.pkg.my_seed", "new-checksum")  # must not raise
     assert "Failed to persist seed checksum" in caplog.text
+
+
+def _make_project_with_shared_models(root: Path) -> Path:
+    (root / "shared_models").mkdir(parents=True)
+    (root / "shared_models" / "shared.sql").write_text("select 1")
+    project_path = root / "my_project"
+    (project_path / "models").mkdir(parents=True)
+    (project_path / "dbt_project.yml").write_text('model-paths: ["models", "../shared_models"]\n')
+    return project_path
+
+
+def test_create_dbt_project_version_hash_without_paths_outside_project(tmp_path):
+    """Projects without references above their root keep the folder hash, so existing caches stay valid."""
+    (tmp_path / "dbt_project.yml").write_text('model-paths: ["models"]\n')
+    assert _create_dbt_project_version_hash(tmp_path) == _create_folder_version_hash(tmp_path)
+
+
+def test_create_dbt_project_version_hash_changes_with_paths_outside_project(tmp_path):
+    project_path = _make_project_with_shared_models(tmp_path)
+    before = _create_dbt_project_version_hash(project_path)
+
+    (tmp_path / "shared_models" / "shared.sql").write_text("select 2")
+
+    assert _create_dbt_project_version_hash(project_path) != before
+
+
+def test_calculate_dbt_ls_cache_current_version_changes_with_paths_outside_project(tmp_path):
+    project_path = _make_project_with_shared_models(tmp_path)
+    before = _calculate_dbt_ls_cache_current_version("cache_id", project_path, ["--select", "tag:x"])
+
+    (tmp_path / "shared_models" / "new_model.sql").write_text("select 1")
+
+    assert _calculate_dbt_ls_cache_current_version("cache_id", project_path, ["--select", "tag:x"]) != before
+
+
+def test_create_dbt_project_version_hash_follows_references_as_dbt_resolves_them(tmp_path):
+    """A reference through a symlinked project folder (``models/../../shared``) is hashed where it really points."""
+    (tmp_path / "real" / "models").mkdir(parents=True)
+    (tmp_path / "shared").mkdir()
+    (tmp_path / "shared" / "shared.sql").write_text("select 1")
+    project_path = tmp_path / "project"
+    project_path.mkdir()
+    os.symlink(tmp_path / "real" / "models", project_path / "models")
+    (project_path / "dbt_project.yml").write_text('model-paths: ["models/../../shared"]\n')
+    before = _create_dbt_project_version_hash(project_path)
+
+    (tmp_path / "shared" / "shared.sql").write_text("select 2")
+
+    assert _create_dbt_project_version_hash(project_path) != before
+
+
+def test_create_dbt_project_version_hash_ignores_references_it_cannot_render(tmp_path):
+    (tmp_path / "dbt_project.yml").write_text("model-paths: [\"{{ var('model_dir', 'models') }}\"]\n")
+    assert _create_dbt_project_version_hash(tmp_path) == _create_folder_version_hash(tmp_path)

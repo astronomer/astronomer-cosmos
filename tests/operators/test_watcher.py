@@ -4628,3 +4628,25 @@ def test_consumer_logs_started_model_when_producer_is_killed(caplog):
 
     assert "[STARTED] Start: 09:26:17, Finish: N/A" in caplog.text
     assert "Search the log of task 'dbt_producer_watcher' for 'model.pkg.my_model'" in caplog.text
+
+
+def _make_project_with_shared_models(root: Path) -> Path:
+    """Create ``root/projects/my_project`` whose ``model-paths`` include ``../../shared_models``."""
+    (root / "shared_models").mkdir(parents=True)
+    (root / "shared_models" / "shared.sql").write_text("select 1")
+    project_path = root / "projects" / "my_project"
+    (project_path / "models").mkdir(parents=True)
+    (project_path / "dbt_project.yml").write_text('name: my_project\nmodel-paths: ["models", "../../shared_models"]\n')
+    return project_path
+
+
+def test_dbt_producer_watcher_operator_clone_includes_paths_outside_project(tmp_path):
+    """The producer reuses the local ``_clone_project``, so paths above the project root are available to it too."""
+    project_path = _make_project_with_shared_models(tmp_path / "dags")
+    tmp_dir = tmp_path / "tmp"
+    tmp_dir.mkdir()
+    operator = DbtProducerWatcherOperator(task_id="producer", project_dir=str(project_path), profile_config=None)
+
+    clone_dir = operator._clone_project(tmp_dir)
+
+    assert (clone_dir / "../../shared_models/shared.sql").read_text() == "select 1"

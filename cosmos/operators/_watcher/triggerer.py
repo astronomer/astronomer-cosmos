@@ -141,6 +141,8 @@ class WatcherTrigger(BaseTrigger):
             return None
         self._outlet_uris = xcom_val.get("outlet_uris", [])
         self._upstream_failure_skip = bool(xcom_val.get("upstream_failure_skip"))
+        warning = xcom_val.get("warning")
+        self._source_warning = warning if isinstance(warning, dict) else None
         return xcom_val.get("status")
 
     async def _parse_dbt_node_status_and_compiled_sql(self) -> tuple[str | None, str | None]:
@@ -239,6 +241,9 @@ class WatcherTrigger(BaseTrigger):
             event_data["outlet_uris"] = outlet_uris
         if self._test_result_summary:
             event_data["test_result_summary"] = self._test_result_summary.to_dict()
+        source_warning = getattr(self, "_source_warning", None)
+        if source_warning:
+            event_data["warning"] = source_warning
         return event_data
 
     def _build_node_failed_event(self, compiled_sql: str | None) -> dict[str, Any]:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -28,6 +29,7 @@ from cosmos.operators._watcher.aggregation import (
     ResultsTestsPerModel,
     TestResultSummary,
     TestsPerModel,
+    TestWarningsPerModel,
     get_tests_status_xcom_key,
     push_test_result_or_aggregate,
 )
@@ -50,6 +52,7 @@ from cosmos.operators._watcher.state import (
     is_dbt_upstream_failure_skip_event,
     is_producer_task_still_running,
     is_producer_task_terminated,
+    normalize_dbt_node_status,
     safe_xcom_push,
     xcom_set_lock,
 )
@@ -378,6 +381,55 @@ def _node_status_xcom_value(
     return status_value
 
 
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def _clean_log_text(value: Any) -> str:
+    if not isinstance(value, str):
+        return ""
+    return _ANSI_ESCAPE_RE.sub("", value).strip()
+
+
+def _test_warning_from_log(log_line: dict[str, Any]) -> tuple[str, str, bool] | None:
+    """Return ``(test_name, message, from_run_result)`` for a test whose status is ``warn``.
+
+    dbt 1.8–1.12 ``NodeFinished`` is debug-level. dbtRunner callbacks still receive it, and its
+    ``data.run_result.message`` is the result text (``Got 1 result, configured to warn if != 0``).
+    Subprocess and Kubernetes producers only see stdout, where that event is absent and
+    ``LogTestResult`` (warn level) carries the progress line in ``info.msg``. dbt 2 reports the
+    status as ``Warn``. ``NodeFinished`` without a ``run_result`` message is ignored so it does
+    not replace the progress line with ``Finished running node ...``.
+    """
+    data = log_line.get("data")
+    if not isinstance(data, dict):
+        return None
+    node_info = data.get("node_info")
+    if not isinstance(node_info, dict) or node_info.get("resource_type") not in (None, "test"):
+        return None
+
+    status = normalize_dbt_node_status(node_info.get("node_status"))
+    if status != "warn":
+        status = normalize_dbt_node_status(data.get("status"))
+    if status != "warn":
+        return None
+
+    raw_name = node_info.get("node_name") or data.get("name") or ""
+    name = raw_name if isinstance(raw_name, str) else ""
+
+    run_result = data.get("run_result")
+    run_message = _clean_log_text(run_result.get("message")) if isinstance(run_result, dict) else ""
+    if run_message:
+        return name, run_message, True
+
+    info = log_line.get("info")
+    if isinstance(info, dict) and info.get("name") == "NodeFinished":
+        return None
+    message = _clean_log_text(info.get("msg")) if isinstance(info, dict) else ""
+    if not name and not message:
+        return None
+    return name, message, False
+
+
 def _surface_non_json_stdout(line: str) -> None:
     """Forward non-JSON stdout (e.g. Snowflake connector's "Going to open: <URL>" prompt
     during externalbrowser auth) to the task log instead of silently dropping it.
@@ -392,6 +444,7 @@ def store_dbt_resource_status_from_log(
     *,
     tests_per_model: TestsPerModel | None = None,
     test_results_per_model: ResultsTestsPerModel | None = None,
+    test_warnings_per_model: TestWarningsPerModel | None = None,
     model_outlet_uris: dict[str, list[str]] | None = None,
     dataset_namespace: str | None = None,
     should_generate_model_uris: bool = True,
@@ -414,6 +467,8 @@ def store_dbt_resource_status_from_log(
         Keyed by model unique_id; values are dicts mapping each test's unique_id to its
         status (e.g. ``{"test.pkg.not_null_orders_id": "pass"}``), so a replayed log line
         for the same test is idempotent. Mutated in place by this function.
+    :param test_warnings_per_model: Mutable accumulator of warning text for tests whose status is
+        ``warn``. Folded into the aggregated test XCom. Mutated in place.
     :param model_outlet_uris: Mutable dict mapping unique_id to outlet URIs.
         Populated lazily from the manifest on first terminal status detection.
     :param dataset_namespace: The OL-compatible dataset namespace for URI construction.
@@ -470,7 +525,13 @@ def store_dbt_resource_status_from_log(
             if dbt_node_resource_type == "test" and tests_per_model and test_results_per_model is not None:
                 logger.debug("Test '%s' finished with status '%s'", unique_id, reported_dbt_node_status)
                 push_test_result_or_aggregate(
-                    unique_id, reported_dbt_node_status, tests_per_model, test_results_per_model, context["ti"]
+                    unique_id,
+                    reported_dbt_node_status,
+                    tests_per_model,
+                    test_results_per_model,
+                    context["ti"],
+                    warning=_test_warning_from_log(log_line),
+                    test_warnings_per_model=test_warnings_per_model,
                 )
             else:
                 # Lazily populate per-model outlet URIs from the manifest, but only when the
@@ -531,6 +592,10 @@ class BaseConsumerSensor(BaseSensorOperator):
         # We pop extra_context before super().__init__ because BaseSensorOperator does not accept it and
         # would raise on unknown kwargs; we assign after so subclasses and user customisations can use it
         # at runtime (e.g. in execute, poke, or callbacks).
+        # Pop before super(): KubernetesPodOperator rejects this kwarg, and DbtLocalBaseOperator
+        # drops it. DbtSourceLocalOperator would then set the attribute to None because the kwarg
+        # is gone, so restore the caller's callback afterwards.
+        on_warning_callback = kwargs.pop("on_warning_callback", None)
         extra_context = kwargs.pop("extra_context") if "extra_context" in kwargs else {}
         super().__init__(
             poke_interval=poke_interval,
@@ -540,12 +605,15 @@ class BaseConsumerSensor(BaseSensorOperator):
             **kwargs,
         )
         self.extra_context = extra_context
+        if on_warning_callback is not None or not hasattr(self, "on_warning_callback"):
+            self.on_warning_callback = on_warning_callback
 
         self.project_dir = project_dir
         self.producer_task_id = producer_task_id
         self.deferrable = deferrable
         self.model_unique_id = extra_context.get("dbt_node_config", {}).get("unique_id")
         self._test_result_summary: TestResultSummary | None = None
+        self._source_warning: dict[str, Any] | None = None
 
     @property
     def is_test_sensor(self) -> bool:
@@ -744,7 +812,8 @@ class BaseConsumerSensor(BaseSensorOperator):
 
         test_result_summary = event.get("test_result_summary")
         if self.is_test_sensor and test_result_summary:
-            self._log_test_result_summary(TestResultSummary.from_dict(test_result_summary))
+            self._test_result_summary = TestResultSummary.from_dict(test_result_summary)
+            self._log_test_result_summary(self._test_result_summary)
 
         if status == EventStatus.SKIPPED:
             raise AirflowSkipException(
@@ -766,6 +835,9 @@ class BaseConsumerSensor(BaseSensorOperator):
                 self._override_rtif(context)
 
         if status != EventStatus.FAILED:
+            # A warning must not fail the task. Invoke only on success: a failed test run raises
+            # before local mode would call the callback, and a mix of warn and fail is a failure.
+            self._invoke_on_warning_callback(context, event)
             return
 
         if reason == WatcherEventReason.NODE_FAILED:
@@ -865,6 +937,8 @@ class BaseConsumerSensor(BaseSensorOperator):
             return None
         self._outlet_uris = xcom_val.get("outlet_uris", [])
         self._upstream_failure_skip = bool(xcom_val.get("upstream_failure_skip"))
+        warning = xcom_val.get("warning")
+        self._source_warning = warning if isinstance(warning, dict) else None
         return xcom_val.get("status")
 
     def _cache_compiled_sql(self, ti: Any, context: Context) -> None:
@@ -1025,8 +1099,51 @@ class BaseConsumerSensor(BaseSensorOperator):
         if self.is_test_sensor and self._test_result_summary:
             self._log_test_result_summary(self._test_result_summary)
         if is_dbt_node_status_success(status):
+            self._invoke_on_warning_callback(context)
             return True
         raise AirflowException(f"{self._resource_label} '{self.model_unique_id}' finished with status '{status}'")
+
+    def _warning_names_and_results(self, event: dict[str, Any] | None = None) -> tuple[list[str], list[str]]:
+        """``test_names`` and ``test_results`` for ``on_warning_callback``, or two empty lists."""
+        if self.is_test_sensor:
+            summary = self._test_result_summary
+            if summary is not None and summary.warned_tests:
+                return list(summary.warned_tests), list(summary.warned_results)
+            return [], []
+
+        warning = event.get("warning") if event is not None else None
+        if not isinstance(warning, dict):
+            warning = self._source_warning
+        if not isinstance(warning, dict):
+            return [], []
+        names = warning.get("test_names") or []
+        results = warning.get("test_results") or []
+        if not isinstance(names, list) or not isinstance(results, list):
+            return [], []
+        return [str(name) for name in names], [str(result) for result in results]
+
+    def _invoke_on_warning_callback(self, context: Context, event: dict[str, Any] | None = None) -> None:
+        """Call ``on_warning_callback`` with the same enriched context local mode provides.
+
+        No-op when no callback was set or the node has no warnings. The task still succeeds:
+        a dbt warning is not a failure.
+        """
+        callback = getattr(self, "on_warning_callback", None)
+        if callback is None:
+            return
+        test_names, test_results = self._warning_names_and_results(event)
+        if not test_names:
+            return
+        warning_context = dict(context)
+        warning_context["test_names"] = test_names
+        warning_context["test_results"] = test_results
+        self.log.info(
+            "Invoking on_warning_callback with %s warning(s) for %s '%s'.",
+            len(test_names),
+            self._resource_label.lower(),
+            self.model_unique_id,
+        )
+        callback(warning_context)
 
 
 def create_producer_done_task(dag: DAG, task_group: TaskGroup, task_id: str) -> EmptyOperator:

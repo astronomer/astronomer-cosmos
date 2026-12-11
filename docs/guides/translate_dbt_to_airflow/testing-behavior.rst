@@ -89,7 +89,12 @@ Warning behavior
 
 .. note::
 
-    As of now, this feature is only available for the default execution mode ``local``, ``virtualenv`` and ``kubernetes``
+    ``on_warning_callback`` is supported for ``local``, ``virtualenv``, ``kubernetes`` and ``gcp_gke``,
+    and for the watcher modes ``watcher``, ``watcher_kubernetes`` and ``watcher_gcp_gke``. In watcher
+    mode the consumer task still succeeds when dbt reports a warning, and invokes the callback with
+    ``test_names`` and ``test_results``. That covers ``TestBehavior.AFTER_EACH`` test warnings and
+    source freshness warnings. ``TestBehavior.BUILD`` has no watcher consumer, so those warnings are
+    not reported. See :ref:`watcher-execution-mode` for what the two lists contain in watcher mode.
 
 Cosmos enables you to receive warning notifications from tests and process them using a callback function.
 The ``on_warning_callback`` parameter adds two extra context variables to the callback function: ``test_names`` and ``test_results``.

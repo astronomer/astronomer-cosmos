@@ -578,8 +578,23 @@ were not run as individual tasks. Since ``TestBehavior.AFTER_EACH`` is the defau
 ``EmptyOperator`` tasks were injected as placeholders to ensure a seamless transition to the new mode.
 
 The ``TestBehavior.BUILD`` behavior is embedded in the producer ``DbtProducerWatcherOperator`` operator.
+Watcher mode has no build consumer, so ``on_warning_callback`` is not invoked for warnings from that
+build.
 
 The ``TestBehavior.NONE`` and ``TestBehavior.AFTER_ALL`` behave similarly to ``ExecutionMode.LOCAL``.
+``TestBehavior.AFTER_ALL`` renders one test task in the non-watcher mode (``local``, ``kubernetes`` or
+``gcp_gke``), which already honors ``on_warning_callback``.
+
+``on_warning_callback`` on an ``AFTER_EACH`` test task or a source freshness task runs when dbt reports
+a warning, and the task still succeeds. The callback receives the same ``test_names`` and
+``test_results`` context as in ``local`` mode. With ``InvocationMode.DBT_RUNNER`` (the default for
+``ExecutionMode.WATCHER``), a test warning's ``test_results`` entry is the dbt result message, for
+example ``Got 1 result, configured to warn if != 0``. Subprocess and Kubernetes producers read the
+warn-level line dbt prints when the test finishes, because the event that carries the result message
+is debug-level and is not on stdout. A source freshness warning uses the source name and
+``WARN freshness of <source>``, because ``sources.json`` has no message. ``dbt source freshness`` runs
+in the producer for ``ExecutionMode.WATCHER`` and in the source task itself for
+``ExecutionMode.WATCHER_KUBERNETES`` and ``ExecutionMode.WATCHER_GCP_GKE``.
 
 Apache Airflow® Datasets and Assets
 ++++++++++++++++++++++++++++++++++++

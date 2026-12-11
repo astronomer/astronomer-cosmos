@@ -336,7 +336,9 @@ def test_profile_config_validate_profiles_yml():
 
 @patch("cosmos.config.is_profile_cache_enabled", return_value=False)
 @patch("cosmos.profiles.athena.access_key.AthenaAccessKeyProfileMapping.env_vars", new_callable=PropertyMock)
-@patch("cosmos.profiles.athena.access_key.AthenaAccessKeyProfileMapping.get_profile_file_contents")
+@patch(
+    "cosmos.profiles.athena.access_key.AthenaAccessKeyProfileMapping.get_profile_file_contents", return_value="test: {}"
+)
 @patch("cosmos.config.Path")
 def test_profile_config_ensure_profile_without_caching_calls_get_profile_file_content_before_env_vars(
     mock_path, mock_get_profile_file_contents, mock_env_vars, mock_cache
@@ -365,7 +367,9 @@ def test_profile_config_ensure_profile_without_caching_calls_get_profile_file_co
 @patch("cosmos.config.get_cached_profile", return_value=None)
 @patch("cosmos.config.is_profile_cache_enabled", return_value=True)
 @patch("cosmos.profiles.athena.access_key.AthenaAccessKeyProfileMapping.env_vars", new_callable=PropertyMock)
-@patch("cosmos.profiles.athena.access_key.AthenaAccessKeyProfileMapping.get_profile_file_contents")
+@patch(
+    "cosmos.profiles.athena.access_key.AthenaAccessKeyProfileMapping.get_profile_file_contents", return_value="test: {}"
+)
 @patch("cosmos.config.Path")
 def test_profile_config_ensure_profile_with_caching_calls_get_profile_file_content_before_env_vars(
     mock_path,
@@ -393,6 +397,138 @@ def test_profile_config_ensure_profile_with_caching_calls_get_profile_file_conte
             call.env_vars,
         ]
         mock_manager.assert_has_calls(expected_calls, any_order=False)
+
+
+@pytest.mark.parametrize(
+    "secret_fields",
+    [["password"], ["password", "phantom_token"]],
+)
+@patch("cosmos.config.create_cache_profile")
+@patch("cosmos.config.get_cached_profile", return_value=None)
+@patch("cosmos.config.is_profile_cache_enabled", return_value=True)
+@patch("cosmos.config.logger")
+def test_profile_config_logs_redacted_contents_on_cache_miss(
+    mock_logger,
+    mock_cache_enabled,
+    mock_get_cached_profile,
+    mock_create_cache_profile,
+    secret_fields,
+):
+    """On a cache miss, _get_profile_path logs env_var references while masking literal secrets without adding phantom keys."""
+    conn = Mock()
+    conn.conn_type = "postgres"
+    conn.host = "localhost"
+    conn.login = "myuser"
+    conn.password = "supersecret"
+    conn.port = 5432
+    conn.schema = "mydb"
+    conn.extra_dejson = {}
+
+    with patch("cosmos.profiles.base.BaseProfileMapping.conn", new_callable=PropertyMock, return_value=conn):
+        profile_mapping = PostgresUserPasswordProfileMapping(
+            conn_id="test",
+            profile_args={"sslpassword": "SSLPW", "token": "TOK"},
+        )
+        profile_mapping.secret_fields = secret_fields
+        profile_config = ProfileConfig(
+            profile_name="test", target_name="cosmos_target", profile_mapping=profile_mapping
+        )
+
+        mock_create_cache_profile.return_value = Path("/tmp/cosmos/profile/abc/profiles.yml")
+
+        profile_config._get_profile_path(use_mock_values=False)
+
+    log_call_args = " ".join(str(a) for a in mock_logger.info.call_args_list)
+    assert "Profile not found in cache" in log_call_args
+    assert "env_var(" in log_call_args
+    assert "***" in log_call_args
+    assert "SSLPW" not in log_call_args
+    assert "TOK" not in log_call_args
+    assert "phantom_token" not in log_call_args
+
+
+@pytest.mark.parametrize(
+    ("raw_profile", "expected_snippet", "forbidden_snippet"),
+    [
+        (
+            "test:\n  outputs:\n    cosmos_target:\n      password: supersecret\n      user: myuser\n",
+            "***",
+            "supersecret",
+        ),
+        (
+            "password: [unclosed",
+            "<profile contents not logged, could not be parsed for redaction>",
+            "[unclosed",
+        ),
+    ],
+)
+@patch("cosmos.config.create_cache_profile")
+@patch("cosmos.config.get_cached_profile", return_value=None)
+@patch("cosmos.config.is_profile_cache_enabled", return_value=True)
+@patch("cosmos.config.logger")
+def test_profile_config_logs_redacted_or_placeholder_literal_contents_on_cache_miss(
+    mock_logger,
+    mock_cache_enabled,
+    mock_get_cached_profile,
+    mock_create_cache_profile,
+    raw_profile,
+    expected_snippet,
+    forbidden_snippet,
+):
+    """On a cache miss, literal secrets are masked and unparsable YAML fails closed."""
+    profile_mapping = PostgresUserPasswordProfileMapping(conn_id="test", profile_args={})
+    profile_config = ProfileConfig(profile_name="test", target_name="cosmos_target", profile_mapping=profile_mapping)
+    mock_create_cache_profile.return_value = Path("/tmp/cosmos/profile/abc/profiles.yml")
+
+    with (
+        patch.object(profile_mapping, "version", return_value="fake-version"),
+        patch.object(profile_mapping, "get_profile_file_contents", return_value=raw_profile),
+    ):
+        profile_config._get_profile_path(use_mock_values=False)
+
+    log_call_args = " ".join(str(a) for a in mock_logger.info.call_args_list)
+    assert "Profile not found in cache" in log_call_args
+    assert expected_snippet in log_call_args
+    assert forbidden_snippet not in log_call_args
+
+
+@pytest.mark.parametrize("use_desired_path", [True, False])
+@patch("cosmos.config.is_profile_cache_enabled", return_value=False)
+@patch("cosmos.config.logger")
+def test_ensure_profile_without_caching_logs_redacted_contents(
+    mock_logger,
+    mock_cache_enabled,
+    tmp_path,
+    use_desired_path,
+):
+    """Non-cached ensure_profile paths redact literal secrets in INFO logs while writing rendered files intact."""
+    conn = Mock()
+    conn.conn_type = "postgres"
+    conn.host = "localhost"
+    conn.login = "myuser"
+    conn.password = "supersecret"
+    conn.port = 5432
+    conn.schema = "mydb"
+    conn.extra_dejson = {}
+
+    with patch("cosmos.profiles.base.BaseProfileMapping.conn", new_callable=PropertyMock, return_value=conn):
+        profile_mapping = PostgresUserPasswordProfileMapping(
+            conn_id="test",
+            profile_args={"sslpassword": "SSLPW"},
+        )
+        profile_config = ProfileConfig(
+            profile_name="test", target_name="cosmos_target", profile_mapping=profile_mapping
+        )
+        desired_path = tmp_path / "profiles.yml" if use_desired_path else None
+
+        with profile_config.ensure_profile(desired_profile_path=desired_path) as (profile_path, _env_vars):
+            written_text = profile_path.read_text()
+            assert "SSLPW" in written_text
+
+    log_call_args = " ".join(str(a) for a in mock_logger.info.call_args_list)
+    assert "***" in log_call_args
+    assert "env_var(" in log_call_args
+    assert "SSLPW" not in log_call_args
 
 
 @patch("cosmos.config.shutil.which", return_value=None)

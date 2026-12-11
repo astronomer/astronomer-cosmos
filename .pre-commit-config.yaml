@@ -102,7 +102,7 @@ repos:
       - id: black
         args: ["--config", "./pyproject.toml"]
   - repo: https://github.com/asottile/blacken-docs
-    rev: fda77690955e9b63c6687d8806bafd56a526e45f  # 1.20.0
+    rev: a4325452c78e8296e792485f8d447ead5d9f8f09  # 1.21.0
     hooks:
       - id: blacken-docs
         alias: black

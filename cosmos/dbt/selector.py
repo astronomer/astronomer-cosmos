@@ -1568,7 +1568,7 @@ def apply_select_filter(nodes: dict[str, DbtNode], project_dir: Path | None, sel
 
 
 def _is_supported_filter_item(item: str) -> bool:
-    item = item.strip().removeprefix(AT_SELECTOR)
+    item = item.removeprefix(AT_SELECTOR)
     return (
         item.startswith(PATH_SELECTOR)
         or item.startswith(TAG_SELECTOR)

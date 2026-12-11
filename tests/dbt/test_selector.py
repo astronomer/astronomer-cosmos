@@ -2807,14 +2807,15 @@ def test_select_nodes_validates_each_item_of_an_intersection(statement, graph_st
     selected = select_nodes(project_dir=SAMPLE_PROJ_PATH, nodes=sample_nodes, select=[statement])
     if graph_statement is None:
         # @tag:is_child: the tagged nodes, their descendants, and the ancestors of all of those
-        expected = {parent_node.unique_id, child_node.unique_id, grandparent_node.unique_id}
-        assert expected <= set(selected)
+        assert set(selected) == set(sample_nodes) - {orphaned_node.unique_id}
     else:
         by_graph = select_nodes(project_dir=SAMPLE_PROJ_PATH, nodes=sample_nodes, select=[graph_statement])
         assert set(selected) == {k for k, node in by_graph.items() if tag in node.tags}
         assert parent_node.unique_id in selected
 
 
-def test_select_nodes_rejects_unsupported_item_in_an_intersection():
-    with pytest.raises(CosmosValueError, match="Invalid select filter: tag:has_child,unsupported:filter"):
-        select_nodes(project_dir=SAMPLE_PROJ_PATH, nodes=sample_nodes, select=["tag:has_child,unsupported:filter"])
+@pytest.mark.parametrize("filter_type", ["select", "exclude"])
+@pytest.mark.parametrize("statement", ["tag:has_child,unsupported:filter", "parent, tag:has_child"])
+def test_select_nodes_rejects_invalid_item_in_an_intersection(filter_type, statement):
+    with pytest.raises(CosmosValueError, match=f"Invalid {filter_type} filter: {statement}"):
+        select_nodes(project_dir=SAMPLE_PROJ_PATH, nodes=sample_nodes, **{filter_type: [statement]})

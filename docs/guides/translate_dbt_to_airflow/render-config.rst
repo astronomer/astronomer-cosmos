@@ -40,12 +40,24 @@ The ``RenderConfig`` class takes the following arguments:
      Each folder becomes a ``TaskGroup``, so models that reference each other across two folders in both
      directions make the two task groups depend on each other in a cycle, even though the dbt graph itself is
      acyclic. For example, one or more models in ``folder_b`` ref a model in ``folder_a`` and are referenced by
-     another model in ``folder_a``. Airflow 3.3.1 and 3.3.2 fail to render the Grid and Graph views for such DAGs,
-     Airflow 3.4 renders them with a DAG warning (``TaskGroupCycleDeprecationWarning``), and Airflow 3.5 is
-     expected to reject the DAG at parse time (`apache/airflow#73678 <https://github.com/apache/airflow/issues/73678>`__).
+     another model in ``folder_a``. Airflow 3.4 renders such DAGs with a DAG warning
+     (``TaskGroupCycleDeprecationWarning``), Airflow 3.5 is expected to reject them at parse time, and Airflow 3.3.1
+     and 3.3.2 can fail to render their Grid and Graph views (`apache/airflow#73678 <https://github.com/apache/airflow/issues/73678>`__).
      Longer chains count too: models in ``A`` -> ``B`` -> ``C`` -> ``A`` also make the groups ``A``, ``B`` and ``C``
      depend on each other in a cycle. To avoid it, move the models so that the dependencies between folders form no
-     cycle at any length, or disable ``group_nodes_by_folder``. See `#3082 <https://github.com/astronomer/astronomer-cosmos/issues/3082>`__.
+     cycle at any length, disable ``group_nodes_by_folder``, or choose what Cosmos does with the ``folder_task_group_cycle_behavior``
+     option described below. See `#3082 <https://github.com/astronomer/astronomer-cosmos/issues/3082>`__.
+
+- ``folder_task_group_cycle_behavior``: (new in v1.17.0) Determines what Cosmos does when ``group_nodes_by_folder`` creates folder task groups that depend on each other in a cycle (``WARN``, ``MERGE`` or ``RAISE``). Defaults to ``WARN``, which logs the task groups and the dbt dependencies forming each cycle on Airflow 3.3.1 and later, and leaves the DAG unchanged. ``MERGE`` moves the nodes of the cyclic folders, including their subfolders, into their closest shared parent folder, or directly under the DbtDag or DbtTaskGroup when they share none, and keeps every other folder task group. The task ids of the moved nodes change, and so does the task group identifier Cosmos uses for their seed checksums and remote target paths. Cosmos logs each merge at the info level. If a merge would give a node the same Airflow id as another node or folder task group in its new task group (for example models with the same name in two dbt packages), Cosmos raises a ``CosmosValueError`` instead. Nodes rendered by ``node_converters`` are left out of this check, since their ids are only known once the converter runs, and if a cycle is left after the merge (for example because a converter places a task elsewhere), Cosmos logs a warning. ``RAISE`` fails with a ``CosmosValueError`` naming the cycle. ``MERGE`` and ``RAISE`` apply on every Airflow version.
+
+  .. code-block:: python
+
+     from cosmos import FolderTaskGroupCycleBehavior, RenderConfig
+
+     render_config = RenderConfig(
+         group_nodes_by_folder=True,
+         folder_task_group_cycle_behavior=FolderTaskGroupCycleBehavior.MERGE,
+     )
 
 .. _how-to-run-dbt-ls-invocation-mode:
 

@@ -26,6 +26,7 @@ from cosmos.constants import (
     FILE_SCHEME_AIRFLOW_DEFAULT_CONN_ID_MAP,
     DbtResourceType,
     ExecutionMode,
+    FolderTaskGroupCycleBehavior,
     InvocationMode,
     LoadMode,
     SeedRenderingBehavior,
@@ -85,6 +86,7 @@ class RenderConfig:
     :param should_detach_multiple_parents_tests: A boolean that allows users to decide whether to run tests with multiple parent dependencies in separate tasks.
     :param enable_owner_inheritance: A boolean that allows users to enable the owner inheritance from dbt models to airflow tasks. Defaults to True.
     :param ephemeral_models_as_empty_operator: A boolean that controls how ephemeral models are rendered. Ephemeral models are inlined as CTEs into downstream models and never written to the warehouse, so running them via a dbt operator is effectively a no-op. When True (default), they are rendered as ``EmptyOperator`` tasks, which preserves the dependency chain that passes through them while avoiding wasted dbt invocations and decluttering the DAG. Set to False to render them as regular dbt run tasks.
+    :param folder_task_group_cycle_behavior: Determines what happens when ``group_nodes_by_folder`` creates folder ``TaskGroup`` objects that depend on each other in a cycle (WARN, MERGE, RAISE). Defaults to WARN, which logs each cycle on Airflow 3.3.1 and later. MERGE moves the nodes of the cyclic folders, including their subfolders, into their closest shared parent folder, which changes their task ids. RAISE fails with a ``CosmosValueError``. MERGE and RAISE apply on every Airflow version.
     """
 
     emit_datasets: bool = True
@@ -114,8 +116,16 @@ class RenderConfig:
     should_detach_multiple_parents_tests: bool = False
     enable_owner_inheritance: bool | None = True
     ephemeral_models_as_empty_operator: bool = True
+    folder_task_group_cycle_behavior: FolderTaskGroupCycleBehavior = FolderTaskGroupCycleBehavior.WARN
 
     def __post_init__(self, dbt_project_path: str | Path | None) -> None:
+        try:
+            self.folder_task_group_cycle_behavior = FolderTaskGroupCycleBehavior(self.folder_task_group_cycle_behavior)
+        except ValueError as exc:
+            raise CosmosValueError(
+                f"Invalid folder_task_group_cycle_behavior {self.folder_task_group_cycle_behavior!r}. "
+                f"Use a FolderTaskGroupCycleBehavior or one of {[behavior.value for behavior in FolderTaskGroupCycleBehavior]}."
+            ) from exc
         if self.env_vars:
             warnings.warn(
                 "RenderConfig.env_vars is deprecated since Cosmos 1.3 and will be removed in Cosmos 2.0. Use ProjectConfig.env_vars instead.",

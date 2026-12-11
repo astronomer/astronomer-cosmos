@@ -561,6 +561,13 @@ Finally, the following features are not implemented as operators under ``Executi
 
 You can still invoke these operators using the default ``ExecutionMode.LOCAL`` mode.
 
+Nodes dbt does not run
+++++++++++++++++++++++
+
+``dbt build`` does not execute ephemeral models, or models and snapshots whose SQL body is empty, even when ``dbt ls`` and the manifest list them. The consumer sensor for those nodes succeeds once the producer finishes without a status, and logs why.
+
+A sensor for any other node fails when the producer succeeds and never reports a status. That surfaces a node absent from the build, for example a stale manifest (``LoadMode.DBT_MANIFEST``) or a selector Cosmos and dbt resolve differently.
+
 Test behavior
 +++++++++++++
 

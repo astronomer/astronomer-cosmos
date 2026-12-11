@@ -12,6 +12,7 @@ Breaking Changes
 Behaviour Changes
 
 * A failed ``dbt deps`` at task execution time now fails the task. Previously Cosmos only logged the failure and ran the dbt command with whatever packages were already in the project, so the task could succeed with outdated packages. This applies to every ``dbt deps`` failure and ignores ``skip_exit_code``, which only applies to the dbt command. **If your workers cannot reach the package sources and you ship pre-installed packages, set** ``install_dbt_deps=False`` **on** ``ProjectConfig`` **or** ``ExecutionConfig`` **so Cosmos uses them instead of running** ``dbt deps``. See #3172.
+* Comma-separated ``select`` and ``exclude`` selectors (intersections) now validate every item, not only the first, so ``b,tag:x`` is accepted and an unsupported method such as ``tag:x,state:modified`` is rejected in any position. See #3244.
 
 Features
 

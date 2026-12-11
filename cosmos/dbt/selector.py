@@ -1567,26 +1567,32 @@ def apply_select_filter(nodes: dict[str, DbtNode], project_dir: Path | None, sel
     return subset_ids
 
 
+def _is_supported_filter_item(item: str) -> bool:
+    item = item.removeprefix(AT_SELECTOR)
+    return (
+        item.startswith(PATH_SELECTOR)
+        or item.startswith(TAG_SELECTOR)
+        or item.startswith(FQN_SELECTOR)
+        or item.startswith(RESOURCE_TYPE_SELECTOR)
+        or item.startswith(EXCLUDE_RESOURCE_TYPE_SELECTOR)
+        or item.startswith(SOURCE_SELECTOR)
+        or item.startswith(EXPOSURE_SELECTOR)
+        or item.startswith(PACKAGE_SELECTOR)
+        or item.startswith(GROUP_SELECTOR)
+        or PLUS_SELECTOR in item
+        or _is_supported_config_selector(item)
+        or ":" not in item
+    )
+
+
 def validate_filters(exclude: list[str], select: list[str]) -> None:
     """
     Validate select and exclude filters.
+
+    A comma-separated filter is an intersection, so each of its items is validated on its own.
     """
     filters = [["select", select], ["exclude", exclude]]
     for filter_type, filter in filters:
         for filter_parameter in filter:
-            if (
-                filter_parameter.startswith(PATH_SELECTOR)
-                or filter_parameter.startswith(TAG_SELECTOR)
-                or filter_parameter.startswith(FQN_SELECTOR)
-                or filter_parameter.startswith(RESOURCE_TYPE_SELECTOR)
-                or filter_parameter.startswith(EXCLUDE_RESOURCE_TYPE_SELECTOR)
-                or filter_parameter.startswith(SOURCE_SELECTOR)
-                or filter_parameter.startswith(EXPOSURE_SELECTOR)
-                or filter_parameter.startswith(PACKAGE_SELECTOR)
-                or filter_parameter.startswith(GROUP_SELECTOR)
-                or PLUS_SELECTOR in filter_parameter
-                or _is_supported_config_selector(filter_parameter)
-            ):
-                continue
-            elif ":" in filter_parameter:
+            if not all(_is_supported_filter_item(item) for item in filter_parameter.split(",")):
                 raise CosmosValueError(f"Invalid {filter_type} filter: {filter_parameter}")

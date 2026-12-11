@@ -4,7 +4,7 @@ import pytest
 
 from cosmos.constants import DbtResourceType
 from cosmos.dbt.graph import DbtNode
-from cosmos.dbt.selector import NodeSelector, SelectorConfig, YamlSelectors, _node_fqn_str, select_nodes
+from cosmos.dbt.selector import NodeSelector, SelectorConfig, YamlSelectors, select_nodes
 from cosmos.exceptions import CosmosValueError
 
 SAMPLE_PROJ_PATH = Path("/home/user/path/dbt-proj/")
@@ -145,21 +145,6 @@ def test_select_nodes_by_select_config():
         sibling3_node.unique_id: sibling3_node,
     }
     assert selected == expected
-
-
-def test_node_fqn_str_returns_none_when_missing():
-    node = DbtNode(
-        unique_id=f"{DbtResourceType.MODEL.value}.{SAMPLE_PROJ_PATH.stem}.no_fqn",
-        resource_type=DbtResourceType.MODEL,
-        depends_on=[],
-        path_base=SAMPLE_PROJ_PATH,
-        original_file_path=Path("models/no_fqn.sql"),
-        tags=[],
-        config={},
-        fqn=None,
-    )
-
-    assert _node_fqn_str(node) is None
 
 
 def test_select_nodes_with_fqn_selector():
@@ -1552,6 +1537,50 @@ def test_bare_identifier_matches_versioned_model_name():
 
     excluded = select_nodes(project_dir=SAMPLE_PROJ_PATH, nodes=nodes, exclude=["customers_v1"])
     assert set(excluded.keys()) == {other.unique_id}
+
+
+@pytest.mark.parametrize(
+    "fqn_value,expected",
+    [
+        ("stg_a", {"stg_a"}),
+        ("staging", {"stg_a", "stg_b"}),
+        ("proj.staging", {"stg_a", "stg_b"}),
+        ("proj.staging.stg_a", {"stg_a"}),
+        ("marts.core", {"dim_users"}),
+        ("core", set()),
+        ("proj.stg_a", set()),
+    ],
+)
+def test_fqn_selector_selects_the_same_nodes_as_the_bare_name(fqn_value, expected):
+    """``fqn:<value>`` follows dbt's fqn method, which is also dbt's default method for a bare ``<value>``.
+
+    Verified against `dbt ls --select fqn:<value>` for models/staging/stg_a.sql, models/staging/stg_b.sql and
+    models/marts/core/dim_users.sql. Only the full fqn used to match, so ``select=["fqn:stg_a"]`` rendered no
+    task and ``exclude=["fqn:stg_a"]`` removed nothing.
+    """
+    dim_users = DbtNode(
+        unique_id="model.proj.dim_users",
+        resource_type=DbtResourceType.MODEL,
+        depends_on=["model.proj.stg_b"],
+        path_base=SAMPLE_PROJ_PATH,
+        original_file_path=Path("models/marts/core/dim_users.sql"),
+        tags=[],
+        config={},
+        package_name="proj",
+        fqn=["proj", "marts", "core", "dim_users"],
+    )
+    nodes = {
+        n.unique_id: n
+        for n in [_fqn_node("stg_a", "staging"), _fqn_node("stg_b", "staging", deps=["stg_a"]), dim_users]
+    }
+    names = lambda **kwargs: {
+        uid.split(".")[-1] for uid in select_nodes(project_dir=SAMPLE_PROJ_PATH, nodes=nodes, **kwargs)
+    }
+
+    assert names(select=[f"fqn:{fqn_value}"]) == expected == names(select=[fqn_value])
+    assert names(select=[f"fqn:{fqn_value},resource_type:model"]) == expected
+    assert names(select=[f"fqn:{fqn_value}+"]) == names(select=[f"{fqn_value}+"])
+    assert names(exclude=[f"fqn:{fqn_value}"]) == {"stg_a", "stg_b", "dim_users"} - expected
 
 
 def _nodes_with_a_source_in_the_selected_folder():

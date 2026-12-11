@@ -10,6 +10,7 @@ import os
 import platform
 import time
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 from warnings import warn
 
@@ -191,6 +192,7 @@ def validate_initial_user_config(
     project_config: ProjectConfig,
     render_config: RenderConfig,
     operator_args: dict[str, Any],
+    require_profile_config: bool = True,
 ):
     """
     Validates if the user set the fields as expected.
@@ -200,10 +202,15 @@ def validate_initial_user_config(
     :param project_config: Configuration related to the overall dbt project
     :param render_config: Configuration related to how to convert the dbt workflow into an Airflow DAG
     :param operator_args: Arguments to pass to the underlying operators.
+    :param require_profile_config: Whether execution_config.execution_mode requiring a profile_config (to build
+        Airflow tasks) is enforced here. Callers that only load the dbt graph and never build Airflow tasks,
+        e.g. :func:`load_dbt_graph`, should pass False -- DbtGraph.load() enforces its own profile_config
+        requirement when render_config.load_method needs one.
     """
-    if profile_config is None and execution_config.execution_mode in (
-        ExecutionMode.LOCAL,
-        ExecutionMode.VIRTUALENV,
+    if (
+        require_profile_config
+        and profile_config is None
+        and execution_config.execution_mode in (ExecutionMode.LOCAL, ExecutionMode.VIRTUALENV)
     ):
         raise CosmosValueError(f"The profile_config is mandatory when using {execution_config.execution_mode}")
 
@@ -304,6 +311,106 @@ def override_configuration(
             operator_args["copy_dbt_packages"] = project_config.copy_dbt_packages
 
 
+def _validate_and_override_config(
+    project_config: ProjectConfig,
+    render_config: RenderConfig,
+    execution_config: ExecutionConfig,
+    profile_config: ProfileConfig | None,
+    operator_args: dict[str, Any],
+    require_profile_config: bool = True,
+) -> None:
+    """
+    Validates project_config/render_config/execution_config, then applies override_configuration. Shared by
+    load_dbt_graph and DbtToAirflowConverter.__init__ so their validation cannot drift apart. Mutates
+    render_config/execution_config/operator_args in place, same as override_configuration itself -- callers
+    that must not mutate their own copies (e.g. load_dbt_graph) pass in copies.
+
+    :param require_profile_config: See :func:`validate_initial_user_config`.
+    """
+    project_config.validate_project()
+    validate_initial_user_config(
+        execution_config,
+        profile_config,
+        project_config,
+        render_config,
+        operator_args,
+        require_profile_config=require_profile_config,
+    )
+    override_configuration(project_config, render_config, execution_config, operator_args)
+    validate_changed_config_paths(execution_config, project_config, render_config)
+
+
+def _construct_and_load_dbt_graph(
+    project_config: ProjectConfig,
+    render_config: RenderConfig,
+    execution_config: ExecutionConfig,
+    profile_config: ProfileConfig | None,
+    dbt_vars: dict[str, str] | None = None,
+    cache_dir: Path | None = None,
+    cache_identifier: str | None = None,
+    airflow_metadata: dict[str, str] | None = None,
+) -> DbtGraph:
+    """
+    Constructs and loads a DbtGraph from already-validated/overridden config. Shared by load_dbt_graph and
+    DbtToAirflowConverter.__init__ so the two cannot drift apart.
+    """
+    dbt_graph = DbtGraph(
+        project=project_config,
+        render_config=render_config,
+        execution_config=execution_config,
+        profile_config=profile_config,
+        cache_dir=cache_dir,
+        cache_identifier=cache_identifier or "",
+        dbt_vars=dbt_vars,
+        airflow_metadata=airflow_metadata,
+    )
+    dbt_graph.load(method=render_config.load_method, execution_mode=execution_config.execution_mode)
+    return dbt_graph
+
+
+def load_dbt_graph(
+    project_config: ProjectConfig,
+    render_config: RenderConfig | None = None,
+    execution_config: ExecutionConfig | None = None,
+    profile_config: ProfileConfig | None = None,
+    dbt_vars: dict[str, str] | None = None,
+    cache_dir: Path | None = None,
+    cache_identifier: str = "",
+) -> DbtGraph:
+    """
+    Load and filter a dbt project's node graph the same way :class:`DbtToAirflowConverter` does internally --
+    including the same config validation -- without building any Airflow tasks. Useful for callers that render
+    a dbt project to something other than an Airflow DAG/TaskGroup -- they still get Cosmos's own project
+    parsing, dbt selector handling, and (optionally, via ``cache_dir``/``cache_identifier``) its dbt ls caching,
+    instead of having to reimplement it.
+
+    :param project_config: The dbt project configuration
+    :param render_config: Configuration related to how to filter/select the dbt project's nodes
+    :param execution_config: Only consulted here to resolve ``ExecutionConfig.dbt_project_path``/
+        ``install_dbt_deps`` overrides via :func:`override_configuration`; no dbt task is executed
+    :param profile_config: Optional dbt profile configuration, only required when ``render_config.load_method``
+        resolves to ``LoadMode.DBT_LS``
+    :param dbt_vars: dbt ``--vars`` to pass through to the loader; falls back to ``project_config.dbt_vars``
+    :param cache_dir: Enables Cosmos's dbt ls cache when set, same as ``DbtToAirflowConverter``'s ``cache_dir``
+    :param cache_identifier: Required alongside ``cache_dir`` to enable caching
+    """
+    render_config = copy.deepcopy(render_config) if render_config is not None else RenderConfig()
+    execution_config = copy.deepcopy(execution_config) if execution_config is not None else ExecutionConfig()
+
+    _validate_and_override_config(
+        project_config, render_config, execution_config, profile_config, operator_args={}, require_profile_config=False
+    )
+    return _construct_and_load_dbt_graph(
+        project_config,
+        render_config,
+        execution_config,
+        profile_config,
+        dbt_vars=dbt_vars or project_config.dbt_vars,
+        cache_dir=cache_dir,
+        cache_identifier=cache_identifier,
+    )
+
+
 class DbtToAirflowConverter:
     """
     Logic common to build an Airflow DbtDag and DbtTaskGroup from a DBT project.
@@ -343,10 +450,7 @@ class DbtToAirflowConverter:
         render_config = copy.deepcopy(render_config) if render_config is not None else RenderConfig()
         operator_args = copy.copy(operator_args) if operator_args is not None else {}
 
-        project_config.validate_project()
-        validate_initial_user_config(execution_config, profile_config, project_config, render_config, operator_args)
-        override_configuration(project_config, render_config, execution_config, operator_args)
-        validate_changed_config_paths(execution_config, project_config, render_config)
+        _validate_and_override_config(project_config, render_config, execution_config, profile_config, operator_args)
 
         if execution_config.execution_mode != ExecutionMode.VIRTUALENV and execution_config.virtualenv_dir is not None:
             logger.warning("`ExecutionConfig.virtualenv_dir` is only supported when \
@@ -366,17 +470,16 @@ class DbtToAirflowConverter:
         initial_load_method = render_config.load_method
 
         previous_time = time.perf_counter()
-        self.dbt_graph = DbtGraph(
-            project=project_config,
-            render_config=render_config,
-            execution_config=execution_config,
-            profile_config=profile_config,
+        self.dbt_graph = _construct_and_load_dbt_graph(
+            project_config,
+            render_config,
+            execution_config,
+            profile_config,
+            dbt_vars=project_config.dbt_vars,
             cache_dir=cache_dir,
             cache_identifier=cache_identifier,
-            dbt_vars=project_config.dbt_vars,
             airflow_metadata=cache._get_airflow_metadata(dag, task_group),
         )
-        self.dbt_graph.load(method=render_config.load_method, execution_mode=execution_config.execution_mode)
 
         self._add_dbt_project_hash_to_dag_docs(dag)
         self._store_cosmos_telemetry_metadata_on_dag(

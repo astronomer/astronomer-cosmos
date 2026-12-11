@@ -355,7 +355,7 @@ Airflow 3.3 and later: backup in the task store
 .. versionchanged:: 1.16.0
 
 On Airflow 3.3 and later, with ``enable_watcher_reliable_retry`` left at ``True``, the producer keeps this
-backup in the Airflow `task store <https://cwiki.apache.org/confluence/display/AIRFLOW/AIP-103%3A+Task+State+Management>`_
+backup in the Airflow `task store <https://airflow.apache.org/blog/airflow-3.3.0/#-task--asset-state-store-aip-103-tasks-that-remember>`_
 instead of a Variable (`#2771 <https://github.com/astronomer/astronomer-cosmos/issues/2771>`_). This means:
 
 - The per-node backup writes make no secrets-backend calls. Every Variable write first looks the key up in each

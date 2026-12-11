@@ -25,6 +25,8 @@ from cosmos.airflow.graph import (
     _add_teardown_task,
     _add_watcher_producer_task,
     _convert_list_to_str,
+    _format_edge_labels,
+    _get_rendered_task_or_group_ids,
     _honor_on_warning_callback,
     _snake_case_to_camelcase,
     _warn_about_profile_overrides_ignored_by_watcher_producer,
@@ -44,6 +46,7 @@ from cosmos.constants import (
     SUPPORTED_BUILD_RESOURCES,
     DbtResourceType,
     ExecutionMode,
+    FolderTaskGroupCycleBehavior,
     SeedRenderingBehavior,
     SourceRenderingBehavior,
     TestBehavior,
@@ -3760,27 +3763,37 @@ def airflow_orders_task_groups_as_units(monkeypatch):
     monkeypatch.setattr("cosmos.airflow.graph.AIRFLOW_VERSION", Version("3.3.1"))
 
 
-def _build_cross_folder_dag(nodes: dict[str, DbtNode]) -> DAG:
+def _folder_cycle_task_args() -> dict:
+    return {
+        "project_dir": SAMPLE_PROJ_PATH,
+        "conn_id": "fake_conn",
+        "profile_config": ProfileConfig(
+            profile_name="default",
+            target_name="default",
+            profile_mapping=PostgresUserPasswordProfileMapping(conn_id="fake_conn", profile_args={"schema": "public"}),
+        ),
+    }
+
+
+def _build_cross_folder_dag(
+    nodes: dict[str, DbtNode], outer_group_id: str | None = None, **render_config_kwargs
+) -> DAG:
     with DAG("test-folder-cycle", start_date=datetime(2022, 1, 1)) as dag:
         build_airflow_graph(
             nodes=nodes,
             dag=dag,
             execution_mode=ExecutionMode.LOCAL,
             test_indirect_selection=TestIndirectSelection.EAGER,
-            task_args={
-                "project_dir": SAMPLE_PROJ_PATH,
-                "conn_id": "fake_conn",
-                "profile_config": ProfileConfig(
-                    profile_name="default",
-                    target_name="default",
-                    profile_mapping=PostgresUserPasswordProfileMapping(
-                        conn_id="fake_conn",
-                        profile_args={"schema": "public"},
-                    ),
-                ),
-            },
+            task_args=_folder_cycle_task_args(),
             dbt_project_name="astro_shop",
-            render_config=RenderConfig(group_nodes_by_folder=True, source_rendering_behavior=SOURCE_RENDERING_BEHAVIOR),
+            task_group=TaskGroup(outer_group_id) if outer_group_id else None,
+            render_config=RenderConfig(
+                **{
+                    "group_nodes_by_folder": True,
+                    "source_rendering_behavior": SOURCE_RENDERING_BEHAVIOR,
+                    **render_config_kwargs,
+                }
+            ),
         )
     return dag
 
@@ -3864,7 +3877,482 @@ def test_build_airflow_graph_skips_folder_cycle_check_before_airflow_3_3_1(hiera
     model_4 = _cross_folder_model("model_4", "folder_b", [model_2.unique_id])
     nodes = {node.unique_id: node for node in (model_1, model_2, model_3, model_4)}
 
-    with patch("cosmos.airflow.graph.warn_about_folder_task_group_cycles") as folder_cycle_check:
+    with patch("cosmos.airflow.graph.warn_or_raise_on_folder_task_group_cycles") as folder_cycle_check:
         _build_cross_folder_dag(nodes)
 
     folder_cycle_check.assert_not_called()
+
+
+def _node_at(
+    path: str, resource_type: DbtResourceType, depends_on: list[DbtNode], package: str = SAMPLE_PROJ_PATH.stem, **kwargs
+) -> DbtNode:
+    return DbtNode(
+        unique_id=f"{resource_type.value}.{package}.{Path(path).stem}",
+        resource_type=resource_type,
+        depends_on=[node.unique_id for node in depends_on],
+        path_base=SAMPLE_PROJ_PATH,
+        original_file_path=Path(path),
+        tags=[],
+        config=kwargs.pop("config", {}),
+        **kwargs,
+    )
+
+
+def _model_at(path: str, depends_on: list[DbtNode], package: str = SAMPLE_PROJ_PATH.stem) -> DbtNode:
+    return _node_at(path, DbtResourceType.MODEL, depends_on, package, config={"materialized": "view"})
+
+
+def _nodes_of(*nodes: DbtNode) -> dict[str, DbtNode]:
+    return {node.unique_id: node for node in nodes}
+
+
+def _folder_cycle_nodes() -> dict[str, DbtNode]:
+    # model_2 -> model_4 and model_3 -> model_1 make folder_a and folder_b cyclic, model_6 sits in their shared parent
+    model_2 = _model_at("models/folder_a/model_2.sql", [])
+    model_3 = _model_at("models/folder_b/model_3.sql", [])
+    model_1 = _model_at("models/folder_a/model_1.sql", [model_3])
+    model_4 = _model_at("models/folder_b/model_4.sql", [model_2])
+    model_5 = _model_at("models/folder_c/model_5.sql", [model_1])
+    model_6 = _model_at("models/model_6.sql", [model_4])
+    test_1 = _node_at("models/folder_a/schema.yml", DbtResourceType.TEST, [model_1])
+    return _nodes_of(model_1, model_2, model_3, model_4, model_5, model_6, test_1)
+
+
+def _with_tests(nodes: dict[str, DbtNode]) -> dict[str, DbtNode]:
+    for node in nodes.values():
+        node.has_non_detached_test = node.resource_type == DbtResourceType.MODEL
+    return nodes
+
+
+def _legacy_leaf_name_cycle_nodes() -> dict[str, DbtNode]:
+    # models/a/s and models/b/s collapse into one group under the legacy naming, so a and b form a cycle
+    x = _model_at("models/a/s/x.sql", [])
+    y = _model_at("models/b/s/y.sql", [])
+    w = _model_at("models/b/w.sql", [y])
+    return _nodes_of(x, y, w, _model_at("models/a/v.sql", [w]))
+
+
+def _legacy_path_through_merged_folder_nodes() -> dict[str, DbtNode]:
+    # Under the legacy naming, models/a/d resolves to the folder d, so k stays put while a merges with b
+    d = _model_at("models/d/d.sql", [])
+    x = _model_at("models/a/x.sql", [])
+    y = _model_at("models/b/y.sql", [x])
+    return _nodes_of(d, x, y, _model_at("models/a/v.sql", [y]), _model_at("models/a/d/k.sql", []))
+
+
+def _nested_cycle_nodes() -> dict[str, DbtNode]:
+    x = _model_at("models/a/x/x.sql", [])
+    z = _model_at("models/b/z.sql", [x])
+    y = _model_at("models/a/y/y.sql", [z])
+    return _nodes_of(x, z, y, _model_at("models/a/x/w.sql", [y]))
+
+
+def _cycles_at_two_levels_nodes() -> dict[str, DbtNode]:
+    # a and b form a cycle under models, and x and y form one under models/a, found in that order
+    p = _model_at("models/b/p.sql", [])
+    q = _model_at("models/a/x/q.sql", [p])
+    s = _model_at("models/a/y/s.sql", [q])
+    return _nodes_of(p, q, _model_at("models/b/r.sql", [q]), s, _model_at("models/a/x/t.sql", [s]))
+
+
+def _root_cycle_nodes() -> dict[str, DbtNode]:
+    # r sits outside any folder and is not part of the cycle, so it keeps its place
+    m = _model_at("models/m.sql", [])
+    s = _model_at("snapshots/s.sql", [m])
+    return _nodes_of(m, _model_at("models/n.sql", [s]), s, _model_at("r.sql", []))
+
+
+def _same_name_cycle_nodes() -> dict[str, DbtNode]:
+    # A model and a snapshot share the name dup, but their task ids differ, so they can share a merged TaskGroup
+    model = _model_at("models/a/dup.sql", [])
+    snapshot = _node_at("models/b/dup.sql", DbtResourceType.SNAPSHOT, [])
+    return _nodes_of(model, snapshot, _model_at("models/b/y.sql", [model]), _model_at("models/a/z.sql", [snapshot]))
+
+
+def _detached_test_cycle_nodes() -> dict[str, DbtNode]:
+    # The detached test lands in the folder of the last node (F), so a -> test and f -> a2 make A and F cyclic
+    a, b, f = _model_at("models/A/a.sql", []), _model_at("models/B/b.sql", []), _model_at("models/F/f.sql", [])
+    test = _node_at("models/schema.yml", DbtResourceType.TEST, [a, b])
+    return _nodes_of(a, b, _model_at("models/A/a2.sql", [f]), test, f)
+
+
+def _empty_operator_converter(dag, task_group, task_id, **_):
+    return EmptyOperator(dag=dag, task_group=task_group, task_id=task_id)
+
+
+def _task_group_converter(dag, task_group, node, **_):
+    with TaskGroup(group_id=node.name, parent_group=task_group, dag=dag) as group:
+        EmptyOperator(task_id="run")
+    return group
+
+
+def _root_level_converter(dag, task_id, **_):
+    # Ignores the TaskGroup it is given, so the task lands at the root of the DAG
+    return EmptyOperator(dag=dag, task_id=task_id)
+
+
+@pytest.mark.parametrize(
+    "nodes, render_config_kwargs, outer_group_id, expected_task_ids",
+    [
+        pytest.param(
+            _folder_cycle_nodes(),
+            {},
+            None,
+            {f"models.model_{index}_run" for index in (1, 2, 3, 4, 6)} | {"models.folder_c.model_5_run"},
+            id="sibling_folders",
+        ),
+        pytest.param(_nested_cycle_nodes(), {}, None, {f"models.{name}_run" for name in "xzyw"}, id="nested_folders"),
+        pytest.param(
+            _legacy_leaf_name_cycle_nodes(), {}, None, {f"models.{name}_run" for name in "xywv"}, id="legacy_naming"
+        ),
+        pytest.param(
+            _legacy_path_through_merged_folder_nodes(),
+            {},
+            None,
+            {"models.d.d_run", "models.x_run", "models.y_run", "models.v_run", "models.d.k_run"},
+            id="legacy_path_through_merged_folder",
+        ),
+        pytest.param(
+            _cycles_at_two_levels_nodes(),
+            {},
+            None,
+            {f"models.{name}_run" for name in "pqrst"},
+            id="cycles_at_two_levels",
+        ),
+        pytest.param(_root_cycle_nodes(), {}, None, {"m_run", "s_run", "n_run", "r_run"}, id="no_shared_parent"),
+        pytest.param(
+            _root_cycle_nodes(),
+            {},
+            "outer",
+            {"outer.m_run", "outer.s_run", "outer.n_run", "r_run"},
+            id="outer_task_group",
+        ),
+        pytest.param(
+            _same_name_cycle_nodes(),
+            {},
+            None,
+            {"models.dup_run", "models.dup_snapshot", "models.y_run", "models.z_run"},
+            id="same_name_different_task_ids",
+        ),
+        pytest.param(
+            _with_tests(_folder_cycle_nodes()),
+            {"node_converters": {DbtResourceType.MODEL: _task_group_converter}},
+            None,
+            {f"models.model_{index}.run" for index in (1, 2, 3, 4, 6)} | {"models.folder_c.model_5.run"},
+            id="task_group_converter",
+        ),
+        pytest.param(
+            _detached_test_cycle_nodes(),
+            {"should_detach_multiple_parents_tests": True, "test_behavior": TestBehavior.AFTER_EACH},
+            None,
+            {"models.B.b_run", "models.a_run", "models.a2_run", "models.f_run", "models.schema_test"},
+            id="detached_test",
+        ),
+    ],
+)
+def test_build_airflow_graph_merges_cyclic_folders_into_their_shared_parent(
+    hierarchical_naming_disabled,
+    airflow_orders_task_groups_as_units,
+    caplog,
+    nodes,
+    render_config_kwargs,
+    outer_group_id,
+    expected_task_ids,
+):
+    with caplog.at_level(logging.INFO, logger="cosmos.airflow.graph"):
+        dag = _build_cross_folder_dag(
+            nodes,
+            outer_group_id,
+            folder_task_group_cycle_behavior=FolderTaskGroupCycleBehavior.MERGE,
+            **render_config_kwargs,
+        )
+
+    assert set(dag.task_dict) == expected_task_ids
+    assert all(list(group) for group in dag.task_group_dict.values()), "a merged folder left an empty TaskGroup"
+    messages = [record.getMessage() for record in caplog.records]
+    assert any(message.startswith("Merging ") for message in messages)
+    assert not [message for message in messages if message.startswith("The folder TaskGroups")]
+
+
+def _source_with_converter_nodes() -> dict[str, DbtNode]:
+    source = _node_at("models/sources/src.yml", DbtResourceType.SOURCE, [])
+    return _nodes_of(source, _model_at("models/a/m.sql", [source]))
+
+
+def _unrendered_seed_nodes() -> dict[str, DbtNode]:
+    # Under the legacy naming, the unrendered seed decides where the shared leaf folder "b" sits
+    seed = _node_at("seeds/b/dx.csv", DbtResourceType.SEED, [])
+    return _nodes_of(seed, _model_at("models/b/c/n1.sql", [seed]))
+
+
+def _test_in_its_own_folder_nodes() -> dict[str, DbtNode]:
+    model = _model_at("models/a/m.sql", [])
+    return _nodes_of(model, _node_at("models/d/schema.yml", DbtResourceType.TEST, [model]))
+
+
+@pytest.mark.parametrize(
+    "nodes, render_config_kwargs",
+    [
+        pytest.param(
+            _unrendered_seed_nodes(),
+            {"seed_rendering_behavior": SeedRenderingBehavior.NONE},
+            id="unrendered_seed_with_legacy_naming",
+        ),
+        pytest.param(
+            _source_with_converter_nodes(),
+            {
+                "source_rendering_behavior": SourceRenderingBehavior.NONE,
+                "node_converters": {DbtResourceType.SOURCE: _empty_operator_converter},
+            },
+            id="source_with_node_converter",
+        ),
+        pytest.param(_test_in_its_own_folder_nodes(), {}, id="test_in_its_own_folder"),
+    ],
+)
+def test_build_airflow_graph_merge_leaves_acyclic_folders_as_warn_renders_them(
+    hierarchical_naming_disabled, nodes, render_config_kwargs
+):
+    warn_dag = _build_cross_folder_dag(nodes, **render_config_kwargs)
+    merge_dag = _build_cross_folder_dag(
+        nodes, folder_task_group_cycle_behavior=FolderTaskGroupCycleBehavior.MERGE, **render_config_kwargs
+    )
+
+    assert set(merge_dag.task_dict) == set(warn_dag.task_dict)
+    assert set(merge_dag.task_group_dict) == set(warn_dag.task_group_dict)
+
+
+def _package_name_clash_nodes() -> dict[str, DbtNode]:
+    # model x from the project and model x from a package end up in the same merged TaskGroup
+    project_x = _model_at("models/a/x.sql", [])
+    package_x = _model_at("models/b/x.sql", [], package="pkg")
+    return _nodes_of(
+        project_x, package_x, _model_at("models/b/y.sql", [project_x]), _model_at("models/a/z.sql", [package_x])
+    )
+
+
+def _merged_node_first_clash_nodes() -> dict[str, DbtNode]:
+    # x from models/a is merged into models, where the package model x already sits
+    project_x = _model_at("models/a/x.sql", [])
+    b = _model_at("models/b/b.sql", [project_x])
+    return _nodes_of(project_x, b, _model_at("models/a/a.sql", [b]), _model_at("models/x.sql", [], package="pkg"))
+
+
+def _folder_name_clash_nodes() -> dict[str, DbtNode]:
+    # Model x renders as TaskGroup x with its tests, and lands next to the folder TaskGroup models/x
+    x = _model_at("models/a/x.sql", [])
+    x.has_non_detached_test = True
+    b = _model_at("models/b/b.sql", [x])
+    return _nodes_of(x, b, _model_at("models/a/a.sql", [b]), _model_at("models/x/y.sql", []))
+
+
+@pytest.mark.parametrize(
+    "nodes, expected_message",
+    [
+        pytest.param(
+            _package_name_clash_nodes(),
+            f"put model.pkg.x in the TaskGroup <models> next to model.{SAMPLE_PROJ_PATH.stem}.x",
+            id="node",
+        ),
+        pytest.param(
+            _merged_node_first_clash_nodes(),
+            f"put model.pkg.x in the TaskGroup <models> next to model.{SAMPLE_PROJ_PATH.stem}.x",
+            id="merged_node_first",
+        ),
+        pytest.param(
+            _folder_name_clash_nodes(),
+            f"put model.{SAMPLE_PROJ_PATH.stem}.x in the TaskGroup <models> next to the folder TaskGroup <models/x>",
+            id="folder",
+        ),
+    ],
+)
+def test_build_airflow_graph_merge_raises_when_merged_ids_would_clash(
+    hierarchical_naming_disabled, nodes, expected_message
+):
+    with pytest.raises(CosmosValueError, match=expected_message):
+        _build_cross_folder_dag(nodes, folder_task_group_cycle_behavior=FolderTaskGroupCycleBehavior.MERGE)
+
+
+def test_build_airflow_graph_merge_does_nothing_without_group_nodes_by_folder(hierarchical_naming_disabled, caplog):
+    with caplog.at_level(logging.INFO, logger="cosmos.airflow.graph"):
+        dag = _build_cross_folder_dag(
+            _package_name_clash_nodes(),
+            group_nodes_by_folder=False,
+            folder_task_group_cycle_behavior=FolderTaskGroupCycleBehavior.MERGE,
+            normalize_task_id=lambda node: node.unique_id.replace(".", "__"),
+        )
+
+    assert len(dag.task_dict) == 4
+    assert not [record for record in caplog.records if record.getMessage().startswith("Merging ")]
+
+
+def test_build_airflow_graph_merge_warns_about_a_cycle_it_could_not_foresee(
+    hierarchical_naming_disabled, monkeypatch, caplog
+):
+    # The converter puts s at the root, so models/a and s depend on each other although they share a folder.
+    # MERGE checks for a cycle left on every Airflow version.
+    monkeypatch.setattr("cosmos.airflow.graph.AIRFLOW_VERSION", Version("3.2.0"))
+    m1 = _model_at("models/a/m1.sql", [])
+    s = _node_at("models/a/s.sql", DbtResourceType.SNAPSHOT, [m1])
+    nodes = _nodes_of(m1, s, _model_at("models/a/m2.sql", [s]))
+
+    with caplog.at_level(logging.WARNING, logger="cosmos.airflow.graph"):
+        _build_cross_folder_dag(
+            nodes,
+            folder_task_group_cycle_behavior=FolderTaskGroupCycleBehavior.MERGE,
+            node_converters={DbtResourceType.SNAPSHOT: _root_level_converter},
+        )
+
+    assert [record for record in caplog.records if "The folder merge did not resolve this cycle" in record.getMessage()]
+
+
+def test_build_airflow_graph_raises_when_folder_task_groups_form_a_cycle(hierarchical_naming_disabled, monkeypatch):
+    # RAISE is explicit opt-in, so it applies on every Airflow version
+    monkeypatch.setattr("cosmos.airflow.graph.AIRFLOW_VERSION", Version("3.2.0"))
+    with pytest.raises(CosmosValueError, match="models.folder_a, models.folder_b depend on each other in a cycle"):
+        _build_cross_folder_dag(
+            _folder_cycle_nodes(), folder_task_group_cycle_behavior=FolderTaskGroupCycleBehavior.RAISE
+        )
+
+
+@pytest.mark.parametrize(
+    "nodes, expected_task_ids",
+    [
+        pytest.param(
+            _legacy_leaf_name_cycle_nodes(),
+            {"models.a.s.x_run", "models.b.s.y_run", "models.b.w_run", "models.a.v_run"},
+            id="same_named_folders_stay_apart",
+        ),
+        pytest.param(
+            _folder_cycle_nodes(),
+            {f"models.model_{index}_run" for index in (1, 2, 3, 4, 6)} | {"models.folder_c.model_5_run"},
+            id="sibling_folders",
+        ),
+    ],
+)
+def test_build_airflow_graph_merges_cyclic_folders_with_hierarchical_naming(monkeypatch, nodes, expected_task_ids):
+    monkeypatch.setattr("cosmos.settings.enable_hierarchical_naming_for_group_nodes_by_folder", True)
+
+    dag = _build_cross_folder_dag(nodes, folder_task_group_cycle_behavior=FolderTaskGroupCycleBehavior.MERGE)
+
+    assert set(dag.task_dict) == expected_task_ids
+
+
+def test_format_edge_labels_lists_at_most_ten_edges():
+    labels = [f"model.p.{index} -> model.p.{index + 1}" for index in range(12)]
+
+    assert _format_edge_labels(labels) == "; ".join(labels[:10]) + " (and 2 more)"
+
+
+@pytest.mark.parametrize(
+    "resource_type, render_config_kwargs, node_kwargs",
+    [
+        pytest.param(DbtResourceType.MODEL, {}, {}, id="model"),
+        pytest.param(DbtResourceType.MODEL, {}, {"has_non_detached_test": True}, id="model_with_tests"),
+        pytest.param(DbtResourceType.TEST, {}, {}, id="test"),
+        pytest.param(DbtResourceType.EXPOSURE, {}, {}, id="unsupported_type"),
+        pytest.param(DbtResourceType.SEED, {"seed_rendering_behavior": SeedRenderingBehavior.NONE}, {}, id="seed_none"),
+        pytest.param(
+            DbtResourceType.SEED,
+            {"seed_rendering_behavior": SeedRenderingBehavior.RENDER_ONLY},
+            {},
+            id="seed_render_only",
+        ),
+        pytest.param(
+            DbtResourceType.SOURCE, {"source_rendering_behavior": SourceRenderingBehavior.NONE}, {}, id="source_none"
+        ),
+        pytest.param(
+            DbtResourceType.SOURCE,
+            {"source_rendering_behavior": SourceRenderingBehavior.WITH_TESTS_OR_FRESHNESS},
+            {},
+            id="source_without_tests_or_freshness",
+        ),
+        pytest.param(
+            DbtResourceType.SOURCE,
+            {"source_rendering_behavior": SourceRenderingBehavior.WITH_TESTS_OR_FRESHNESS},
+            {"has_freshness": True},
+            id="source_with_freshness",
+        ),
+        pytest.param(
+            DbtResourceType.SOURCE,
+            {"source_rendering_behavior": SourceRenderingBehavior.ALL, "source_pruning": True},
+            {},
+            id="pruned_source",
+        ),
+        pytest.param(
+            DbtResourceType.SOURCE,
+            {"source_rendering_behavior": SourceRenderingBehavior.ALL, "test_behavior": TestBehavior.BUILD},
+            {},
+            id="source_with_build",
+        ),
+        pytest.param(DbtResourceType.MODEL, {}, {"config": {"materialized": "ephemeral"}}, id="ephemeral_model"),
+        pytest.param(
+            DbtResourceType.MODEL, {"normalize_task_id": lambda node: f"custom_{node.name}"}, {}, id="normalize_task_id"
+        ),
+        pytest.param(
+            DbtResourceType.SOURCE,
+            {"source_rendering_behavior": SourceRenderingBehavior.ALL, "test_behavior": TestBehavior.BUILD},
+            {"has_non_detached_test": True, "has_freshness": True},
+            id="source_with_tests_and_build",
+        ),
+        pytest.param(
+            DbtResourceType.EXPOSURE,
+            {"node_converters": {DbtResourceType.EXPOSURE: _empty_operator_converter}},
+            {},
+            id="node_converter",
+        ),
+        pytest.param(
+            DbtResourceType.MODEL,
+            {"node_converters": {DbtResourceType.MODEL: _task_group_converter}},
+            {"has_non_detached_test": True},
+            id="task_group_converter",
+        ),
+    ],
+)
+def test_get_rendered_task_or_group_ids_matches_generate_task_or_group(
+    resource_type, render_config_kwargs, node_kwargs, caplog
+):
+    node = _node_at("models/a/node.sql", resource_type, [], **node_kwargs)
+    nodes = _nodes_of(node)
+    render_config = RenderConfig(**render_config_kwargs)
+    with DAG("test-rendered-task-or-group-id", start_date=datetime(2022, 1, 1)) as dag:
+        task_or_group = generate_task_or_group(
+            dag=dag,
+            task_group=None,
+            node=node,
+            task_args=_folder_cycle_task_args(),
+            render_config=render_config,
+            node_converters=render_config.node_converters or {},
+            execution_mode=ExecutionMode.LOCAL,
+            test_indirect_selection=TestIndirectSelection.EAGER,
+            filtered_nodes=nodes,
+        )
+
+    caplog.clear()
+    rendered_ids = _get_rendered_task_or_group_ids(
+        nodes, render_config, ExecutionMode.LOCAL, _folder_cycle_task_args(), TestIndirectSelection.EAGER
+    )
+
+    assert (node.unique_id in rendered_ids) == (task_or_group is not None)
+    if resource_type in (render_config.node_converters or {}):
+        # A converter's ids are only known once it runs
+        assert rendered_ids[node.unique_id] is None
+    elif task_or_group is not None:
+        expected_id = task_or_group.group_id if isinstance(task_or_group, TaskGroup) else task_or_group.task_id
+        assert rendered_ids[node.unique_id] == expected_id
+    assert not caplog.records, "predicting the rendered ids must not log, the real rendering logs once"
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        ("merge", FolderTaskGroupCycleBehavior.MERGE),
+        (FolderTaskGroupCycleBehavior.RAISE, FolderTaskGroupCycleBehavior.RAISE),
+        ("MERGE", None),
+    ],
+)
+def test_render_config_validates_folder_task_group_cycle_behavior(value, expected):
+    if expected is None:
+        with pytest.raises(CosmosValueError, match=r"one of \['warn', 'merge', 'raise'\]"):
+            RenderConfig(folder_task_group_cycle_behavior=value)
+    else:
+        assert RenderConfig(folder_task_group_cycle_behavior=value).folder_task_group_cycle_behavior is expected

@@ -22,6 +22,11 @@ try:
 except ImportError:  # pragma: no cover
     from airflow.models.abstractoperator import DEFAULT_QUEUE  # type: ignore[no-redef]
 
+try:
+    from airflow.sdk.execution_time.supervisor import InProcessTestSupervisor
+except ImportError:  # Airflow 2, or 3.0.0 which predates it
+    InProcessTestSupervisor = None  # type: ignore[assignment,misc]
+
 from packaging.version import Version
 
 from cosmos import DbtDag, ExecutionConfig, ProfileConfig, ProjectConfig, RenderConfig, TestBehavior
@@ -2781,11 +2786,10 @@ def test_dbt_dag_with_watcher_and_subprocess(caplog):
     ), f"Expected '{log_message.pattern}' to be logged exactly once, but found {message_count} times"
 
 
-# Airflow 3.0.0 hangs indefinitely, while Airflow 3.0.6 fails due to this Airflow bug:
-# https://github.com/apache/airflow/issues/51816
+# dag.test() gives triggers SUPERVISOR_COMMS only once apache/airflow#55236 is in: 3.1+, not OSS 3.0.x.
 @pytest.mark.skipif(
-    AIRFLOW_VERSION == Version("3.0"),
-    reason="Airflow hangs in these versions when trying to fetch XCom from the triggerer when using dags.test()",
+    AIRFLOW_VERSION.major >= 3 and not hasattr(InProcessTestSupervisor, "run_trigger_in_process"),
+    reason="dag.test() runs triggers without SUPERVISOR_COMMS, so the trigger cannot fetch XCom",
 )
 @pytest.mark.integration
 def test_dbt_dag_with_watcher_and_empty_model(caplog):

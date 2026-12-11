@@ -769,6 +769,10 @@ class BaseConsumerSensor(BaseSensorOperator):
         if status != EventStatus.FAILED:
             return
 
+        self._handle_failed_completion_event(context, event, reason)
+
+    def _handle_failed_completion_event(self, context: Context, event: dict[str, Any], reason: Any) -> None:
+        """Handle a FAILED completion event based on its reason."""
         if reason == WatcherEventReason.NODE_FAILED:
             self._handle_node_failed_event(context, event)
             return

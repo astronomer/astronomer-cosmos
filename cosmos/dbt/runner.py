@@ -12,7 +12,12 @@ from typing import TYPE_CHECKING, Any
 from packaging.version import InvalidVersion, Version
 
 from cosmos.constants import DBT_DISTRIBUTION_NAMES
-from cosmos.dbt.project import change_working_directory, environ, exclude_dags_folder_from_sys_path
+from cosmos.dbt.project import (
+    change_working_directory,
+    environ,
+    exclude_dags_folder_from_sys_path,
+    override_sys_argv,
+)
 from cosmos.exceptions import CosmosDbtRunError
 from cosmos.log import get_logger
 
@@ -164,6 +169,8 @@ def run_command(
 ) -> dbtRunnerResult:
     """
     Invokes the dbt command programmatically.
+
+    Calls are sequential in one process. See ``override_sys_argv``.
     """
     # Exclude the dbt executable path from the command. This step is necessary because we are using the same
     # command that is used by `InvocationMode.SUBPROCESS`, and in that scenario the first command is necessarily the path
@@ -182,7 +189,8 @@ def run_command(
         logger.info("Trying to run dbtRunner with:\n %s\n in %s", cli_args, cwd)
         runner = get_runner(callbacks=callbacks)
         try:
-            result = runner.invoke(cli_args)
+            with override_sys_argv(command):
+                result = runner.invoke(cli_args)
         finally:
             # Reset dbt adapters to release semaphores (run on all exit paths)
             # See: https://github.com/astronomer/astronomer-cosmos/issues/2334

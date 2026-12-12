@@ -153,26 +153,41 @@ def test_run_command_calls_cleanup_dbt_adapters():
 
     fake_runner = MagicMock()
     original_argv = sys.argv
+    command = ["dbt", "deps"]
 
     def invoke(cli_args):
-        assert sys.argv == ["dbt", "deps"]
+        assert sys.argv == command
+        assert sys.argv is not command
+        sys.argv.append("--from-test")
         return fake_result
 
     fake_runner.invoke.side_effect = invoke
 
+    def get_runner(*args, **kwargs):
+        assert sys.argv is original_argv
+        return fake_runner
+
+    mock_logger = MagicMock()
+
+    def info(*args, **kwargs):
+        assert sys.argv is original_argv
+
+    mock_logger.info.side_effect = info
+
     with (
-        patch.object(dbt_runner, "get_runner", return_value=fake_runner),
+        patch.object(dbt_runner, "get_runner", side_effect=get_runner),
         patch.object(dbt_runner, "_cleanup_dbt_adapters") as mock_cleanup,
         patch.object(dbt_runner, "change_working_directory"),
         patch.object(dbt_runner, "environ"),
-        patch.object(dbt_runner, "logger"),
+        patch.object(dbt_runner, "logger", mock_logger),
     ):
         result = dbt_runner.run_command(
-            command=["dbt", "deps"],
+            command=command,
             env={},
             cwd="/tmp/project",
         )
     assert result is fake_result
+    assert command == ["dbt", "deps"]
     assert sys.argv is original_argv
     fake_runner.invoke.assert_called_once_with(["deps"])
     mock_cleanup.assert_called_once()
@@ -560,18 +575,6 @@ def test_extract_message_by_status_still_prefers_node_name():
 
     assert names == ["my_model"]
     assert messages == ["boom"]
-
-
-def test_override_sys_argv_restores_original_argv():
-    from cosmos.dbt.project import override_sys_argv
-
-    original_argv = sys.argv.copy()
-    test_command = ["dbt", "run", "--select", "my_model"]
-
-    with override_sys_argv(test_command):
-        assert sys.argv == test_command
-
-    assert sys.argv == original_argv
 
 
 class _DbtOssFreshnessStatus(str, Enum):

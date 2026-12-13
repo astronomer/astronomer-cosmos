@@ -671,6 +671,11 @@ class DbtGraph:
 
             if self.render_config.select:
                 ls_args.extend(["--select", *self.render_config.select])
+        else:
+            # A `default: true` entry in selectors.yml applies whenever dbt ls runs
+            # without selection criteria, silently narrowing this "unfiltered" call.
+            # Select everything explicitly so the whole project graph comes back.
+            ls_args.extend(["--select", "*"])
 
         self._add_vars_arg(ls_args)
 
@@ -853,6 +858,39 @@ class DbtGraph:
         else:
             self._save_cache_to_variable(cache_dict, "dbt ls")
 
+    def save_dbt_ls_unfiltered_cache(self, dbt_ls_output: str) -> None:
+        """Store the unfiltered dbt ls output next to the selection-keyed cache.
+
+        Ordering across excluded nodes needs the full project graph, which costs one
+        extra `dbt ls` on every cache-hit parse. The unfiltered output goes stale under
+        the same conditions as the selection-keyed one, so it rides in the same cache
+        dict under `dbt_ls_unfiltered_compressed` and shares its version. Without an
+        existing selection cache there is no version to attach it to, so skip.
+        """
+        if not self.should_use_dbt_ls_cache():
+            return
+        compressed_data = zlib.compress(dbt_ls_output.encode("utf-8"))
+        dbt_ls_unfiltered_compressed = base64.b64encode(compressed_data).decode("utf-8")
+        remote_cache_dir = _configure_remote_cache_dir()
+        if remote_cache_dir:
+            remote_cache_key_path = remote_cache_dir / self.cache_key / "dbt_ls_cache.json"
+            if not remote_cache_key_path.exists():
+                return
+            with remote_cache_key_path.open("r") as fp:
+                cache_dict = json.load(fp)
+            cache_dict["dbt_ls_unfiltered_compressed"] = dbt_ls_unfiltered_compressed
+            with remote_cache_key_path.open("w") as fp:
+                json.dump(cache_dict, fp)
+        else:
+            try:
+                cache_dict = Variable.get(self.cache_key, deserialize_json=True)
+            except Exception:  # noqa: BLE001 - any backend error means no usable cache entry
+                return
+            if not cache_dict:
+                return
+            cache_dict["dbt_ls_unfiltered_compressed"] = dbt_ls_unfiltered_compressed
+            self._save_cache_to_variable(cache_dict, "dbt ls unfiltered")
+
     def _get_dbt_ls_remote_cache(self, remote_cache_dir: Path | ObjectStoragePath) -> dict[str, str]:
         """Loads the remote cache for dbt ls."""
         cache_dict: dict[str, str] = {}
@@ -901,6 +939,11 @@ class DbtGraph:
                 # Missing 'dbt_ls_compressed' key indicates wrong cache type or corrupted cache
                 # Return empty dict to trigger cache miss and force fresh dbt ls run
                 cache_dict = {}
+
+            dbt_ls_unfiltered_compressed = cache_dict.pop("dbt_ls_unfiltered_compressed", None)
+            if dbt_ls_unfiltered_compressed and cache_dict:
+                encoded_data = base64.b64decode(dbt_ls_unfiltered_compressed.encode())
+                cache_dict["dbt_ls_unfiltered"] = zlib.decompress(encoded_data).decode()
 
         return cache_dict
 
@@ -955,10 +998,11 @@ class DbtGraph:
     ) -> dict[str, DbtNode]:
         """Runs dbt ls command and returns the parsed nodes.
 
-        When ``include_selection`` is False the select/exclude filters are left out, so the
-        command returns every node in the project. Used to restore ordering across excluded
-        nodes; the unfiltered output is never written to the dbt ls cache, which is keyed
-        on the selection arguments.
+        When ``include_selection`` is False the select/exclude filters are replaced by an
+        explicit all-nodes selection, so the command returns every node in the project
+        (a `default: true` selectors.yml entry would otherwise narrow it). Used to restore
+        ordering across excluded nodes; the unfiltered output is cached under its own key
+        alongside the selection-keyed dbt ls cache.
         """
 
         ls_command = [dbt_cmd, "ls", *self.dbt_ls_output_args]
@@ -971,6 +1015,8 @@ class DbtGraph:
 
         if include_selection and self.should_use_dbt_ls_cache():
             self.save_dbt_ls_cache(stdout)
+        elif not include_selection:
+            self.save_dbt_ls_unfiltered_cache(stdout)
 
         nodes = parse_dbt_ls_output(project_path, stdout)
         return nodes
@@ -981,7 +1027,10 @@ class DbtGraph:
             if self._has_unrendered_model_ancestors():
                 # Cached selected nodes are still valid; fetch only their missing lineage.
                 if self.profile_config:
-                    self._load_via_dbt_ls(reuse_selected_nodes=True)
+                    if self.unfiltered_nodes is None:
+                        # The cache predates unfiltered caching; backfill it with one
+                        # live run (which also stores it for the next parse).
+                        self._load_via_dbt_ls(reuse_selected_nodes=True)
                 else:
                     logger.warning(
                         "Some selected nodes depend on excluded models, seeds or snapshots, but their "
@@ -1032,6 +1081,11 @@ class DbtGraph:
                 nodes = parse_dbt_ls_output(project_path=project_path, ls_stdout=dbt_ls_cache)
                 self.nodes = nodes
                 self.filtered_nodes = nodes
+                dbt_ls_unfiltered = cache_dict.get("dbt_ls_unfiltered")
+                if dbt_ls_unfiltered:
+                    self.unfiltered_nodes = parse_dbt_ls_output(
+                        project_path=project_path, ls_stdout=dbt_ls_unfiltered
+                    )
                 logger.info("Cosmos performance: Cache hit for %s - %s", self.cache_key, current_version)
                 return True
         logger.info("Cosmos performance: Cache miss for %s - skipped", self.cache_key)
@@ -1595,10 +1649,16 @@ class DbtGraph:
 
         Sources are ignored on purpose: `dbt ls` never lists them, so their absence is
         expected rather than a selection gap.
+
+        Bridging rewires a rendered node to a *rendered* ancestor of its unrendered
+        parent, so it can only change something when at least two rendered non-test
+        nodes exist. A single-node selection (e.g. `select=["orders"]`) has no candidate
+        ancestor; skip the check there so it doesn't trigger a pointless extra `dbt ls`.
         """
-        for node in self.filtered_nodes.values():
-            if node.resource_type == DbtResourceType.TEST:
-                continue
+        rendered = [node for node in self.filtered_nodes.values() if node.resource_type != DbtResourceType.TEST]
+        if len(rendered) < 2:
+            return False
+        for node in rendered:
             for parent_id in node.depends_on:
                 if parent_id not in self.filtered_nodes and parent_id.split(".", 1)[0] in ("model", "seed", "snapshot"):
                     return True

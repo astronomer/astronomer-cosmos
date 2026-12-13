@@ -840,6 +840,35 @@ def test_calculate_leaves():
     assert leaves == [f"{DbtResourceType.MODEL.value}.{SAMPLE_PROJ_PATH.stem}.child"]
 
 
+def test_calculate_leaves_uses_bridged_task_parents():
+    # A node bridged over an excluded parent keeps the nearest selected ancestor as
+    # its task parent. calculate_leaves must read that bridged wiring: with the raw
+    # dbt lineage the ancestor has no rendered child and wrongly shows up as a leaf.
+    grandparent_node = DbtNode(
+        unique_id=f"{DbtResourceType.MODEL.value}.{SAMPLE_PROJ_PATH.stem}.grandparent",
+        resource_type=DbtResourceType.MODEL,
+        depends_on=[],
+        path_base=Path("."),
+        original_file_path=Path("."),
+        tags=[],
+        config={},
+    )
+    child_node = DbtNode(
+        unique_id=f"{DbtResourceType.MODEL.value}.{SAMPLE_PROJ_PATH.stem}.child",
+        resource_type=DbtResourceType.MODEL,
+        depends_on=[f"{DbtResourceType.MODEL.value}.{SAMPLE_PROJ_PATH.stem}.excluded_parent"],
+        path_base=Path("."),
+        original_file_path=Path("."),
+        tags=[],
+        config={},
+    )
+    child_node._bridged_task_parents = [grandparent_node.unique_id]
+
+    nodes = {node.unique_id: node for node in [grandparent_node, child_node]}
+    leaves = calculate_leaves(nodes.keys(), nodes)
+    assert leaves == [child_node.unique_id]
+
+
 @patch("cosmos.airflow.graph.logger.propagate", True)
 def test_create_task_metadata_unsupported(caplog):
     child_node = DbtNode(

@@ -4133,12 +4133,25 @@ class TestHasUnrenderedModelAncestors:
 
     def test_detects_model_gap(self):
         orders = _make_bridge_node("model.proj.orders", DbtResourceType.MODEL, ["model.proj.stg"])
-        graph = self._graph(orders, {orders.unique_id})
+        customers = _make_bridge_node("model.proj.customers", DbtResourceType.MODEL, [])
+        graph = DbtGraph(project=ProjectConfig())
+        graph.nodes = {orders.unique_id: orders, customers.unique_id: customers}
+        graph.filtered_nodes = graph.nodes
         assert graph._has_unrendered_model_ancestors() is True
+
+    def test_single_node_selection_never_has_a_bridgeable_gap(self):
+        # A gap only matters when an unrendered parent could lead to another *rendered*
+        # ancestor; with one rendered node there is no candidate, so no extra dbt ls.
+        orders = _make_bridge_node("model.proj.orders", DbtResourceType.MODEL, ["model.proj.stg"])
+        graph = self._graph(orders, {orders.unique_id})
+        assert graph._has_unrendered_model_ancestors() is False
 
     def test_ignores_source_references(self):
         orders = _make_bridge_node("model.proj.orders", DbtResourceType.MODEL, ["source.proj.src"])
-        graph = self._graph(orders, {orders.unique_id})
+        customers = _make_bridge_node("model.proj.customers", DbtResourceType.MODEL, [])
+        graph = DbtGraph(project=ProjectConfig())
+        graph.nodes = {orders.unique_id: orders, customers.unique_id: customers}
+        graph.filtered_nodes = graph.nodes
         assert graph._has_unrendered_model_ancestors() is False
 
     def test_ignores_test_nodes(self):
@@ -4269,7 +4282,10 @@ def test_load_via_dbt_ls_cache_hit_with_selection_gaps_fetches_only_lineage(tmp_
     command.assert_called_once()
     argv = command.call_args.args[0]
     assert argv[:2] == ["dbt", "ls"]
-    assert "--select" not in argv
+    # The lineage fetch selects everything explicitly (overriding any default
+    # selectors.yml entry) instead of applying the render-time selection
+    assert argv[argv.index("--select") + 1] == "*"
+    assert "tag:marts" not in argv
     assert "--exclude" not in argv
     assert "depends_on" in argv
     parse.assert_called_once_with(tmp_path, "full graph")
@@ -4311,16 +4327,23 @@ def test_run_dbt_ls_without_selection_omits_selection_args_and_cache(mock_run_co
         render_config=RenderConfig(select=["tag:x"], exclude=["tag:y"]),
     )
     graph.local_flags = []
-    with patch.object(DbtGraph, "save_dbt_ls_cache") as mock_save:
+    with (
+        patch.object(DbtGraph, "save_dbt_ls_cache") as mock_save,
+        patch.object(DbtGraph, "save_dbt_ls_unfiltered_cache") as mock_save_unfiltered,
+    ):
         graph.run_dbt_ls(
             dbt_cmd="dbt", project_path=Path("/tmp"), tmp_dir=Path("/tmp"), env_vars={}, include_selection=False
         )
     command = mock_run_command.call_args[0][0]
-    assert "--select" not in command
+    # The render-time selection is dropped, but an explicit all-nodes selection
+    # overrides any `default: true` selectors.yml entry
+    assert command[command.index("--select") + 1] == "*"
+    assert "tag:x" not in command
     assert "--exclude" not in command
     assert "--output-keys" in command
     assert "depends_on" in command[command.index("--output-keys") + 1 :]
     mock_save.assert_not_called()
+    mock_save_unfiltered.assert_called_once()
 
 
 @patch.object(DbtGraph, "load_via_dbt_ls_without_cache")
@@ -4328,8 +4351,93 @@ def test_run_dbt_ls_without_selection_omits_selection_args_and_cache(mock_run_co
 def test_load_via_dbt_ls_cache_hit_with_gaps_but_no_profile_keeps_cache(mock_cache, mock_live, caplog):
     graph = DbtGraph(project=ProjectConfig())
     orders = _make_bridge_node("model.proj.orders", DbtResourceType.MODEL, ["model.proj.stg"])
-    graph.filtered_nodes = {orders.unique_id: orders}
+    customers = _make_bridge_node("model.proj.customers", DbtResourceType.MODEL, [])
+    graph.filtered_nodes = {orders.unique_id: orders, customers.unique_id: customers}
     with caplog.at_level(logging.WARNING):
         graph.load_via_dbt_ls()
     mock_live.assert_not_called()
     assert "ordering cannot be restored from the dbt ls cache" in caplog.text
+
+
+@patch("cosmos.dbt.graph.Variable.set")
+@patch("cosmos.dbt.graph.Variable.get")
+def test_save_dbt_ls_unfiltered_cache_merges_into_selection_cache(mock_variable_get, mock_variable_set, tmp_path):
+    mock_variable_get.return_value = {"version": "v1", "dbt_ls_compressed": "selected"}
+    graph = DbtGraph(cache_identifier="something", project=ProjectConfig(dbt_project_path=tmp_path))
+    with patch.object(graph, "should_use_dbt_ls_cache", return_value=True):
+        graph.save_dbt_ls_unfiltered_cache("full graph output")
+    cache_dict = mock_variable_set.call_args[0][1]
+    # The unfiltered output rides alongside the selection cache, keeping its version
+    assert cache_dict["version"] == "v1"
+    assert cache_dict["dbt_ls_compressed"] == "selected"
+    decoded = zlib.decompress(base64.b64decode(cache_dict["dbt_ls_unfiltered_compressed"].encode())).decode()
+    assert decoded == "full graph output"
+
+
+@patch("cosmos.dbt.graph.Variable.set")
+@patch("cosmos.dbt.graph.Variable.get", return_value={})
+def test_save_dbt_ls_unfiltered_cache_skips_without_selection_cache(mock_variable_get, mock_variable_set, tmp_path):
+    graph = DbtGraph(cache_identifier="something", project=ProjectConfig(dbt_project_path=tmp_path))
+    with patch.object(graph, "should_use_dbt_ls_cache", return_value=True):
+        graph.save_dbt_ls_unfiltered_cache("full graph output")
+    mock_variable_set.assert_not_called()
+
+
+@patch("cosmos.dbt.graph.Variable.get")
+def test_get_dbt_ls_cache_returns_unfiltered_output_too(mock_variable_get):
+    def compress(text):
+        return base64.b64encode(zlib.compress(text.encode())).decode()
+
+    mock_variable_get.return_value = {
+        "dbt_ls_compressed": compress("selected"),
+        "dbt_ls_unfiltered_compressed": compress("everything"),
+    }
+    graph = DbtGraph(project=ProjectConfig())
+    cache_dict = graph.get_dbt_ls_cache()
+    assert cache_dict["dbt_ls"] == "selected"
+    assert cache_dict["dbt_ls_unfiltered"] == "everything"
+
+
+@patch("cosmos.dbt.graph.parse_dbt_ls_output")
+@patch("cosmos.dbt.graph.cache._calculate_dbt_ls_cache_current_version", return_value=1)
+@patch(
+    "cosmos.dbt.graph.DbtGraph.get_dbt_ls_cache",
+    return_value={"version": 1, "dbt_ls": "selected", "dbt_ls_unfiltered": "everything"},
+)
+@patch("cosmos.dbt.graph.DbtGraph.should_use_dbt_ls_cache", return_value=True)
+def test_load_via_dbt_ls_cache_hit_loads_cached_unfiltered_nodes(
+    mock_should_use, mock_get_cache, mock_version, mock_parse
+):
+    mock_parse.side_effect = lambda project_path, ls_stdout: {ls_stdout: {}}
+    graph = DbtGraph(project=ProjectConfig(dbt_project_path="/tmp"))
+    assert graph.load_via_dbt_ls_cache()
+    assert graph.nodes == {"selected": {}}
+    assert graph.unfiltered_nodes == {"everything": {}}
+
+
+def test_load_via_dbt_ls_cache_hit_with_cached_unfiltered_skips_live_run():
+    # The cached full graph makes the per-parse `dbt deps` + `dbt ls` unnecessary:
+    # bridging must work off the cache alone.
+    graph = DbtGraph(project=ProjectConfig(), profile_config=MagicMock())
+    customers = _make_bridge_node("model.proj.customers", DbtResourceType.MODEL, [])
+    stg = _make_bridge_node("model.proj.stg", DbtResourceType.MODEL, [customers.unique_id])
+    orders = _make_bridge_node("model.proj.orders", DbtResourceType.MODEL, [stg.unique_id])
+    selected = {orders.unique_id: orders, customers.unique_id: customers}
+    full = {node.unique_id: node for node in (orders, customers, stg)}
+
+    def load_cached_selection_and_lineage():
+        graph.nodes = selected
+        graph.filtered_nodes = selected
+        graph.unfiltered_nodes = full
+        graph.load_method = LoadMode.DBT_LS_CACHE
+        return True
+
+    with (
+        patch.object(graph, "load_via_dbt_ls_cache", side_effect=load_cached_selection_and_lineage),
+        patch.object(graph, "_load_via_dbt_ls") as mock_live,
+    ):
+        graph.load(method=LoadMode.DBT_LS)
+
+    mock_live.assert_not_called()
+    assert orders.depends_on == [stg.unique_id]
+    assert orders.task_depends_on == [customers.unique_id]

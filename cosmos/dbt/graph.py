@@ -1083,9 +1083,7 @@ class DbtGraph:
                 self.filtered_nodes = nodes
                 dbt_ls_unfiltered = cache_dict.get("dbt_ls_unfiltered")
                 if dbt_ls_unfiltered:
-                    self.unfiltered_nodes = parse_dbt_ls_output(
-                        project_path=project_path, ls_stdout=dbt_ls_unfiltered
-                    )
+                    self.unfiltered_nodes = parse_dbt_ls_output(project_path=project_path, ls_stdout=dbt_ls_unfiltered)
                 logger.info("Cosmos performance: Cache hit for %s - %s", self.cache_key, current_version)
                 return True
         logger.info("Cosmos performance: Cache miss for %s - skipped", self.cache_key)

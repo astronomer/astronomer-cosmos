@@ -2246,6 +2246,39 @@ def test_tag_selected_node_test_exist():
             assert node.has_non_detached_test is True
 
 
+@pytest.mark.parametrize(
+    "selector, expected",
+    [
+        ("customers,version:latest", {"model.model_version.customers.v1"}),
+        (
+            "version:latest",
+            {
+                "model.model_version.customers.v1",
+                "model.model_version.stg_customers.v2",
+                "model.model_version.stg_orders.v1",
+            },
+        ),
+    ],
+)
+def test_manifest_selects_declared_latest_versions(tmp_path, selector, expected):
+    # dbt treats version 1 as latest when latest_version is 1.0, even if v2 exists.
+    manifest = json.loads(SAMPLE_MANIFEST_MODEL_VERSION.read_text())
+    for version in (1, 2):
+        manifest["nodes"][f"model.model_version.customers.v{version}"]["latest_version"] = 1.0
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest))
+    project_path = DBT_PROJECTS_ROOT_DIR / "model_version"
+    dbt_graph = DbtGraph(
+        project=ProjectConfig(dbt_project_path=project_path, manifest_path=manifest_path),
+        render_config=RenderConfig(select=[selector]),
+        execution_config=ExecutionConfig(dbt_project_path=project_path),
+    )
+
+    dbt_graph.load_from_dbt_manifest()
+
+    assert set(dbt_graph.filtered_nodes) == expected
+
+
 @pytest.mark.integration
 @pytest.mark.parametrize("load_method", ["load_via_dbt_ls", "load_from_dbt_manifest"])
 def test_load_dbt_ls_and_manifest_with_model_version(load_method, postgres_profile_config):

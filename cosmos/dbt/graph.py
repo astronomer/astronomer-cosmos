@@ -142,6 +142,8 @@ class DbtNode:
     has_non_detached_test: bool = False
     downstream: list[str] = field(default_factory=lambda: [])
     fqn: list[str] | None = None
+    version: str | int | float | None = None
+    latest_version: str | int | float | None = None
 
     @property
     def file_path(self) -> Path:
@@ -528,6 +530,8 @@ def _build_dbt_node_from_manifest_resource(
             is_freshness_effective(node_dict.get("freshness")) if resource_type == DbtResourceType.SOURCE else False
         ),
         fqn=node_dict.get("fqn"),
+        version=node_dict.get("version"),
+        latest_version=node_dict.get("latest_version"),
     )
 
 

@@ -930,6 +930,22 @@ def test_select_nodes_by_at_operator_union():
     assert sorted(selected.keys()) == expected
 
 
+@pytest.mark.parametrize(
+    "selector, expected_nodes",
+    [
+        ("parent+,@tag:nightly", [parent_node, child_node, sibling1_node, sibling2_node, sibling3_node]),
+        ("tag:nightly,@tag:has_child", [child_node, sibling1_node, sibling2_node, sibling3_node]),
+    ],
+)
+def test_at_operator_in_intersections(selector, expected_nodes):
+    expected = {node.unique_id for node in expected_nodes}
+    selected = select_nodes(project_dir=SAMPLE_PROJ_PATH, nodes=sample_nodes, select=[selector])
+    remaining = select_nodes(project_dir=SAMPLE_PROJ_PATH, nodes=sample_nodes, exclude=[selector])
+
+    assert set(selected) == expected
+    assert set(remaining) == set(sample_nodes) - expected
+
+
 def test_select_nodes_by_at_operator_with_path():
     """Test @ operator with a path"""
     selected = select_nodes(project_dir=SAMPLE_PROJ_PATH, nodes=sample_nodes, select=["@gen2/models"])

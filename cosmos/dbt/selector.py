@@ -30,6 +30,7 @@ SOURCE_SELECTOR = "source:"
 EXPOSURE_SELECTOR = "exposure:"
 PACKAGE_SELECTOR = "package:"
 GROUP_SELECTOR = "group:"
+LATEST_VERSION_SELECTOR = "version:latest"
 RESOURCE_TYPE_SELECTOR = "resource_type:"
 EXCLUDE_RESOURCE_TYPE_SELECTOR = "exclude_resource_type:"
 PLUS_SELECTOR = "+"
@@ -172,6 +173,7 @@ class GraphSelector:
         source:source_name
         exclude_resource_type:resource_name
         exposure:exposure_name
+        version:latest
 
     https://docs.getdbt.com/reference/node-selection/graph-operators
     """
@@ -355,6 +357,15 @@ class GraphSelector:
                 root_nodes.update(
                     {node_id for node_id, node in nodes.items() if node.config.get("group") == group_selection}
                 )
+
+        elif self.node_name == LATEST_VERSION_SELECTOR:
+            root_nodes.update(
+                node_id
+                for node_id, node in nodes.items()
+                if node.resource_type == DbtResourceType.MODEL
+                and node.version is not None
+                and node.version == node.latest_version
+            )
 
         elif CONFIG_SELECTOR in self.node_name:
             config_selection_key, config_selection_value = self.node_name[len(CONFIG_SELECTOR) :].split(":")
@@ -1571,22 +1582,27 @@ def validate_filters(exclude: list[str], select: list[str]) -> None:
     """
     Validate select and exclude filters.
     """
-    filters = [["select", select], ["exclude", exclude]]
-    for filter_type, filter in filters:
-        for filter_parameter in filter:
-            if (
-                filter_parameter.startswith(PATH_SELECTOR)
-                or filter_parameter.startswith(TAG_SELECTOR)
-                or filter_parameter.startswith(FQN_SELECTOR)
-                or filter_parameter.startswith(RESOURCE_TYPE_SELECTOR)
-                or filter_parameter.startswith(EXCLUDE_RESOURCE_TYPE_SELECTOR)
-                or filter_parameter.startswith(SOURCE_SELECTOR)
-                or filter_parameter.startswith(EXPOSURE_SELECTOR)
-                or filter_parameter.startswith(PACKAGE_SELECTOR)
-                or filter_parameter.startswith(GROUP_SELECTOR)
-                or PLUS_SELECTOR in filter_parameter
-                or _is_supported_config_selector(filter_parameter)
-            ):
-                continue
-            elif ":" in filter_parameter:
-                raise CosmosValueError(f"Invalid {filter_type} filter: {filter_parameter}")
+    supported_prefixes = (
+        PATH_SELECTOR,
+        TAG_SELECTOR,
+        FQN_SELECTOR,
+        RESOURCE_TYPE_SELECTOR,
+        EXCLUDE_RESOURCE_TYPE_SELECTOR,
+        SOURCE_SELECTOR,
+        EXPOSURE_SELECTOR,
+        PACKAGE_SELECTOR,
+        GROUP_SELECTOR,
+    )
+    for filter_type, statements in (("select", select), ("exclude", exclude)):
+        for statement in statements:
+            for selector in statement.split(","):
+                item = selector.removeprefix(AT_SELECTOR)
+                if (
+                    ":" not in item
+                    or item.startswith(supported_prefixes)
+                    or item == LATEST_VERSION_SELECTOR
+                    or PLUS_SELECTOR in item
+                    or _is_supported_config_selector(item)
+                ):
+                    continue
+                raise CosmosValueError(f"Invalid {filter_type} filter: {statement}")

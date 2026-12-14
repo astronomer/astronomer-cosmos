@@ -598,7 +598,7 @@ def init_watcher_producer(operator: Any, kwargs: dict[str, Any]) -> str:
     # itself (the consumer sensors do), but it must build the URI map so each consumer can. Wired as
     # an explicit flag by _add_watcher_producer_task.
     operator._should_generate_model_uris = kwargs.pop(
-        "_should_generate_model_uris", kwargs.get("emit_datasets", settings.emit_datasets)
+        "_should_generate_model_uris", kwargs.get("emit_datasets", settings.emit_assets)
     )
     # manifest_filepath is threaded through task_args by cosmos.converter (from
     # ProjectConfig.manifest_path). The pod's own target/manifest.json lives inside the container and

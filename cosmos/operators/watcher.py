@@ -237,7 +237,7 @@ class DbtProducerWatcherOperator(DbtBuildMixin, DbtLocalBaseOperator):
         self.test_results_per_model: ResultsTestsPerModel = {}
         self._check_source_freshness: bool = kwargs.pop("_check_source_freshness", False)
         self._should_generate_model_uris: bool = kwargs.pop(
-            "_should_generate_model_uris", kwargs.get("emit_datasets", settings.emit_datasets)
+            "_should_generate_model_uris", kwargs.get("emit_datasets", settings.emit_assets)
         )
         self._freshness_callback: Callable[
             [Context, Any, TaskGroup | None, dict[str, DbtNode] | None, dict[str, Any] | None],

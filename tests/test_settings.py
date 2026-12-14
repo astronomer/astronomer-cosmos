@@ -40,16 +40,16 @@ def test_enable_hierarchical_naming_for_group_nodes_by_folder_defaults_to_false(
     assert settings.enable_hierarchical_naming_for_group_nodes_by_folder is False
 
 
-@patch.dict(os.environ, {"AIRFLOW__COSMOS__EMIT_DATASETS": "False"}, clear=True)
-def test_emit_datasets_env_var():
+@patch.dict(os.environ, {"AIRFLOW__COSMOS__EMIT_ASSETS": "False"}, clear=True)
+def test_emit_assets_env_var():
     reload(settings)
-    assert settings.emit_datasets is False
+    assert settings.emit_assets is False
 
 
 @patch.dict(os.environ, {}, clear=True)
-def test_emit_datasets_defaults_to_true():
+def test_emit_assets_defaults_to_true():
     reload(settings)
-    assert settings.emit_datasets is True
+    assert settings.emit_assets is True
 
 
 @pytest.fixture
@@ -66,9 +66,9 @@ def _restore_modules_bound_to_settings():
         module.__dict__.update(namespace)
 
 
-@patch.dict(os.environ, {"AIRFLOW__COSMOS__EMIT_DATASETS": "False"}, clear=True)
-def test_emit_datasets_setting_is_the_default_for_render_config_and_operators(_restore_modules_bound_to_settings):
-    """With ``[cosmos] emit_datasets`` set to False, ``RenderConfig()`` and operators should default to False.
+@patch.dict(os.environ, {"AIRFLOW__COSMOS__EMIT_ASSETS": "False"}, clear=True)
+def test_emit_assets_setting_is_the_default_for_render_config_and_operators(_restore_modules_bound_to_settings):
+    """With ``[cosmos] emit_assets`` set to False, ``RenderConfig()`` and operators should default to False.
 
     Both defaults are bound when ``cosmos.config`` and ``cosmos.operators.base`` are imported, so the
     test reloads them after reloading ``cosmos.settings`` under the patched environment.

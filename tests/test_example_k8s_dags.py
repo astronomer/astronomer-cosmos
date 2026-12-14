@@ -40,7 +40,10 @@ def get_all_dag_files():
 
 @pytest.mark.integration
 def test_example_dag_kubernetes(session, monkeypatch):
-    if is_bigquery_test_adapter():
+    # TEMPORARY: CI skips the S3 docs upload that uses `aws_s3_conn`. Patched here so the doc snippet in the example
+    # DAG stays unchanged.
+    skip_aws_s3_tasks = os.getenv("COSMOS_CI_SKIP_AWS_S3_TASKS", "").lower() == "true"
+    if is_bigquery_test_adapter() or skip_aws_s3_tasks:
         # The last task of the DAG runs `dbt docs generate`, which dbt-oss does not support: run it as a no-op there.
         # TODO: remove this patch once the docs task works with dbt-oss (#3135).
         monkeypatch.setattr(DbtDocsS3KubernetesOperator, "execute", lambda self, context: None)

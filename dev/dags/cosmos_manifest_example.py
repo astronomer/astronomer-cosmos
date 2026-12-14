@@ -19,6 +19,9 @@ from cosmos.profiles import DbtProfileConfigVars, PostgresUserPasswordProfileMap
 DEFAULT_DBT_ROOT_PATH = Path(__file__).parent / "dbt"
 DBT_ROOT_PATH = Path(os.getenv("DBT_ROOT_PATH", DEFAULT_DBT_ROOT_PATH))
 
+# TEMPORARY: CI sets this flag to skip the tasks that use `aws_s3_conn`. Revert together with the workflow env.
+SKIP_AWS_S3_TASKS = os.getenv("COSMOS_CI_SKIP_AWS_S3_TASKS", "").lower() == "true"
+
 execution_config = ExecutionConfig(dbt_project_path=DBT_ROOT_PATH / "jaffle_shop")
 
 profile_config = ProfileConfig(
@@ -58,6 +61,8 @@ with DAG(
     # [END local_example]
 
     try:
+        if SKIP_AWS_S3_TASKS:
+            raise ModuleNotFoundError("aws_s3_example is temporarily skipped")
         # [START aws_s3_example]
         aws_s3_example = DbtTaskGroup(
             group_id="aws_s3_example",

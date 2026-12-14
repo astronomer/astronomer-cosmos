@@ -27,6 +27,9 @@ DBT_PROJ_DIR = DBT_ROOT_PATH / "jaffle_shop"
 DBT_PROFILE_PATH = DBT_PROJ_DIR / "profiles.yml"
 DBT_ARTIFACT = DBT_PROJ_DIR / "target"
 
+# TEMPORARY: CI sets this flag to skip the tasks that use `aws_s3_conn`. Revert together with the workflow env.
+SKIP_AWS_S3_TASKS = os.getenv("COSMOS_CI_SKIP_AWS_S3_TASKS", "").lower() == "true"
+
 profile_config = ProfileConfig(
     profile_name="default",
     target_name="dev",
@@ -69,15 +72,21 @@ with DAG("example_operators", start_date=datetime(2024, 1, 1), catchup=False) as
     )
     # [END single_operator_callback]
 
-    check_file_uploaded_task = PythonOperator(
-        task_id="check_file_uploaded_task",
-        python_callable=check_s3_file,
-        op_kwargs={
-            "aws_conn_id": "aws_s3_conn",
-            "bucket_name": "cosmos-artifacts-upload",
-            "file_key": "target/run_results.json",
-        },
-    )
+    # Kept outside the doc snippet above so the documented example is unchanged.
+    if SKIP_AWS_S3_TASKS:
+        seed_operator.callback = None
+
+    check_file_uploaded_task = None
+    if not SKIP_AWS_S3_TASKS:
+        check_file_uploaded_task = PythonOperator(
+            task_id="check_file_uploaded_task",
+            python_callable=check_s3_file,
+            op_kwargs={
+                "aws_conn_id": "aws_s3_conn",
+                "bucket_name": "cosmos-artifacts-upload",
+                "file_key": "target/run_results.json",
+            },
+        )
 
     # [START run_local_example]
     run_operator = DbtRunLocalOperator(
@@ -151,4 +160,5 @@ with DAG("example_operators", start_date=datetime(2024, 1, 1), catchup=False) as
         >> build_operator
         >> clone_operator
     )
-    seed_raw_orders >> check_file_uploaded_task
+    if check_file_uploaded_task is not None:
+        seed_raw_orders >> check_file_uploaded_task

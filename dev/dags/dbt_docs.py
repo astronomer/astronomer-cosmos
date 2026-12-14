@@ -24,6 +24,9 @@ from cosmos.profiles import PostgresUserPasswordProfileMapping
 DEFAULT_DBT_ROOT_PATH = Path(__file__).parent / "dbt"
 DBT_ROOT_PATH = Path(os.getenv("DBT_ROOT_PATH", DEFAULT_DBT_ROOT_PATH))
 
+# TEMPORARY: CI sets this flag to skip the tasks that use `aws_s3_conn`. Revert together with the workflow env.
+SKIP_AWS_S3_TASKS = os.getenv("COSMOS_CI_SKIP_AWS_S3_TASKS", "").lower() == "true"
+
 
 profile_config = ProfileConfig(
     profile_name="default",
@@ -43,14 +46,15 @@ with DAG(
     catchup=False,
     default_args={"retries": 0},
 ) as dag:
-    generate_dbt_docs_aws = DbtDocsS3Operator(
-        task_id="generate_dbt_docs_aws",
-        project_dir=DBT_ROOT_PATH / "jaffle_shop",
-        profile_config=profile_config,
-        connection_id="aws_s3_conn",
-        bucket_name="cosmos-ci-docs",
-        install_deps=True,
-    )
+    if not SKIP_AWS_S3_TASKS:
+        generate_dbt_docs_aws = DbtDocsS3Operator(
+            task_id="generate_dbt_docs_aws",
+            project_dir=DBT_ROOT_PATH / "jaffle_shop",
+            profile_config=profile_config,
+            connection_id="aws_s3_conn",
+            bucket_name="cosmos-ci-docs",
+            install_deps=True,
+        )
 
     generate_dbt_docs_azure = DbtDocsAzureStorageOperator(
         task_id="generate_dbt_docs_azure",

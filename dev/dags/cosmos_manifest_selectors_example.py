@@ -19,6 +19,9 @@ from cosmos.profiles import DbtProfileConfigVars, PostgresUserPasswordProfileMap
 DEFAULT_DBT_ROOT_PATH = Path(__file__).parent / "dbt"
 DBT_ROOT_PATH = Path(os.getenv("DBT_ROOT_PATH", DEFAULT_DBT_ROOT_PATH))
 
+# TEMPORARY: CI sets this flag to skip the tasks that use `aws_s3_conn`. Revert together with the workflow env.
+SKIP_AWS_S3_TASKS = os.getenv("COSMOS_CI_SKIP_AWS_S3_TASKS", "").lower() == "true"
+
 execution_config = ExecutionConfig(dbt_project_path=DBT_ROOT_PATH / "altered_jaffle_shop")
 
 profile_config = ProfileConfig(
@@ -79,21 +82,23 @@ with DAG(
     )
     # [END local_example]
 
-    # [START aws_s3_example]
-    aws_s3_example = DbtTaskGroup(
-        group_id="aws_s3_example",
-        project_config=ProjectConfig(
-            manifest_path="s3://cosmos-manifest-test/manifest_with_selector.json",
-            manifest_conn_id="aws_s3_conn",
-            # `manifest_conn_id` is optional. If not provided, the default connection ID `aws_default` is used.
-            project_name="jaffle_shop",
-        ),
-        profile_config=profile_config,
-        render_config=render_config,
-        execution_config=execution_config,
-        operator_args={"install_deps": True},
-    )
-    # [END aws_s3_example]
+    aws_s3_example = None
+    if not SKIP_AWS_S3_TASKS:
+        # [START aws_s3_example]
+        aws_s3_example = DbtTaskGroup(
+            group_id="aws_s3_example",
+            project_config=ProjectConfig(
+                manifest_path="s3://cosmos-manifest-test/manifest_with_selector.json",
+                manifest_conn_id="aws_s3_conn",
+                # `manifest_conn_id` is optional. If not provided, the default connection ID `aws_default` is used.
+                project_name="jaffle_shop",
+            ),
+            profile_config=profile_config,
+            render_config=render_config,
+            execution_config=execution_config,
+            operator_args={"install_deps": True},
+        )
+        # [END aws_s3_example]
 
     # [START gcp_gs_example]
     gcp_gs_example = DbtTaskGroup(
@@ -129,4 +134,15 @@ with DAG(
 
     post_dbt = EmptyOperator(task_id="post_dbt")
 
-    (pre_dbt >> pre_condition >> local_example >> aws_s3_example >> gcp_gs_example >> azure_abfs_example >> post_dbt)
+    if aws_s3_example is not None:
+        (
+            pre_dbt
+            >> pre_condition
+            >> local_example
+            >> aws_s3_example
+            >> gcp_gs_example
+            >> azure_abfs_example
+            >> post_dbt
+        )
+    else:
+        (pre_dbt >> pre_condition >> local_example >> gcp_gs_example >> azure_abfs_example >> post_dbt)

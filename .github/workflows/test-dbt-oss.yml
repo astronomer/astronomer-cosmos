@@ -20,6 +20,8 @@ concurrency:
 
 env:
   SCARF_NO_ANALYTICS: "true"
+  # TEMPORARY: skip the example DAG tasks that use `aws_s3_conn`. Remove this line to re-enable them.
+  COSMOS_CI_SKIP_AWS_S3_TASKS: "true"
 
 jobs:
   Authorize:

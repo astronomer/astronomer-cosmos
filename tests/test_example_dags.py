@@ -171,6 +171,10 @@ def test_source_pruning_dag(session, seeded_altered_jaffle_shop):
     AIRFLOW_VERSION >= Version("3.1.0"),
     reason="https://github.com/astronomer/astronomer-cosmos/issues/2045",
 )
+@pytest.mark.skipif(
+    os.getenv("COSMOS_CI_SKIP_AWS_S3_TASKS", "").lower() == "true",
+    reason="TEMPORARY: this DAG checks the S3 remote target path, which uses `aws_s3_conn`.",
+)
 @patch.dict(
     os.environ,
     {"AIRFLOW__COSMOS__ENABLE_SETUP_ASYNC_TASK": "false", "AIRFLOW__COSMOS__ENABLE_TEARDOWN_ASYNC_TASK": "false"},

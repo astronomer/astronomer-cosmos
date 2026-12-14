@@ -13,6 +13,9 @@ from cosmos.profiles import PostgresUserPasswordProfileMapping
 DEFAULT_DBT_ROOT_PATH = Path(__file__).parent / "dbt"
 DBT_ROOT_PATH = Path(os.getenv("DBT_ROOT_PATH", DEFAULT_DBT_ROOT_PATH))
 
+# TEMPORARY: CI sets this flag to skip the tasks that use `aws_s3_conn`. Revert together with the workflow env.
+SKIP_AWS_S3_TASKS = os.getenv("COSMOS_CI_SKIP_AWS_S3_TASKS", "").lower() == "true"
+
 profile_config = ProfileConfig(
     profile_name="default",
     target_name="dev",
@@ -57,3 +60,8 @@ cosmos_callback_dag = DbtDag(
     default_args={"retries": 0},
 )
 # [END cosmos_callback_example]
+
+# Kept outside the doc snippet above so the documented example is unchanged.
+if SKIP_AWS_S3_TASKS:
+    for task in cosmos_callback_dag.tasks:
+        task.callback = None

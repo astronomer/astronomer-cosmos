@@ -4090,6 +4090,13 @@ def _test_in_its_own_folder_nodes() -> dict[str, DbtNode]:
     return _nodes_of(model, _node_at("models/d/schema.yml", DbtResourceType.TEST, [model]))
 
 
+def _cycle_through_unrendered_node_nodes() -> dict[str, DbtNode]:
+    # a and b form a cycle only through the exposure e, which Cosmos does not render without a node converter
+    x = _model_at("models/a/x.sql", [])
+    e = _node_at("models/b/e.yml", DbtResourceType.EXPOSURE, [x])
+    return _nodes_of(x, e, _model_at("models/a/y.sql", [e]))
+
+
 @pytest.mark.parametrize(
     "nodes, render_config_kwargs",
     [
@@ -4107,6 +4114,7 @@ def _test_in_its_own_folder_nodes() -> dict[str, DbtNode]:
             id="source_with_node_converter",
         ),
         pytest.param(_test_in_its_own_folder_nodes(), {}, id="test_in_its_own_folder"),
+        pytest.param(_cycle_through_unrendered_node_nodes(), {}, id="cycle_through_unrendered_node"),
     ],
 )
 def test_build_airflow_graph_merge_leaves_acyclic_folders_as_warn_renders_them(
@@ -4119,6 +4127,20 @@ def test_build_airflow_graph_merge_leaves_acyclic_folders_as_warn_renders_them(
 
     assert set(merge_dag.task_dict) == set(warn_dag.task_dict)
     assert set(merge_dag.task_group_dict) == set(warn_dag.task_group_dict)
+
+
+def test_build_airflow_graph_merge_skips_task_metadata_pass_without_a_cycle(hierarchical_naming_disabled):
+    with patch(
+        "cosmos.airflow.graph._get_rendered_task_or_group_ids", wraps=_get_rendered_task_or_group_ids
+    ) as get_rendered_ids:
+        _build_cross_folder_dag(
+            _test_in_its_own_folder_nodes(), folder_task_group_cycle_behavior=FolderTaskGroupCycleBehavior.MERGE
+        )
+        _build_cross_folder_dag(
+            _cycle_through_unrendered_node_nodes(), folder_task_group_cycle_behavior=FolderTaskGroupCycleBehavior.MERGE
+        )
+
+    assert get_rendered_ids.call_count == 1
 
 
 def _package_name_clash_nodes() -> dict[str, DbtNode]:
@@ -4145,31 +4167,61 @@ def _folder_name_clash_nodes() -> dict[str, DbtNode]:
     return _nodes_of(x, b, _model_at("models/a/a.sql", [b]), _model_at("models/x/y.sql", []))
 
 
+def _detached_test_clash_nodes() -> dict[str, DbtNode]:
+    # The detached test schema_test moves with the folder F into models, next to the TaskGroup of model schema_test
+    a, b, f = _model_at("models/A/a.sql", []), _model_at("models/B/b.sql", []), _model_at("models/F/f.sql", [])
+    schema_test = _model_at("models/A/schema_test.sql", [])
+    schema_test.has_non_detached_test = True
+    test = _node_at("models/schema.yml", DbtResourceType.TEST, [a, b])
+    return _nodes_of(a, b, _model_at("models/A/a2.sql", [f]), schema_test, test, f)
+
+
 @pytest.mark.parametrize(
-    "nodes, expected_message",
+    "nodes, render_config_kwargs, expected_message",
     [
         pytest.param(
             _package_name_clash_nodes(),
+            {},
             f"put model.pkg.x in the TaskGroup <models> next to model.{SAMPLE_PROJ_PATH.stem}.x",
             id="node",
         ),
         pytest.param(
             _merged_node_first_clash_nodes(),
+            {},
             f"put model.pkg.x in the TaskGroup <models> next to model.{SAMPLE_PROJ_PATH.stem}.x",
             id="merged_node_first",
         ),
         pytest.param(
             _folder_name_clash_nodes(),
+            {},
             f"put model.{SAMPLE_PROJ_PATH.stem}.x in the TaskGroup <models> next to the folder TaskGroup <models/x>",
             id="folder",
+        ),
+        pytest.param(
+            _detached_test_clash_nodes(),
+            {"should_detach_multiple_parents_tests": True, "test_behavior": TestBehavior.AFTER_EACH},
+            f"put test.{SAMPLE_PROJ_PATH.stem}.schema in the TaskGroup <models> next to "
+            f"model.{SAMPLE_PROJ_PATH.stem}.schema_test",
+            id="detached_test",
+        ),
+        pytest.param(
+            _root_cycle_nodes(),
+            {
+                "test_behavior": TestBehavior.AFTER_ALL,
+                "normalize_task_id": lambda node: "astro_shop_test" if node.name == "n" else f"{node.name}_run",
+            },
+            f"put model.{SAMPLE_PROJ_PATH.stem}.n in the TaskGroup <the root> next to the AFTER_ALL test task",
+            id="after_all_test",
         ),
     ],
 )
 def test_build_airflow_graph_merge_raises_when_merged_ids_would_clash(
-    hierarchical_naming_disabled, nodes, expected_message
+    hierarchical_naming_disabled, nodes, render_config_kwargs, expected_message
 ):
     with pytest.raises(CosmosValueError, match=expected_message):
-        _build_cross_folder_dag(nodes, folder_task_group_cycle_behavior=FolderTaskGroupCycleBehavior.MERGE)
+        _build_cross_folder_dag(
+            nodes, folder_task_group_cycle_behavior=FolderTaskGroupCycleBehavior.MERGE, **render_config_kwargs
+        )
 
 
 def test_build_airflow_graph_merge_does_nothing_without_group_nodes_by_folder(hierarchical_naming_disabled, caplog):

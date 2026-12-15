@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections import OrderedDict, defaultdict
 from collections.abc import Callable, Iterable
 from copy import deepcopy
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -76,6 +77,22 @@ class _FolderEdge(NamedTuple):
     parent_unit: str
     child_unit: str
     label: str
+
+
+class _TaskPlacement(NamedTuple):
+    """The id of a task or TaskGroup, with its folders before and after a merge, checked for id clashes."""
+
+    label: str
+    task_id: str | None
+    folders: tuple[str, ...]
+    merged_folders: tuple[str, ...]
+
+
+class _TestTaskIds(NamedTuple):
+    """The predicted ids of the detached test tasks, by node id, and of the AFTER_ALL test task."""
+
+    detached: dict[str, str | None]
+    after_all: str | None
 
 
 def _convert_list_to_str(value: list[str] | str | None) -> str | None:
@@ -1216,12 +1233,18 @@ def calculate_detached_node_name(node: DbtNode) -> str:
     # Note: this implementation currently relies on the fact that Airflow creates a new process
     # to parse each DAG both in the scheduler and also in the worker nodes. We logged a ticket to improved this:
     # https://github.com/astronomer/astronomer-cosmos/issues/1469
-    node_name = f"{node.resource_name.split('.')[0]}_test"
-    if not len(node_name) < AIRFLOW_MAX_ID_LENGTH:
+    node_name = _get_detached_node_short_name(node)
+    if node_name is None:
         global _counter
         node_name = f"detached_{_counter}_test"
         _counter += 1
     return node_name
+
+
+def _get_detached_node_short_name(node: DbtNode) -> str | None:
+    """Return the detached test's ``<name>_test`` id, or None when it is too long and a counter-based id is used."""
+    node_name = f"{node.resource_name.split('.')[0]}_test"
+    return node_name if len(node_name) < AIRFLOW_MAX_ID_LENGTH else None
 
 
 def _add_teardown_task(
@@ -1424,8 +1447,15 @@ def build_airflow_graph(
     folder_parts_by_node_id = (
         _calculate_merged_folder_parts(
             nodes,
-            _get_rendered_task_or_group_ids(nodes, render_config, execution_mode, task_args, test_indirect_selection),
-            detached_nodes,
+            partial(
+                _get_rendered_task_or_group_ids,
+                nodes,
+                render_config,
+                execution_mode,
+                task_args,
+                test_indirect_selection,
+            ),
+            _get_test_task_ids(detached_nodes, render_config, dbt_project_name),
             use_hierarchical_naming,
         )
         if group_nodes_by_folder
@@ -1662,10 +1692,28 @@ def _get_rendered_task_or_group_ids(
     return rendered_ids
 
 
+def _get_test_task_ids(
+    detached_nodes: dict[str, DbtNode], render_config: RenderConfig, dbt_project_name: str
+) -> _TestTaskIds:
+    """Predict the ids of the test tasks ``_add_test_tasks`` creates, or None when a converter or counter picks one."""
+    has_test_node_converter = DbtResourceType.TEST in (render_config.node_converters or {})
+    return _TestTaskIds(
+        detached={
+            node_id: None if has_test_node_converter else _get_detached_node_short_name(node)
+            for node_id, node in detached_nodes.items()
+        },
+        after_all=(
+            f"{dbt_project_name}_test"
+            if not has_test_node_converter and render_config.test_behavior == TestBehavior.AFTER_ALL
+            else None
+        ),
+    )
+
+
 def _calculate_merged_folder_parts(
     nodes: dict[str, DbtNode],
-    rendered_ids: dict[str, str | None],
-    detached_node_ids: Iterable[str],
+    get_rendered_ids: Callable[[], dict[str, str | None]],
+    test_task_ids: _TestTaskIds,
     use_hierarchical_naming: bool,
 ) -> dict[str, tuple[str, ...]]:
     """
@@ -1685,18 +1733,28 @@ def _calculate_merged_folder_parts(
             folder_path = group_folders.setdefault(cache_key, (*folder_path, part))
         folders[node_id] = folder_path
 
-    parts_by_unit = {node_id: folders[node_id] for node_id in rendered_ids}
     # Detached tests sit in the folder TaskGroup of the last node
     last_node_id = next(reversed(nodes), None)
-    if last_node_id is not None:
-        parts_by_unit.update({test_id: folders[last_node_id] for test_id in detached_node_ids})
-    edges = [
-        _FolderEdge(parts_by_unit[parent_id], parts_by_unit[node_id], parent_id, node_id, f"{parent_id} -> {node_id}")
-        for node_id in parts_by_unit
-        for parent_id in nodes[node_id].depends_on
-        if parent_id in parts_by_unit
-    ]
-    cycles = _find_folder_cycles(edges)
+
+    def find_cycles(node_ids: Iterable[str]) -> list[tuple[tuple[str, ...], set[str], list[str]]]:
+        parts_by_unit = {node_id: folders[node_id] for node_id in node_ids}
+        if last_node_id is not None:
+            parts_by_unit.update({test_id: folders[last_node_id] for test_id in test_task_ids.detached})
+        return _find_folder_cycles(
+            [
+                _FolderEdge(parts_by_unit[parent], parts_by_unit[child], parent, child, f"{parent} -> {child}")
+                for child in parts_by_unit
+                for parent in nodes[child].depends_on
+                if parent in parts_by_unit
+            ]
+        )
+
+    # Leaving out unrendered nodes only removes edges, so without a cycle among all nodes the per-node task metadata
+    # that tells which nodes render is not needed
+    if not find_cycles(node_id for node_id, node in nodes.items() if node.resource_type != DbtResourceType.TEST):
+        return {}
+    rendered_ids = get_rendered_ids()
+    cycles = find_cycles(rendered_ids)
     if not cycles:
         return {}
     units_by_scope: dict[tuple[str, ...], set[str]] = defaultdict(set)
@@ -1719,32 +1777,43 @@ def _calculate_merged_folder_parts(
         )
         for node_id, node_folders in folders.items()
     }
-    _raise_for_merged_task_id_clashes(rendered_ids, folders, merged_folders)
+    # The AFTER_ALL test task comes first, so a clash names the merged node rather than the test task that stays put
+    placements = [
+        _TaskPlacement(f"the AFTER_ALL test task <{test_task_ids.after_all}>", test_task_ids.after_all, (), ()),
+        *(
+            _TaskPlacement(node_id, rendered_id, folders[node_id], merged_folders[node_id])
+            for node_id, rendered_id in rendered_ids.items()
+        ),
+    ]
+    if last_node_id is not None:
+        placements.extend(
+            _TaskPlacement(test_id, task_id, folders[last_node_id], merged_folders[last_node_id])
+            for test_id, task_id in test_task_ids.detached.items()
+        )
+    _raise_for_merged_task_id_clashes(placements, merged_folders)
     # Every node with folders gets them, since walking a file path through the legacy group cache could recreate a
     # merged group. Nodes outside any folder keep their place.
     return {node_id: parts for node_id, parts in merged_folders.items() if folders[node_id]}
 
 
 def _raise_for_merged_task_id_clashes(
-    rendered_ids: dict[str, str | None],
-    folders: dict[str, tuple[str, ...]],
-    merged_folders: dict[str, tuple[str, ...]],
+    placements: list[_TaskPlacement], merged_folders: dict[str, tuple[str, ...]]
 ) -> None:
-    """Raise if a merged node would share its id with another node or a folder TaskGroup in its new TaskGroup."""
+    """Raise if a merged task or TaskGroup would share its id with another task or TaskGroup in its new TaskGroup."""
     owner_by_id: dict[tuple[tuple[str, ...], str], str] = {}
+    is_merged_by_label: dict[str, bool] = {}
     for node_folders in set(merged_folders.values()):
         for depth, part in enumerate(node_folders):
             owner_by_id[(node_folders[:depth], part)] = f"the folder TaskGroup <{'/'.join(node_folders[: depth + 1])}>"
-    for node_id, rendered_id in rendered_ids.items():
-        if rendered_id is None:
+    for placement in placements:
+        if placement.task_id is None:
             continue
-        owner = owner_by_id.setdefault((merged_folders[node_id], rendered_id), node_id)
-        is_merged = merged_folders[node_id] != folders[node_id]
-        is_owner_merged = owner in folders and merged_folders[owner] != folders[owner]
-        if owner != node_id and (is_merged or is_owner_merged):
+        is_merged_by_label[placement.label] = placement.merged_folders != placement.folders
+        owner = owner_by_id.setdefault((placement.merged_folders, placement.task_id), placement.label)
+        if owner != placement.label and (is_merged_by_label[placement.label] or is_merged_by_label.get(owner, False)):
             raise CosmosValueError(
-                f"FolderTaskGroupCycleBehavior.MERGE would put {node_id} in the TaskGroup "
-                f"<{'/'.join(merged_folders[node_id]) or 'the root'}> next to {owner}, so their Airflow ids would "
+                f"FolderTaskGroupCycleBehavior.MERGE would put {placement.label} in the TaskGroup "
+                f"<{'/'.join(placement.merged_folders) or 'the root'}> next to {owner}, so their Airflow ids would "
                 "clash. Rename one of them, or set RenderConfig.folder_task_group_cycle_behavior to "
                 f"FolderTaskGroupCycleBehavior.WARN or FolderTaskGroupCycleBehavior.RAISE. See {FOLDER_CYCLE_ISSUE_URL}."
             )

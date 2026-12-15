@@ -124,6 +124,36 @@ def new_test_dag(dag: DAG, expected_dag_state: DagRunState = DagRunState.SUCCESS
     return dr
 
 
+def clear_tasks_and_resume_dag_run(dag: DAG, dag_run: DagRun, task_ids: set[str]) -> None:
+    """Clear ``task_ids`` of a finished ``dag_run`` and run them again in the same DAG run, as a clear from the UI does.
+
+    ``dag.test()`` replaces an existing run of the same logical date, so it cannot resume one. This mirrors its
+    scheduling loop with Airflow's private ``_run_task``, and only supports Airflow 3.2 and newer.
+    """
+    from airflow import settings
+    from airflow.models.taskinstance import clear_task_instances
+    from airflow.sdk.definitions.dag import _run_task
+    from airflow.serialization.serialized_objects import DagSerialization
+    from airflow.utils.state import TaskInstanceState
+
+    session = settings.Session()
+    dag_run = session.merge(dag_run)
+    dag_run.dag = DagSerialization.deserialize_dag(DagSerialization.serialize_dag(dag))
+    task_instances_to_clear = [ti for ti in dag_run.get_task_instances(session=session) if ti.task_id in task_ids]
+    clear_task_instances(task_instances_to_clear, session, dag_run_state=DagRunState.RUNNING)
+    session.commit()
+
+    while dag_run.state == DagRunState.RUNNING:
+        session.expire_all()
+        schedulable_task_instances, _ = dag_run.update_state(session=session)
+        for task_instance in schedulable_task_instances:
+            task_instance.try_number += 1
+            task_instance.state = TaskInstanceState.SCHEDULED
+        session.commit()
+        for task_instance in schedulable_task_instances:
+            _run_task(ti=task_instance, task=dag.task_dict[task_instance.task_id], run_triggerer=True)
+
+
 def test_dag(
     dag,
     expected_dag_state: DagRunState = DagRunState.SUCCESS,

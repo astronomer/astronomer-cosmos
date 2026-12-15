@@ -20,6 +20,7 @@ Features
 Bug Fixes
 
 * Cosmos now resolves ``env_var()`` in the ``packages-install-path`` of ``dbt_project.yml`` with ``ProjectConfig.env_vars`` and the operator ``env`` before the worker environment, as dbt does. Previously a path that depended on a variable set only there was resolved to the wrong folder, so Cosmos symlinked the real packages folder into the temporary project and ``dbt deps`` failed with ``Cannot call rmtree on a symbolic link``. See #3172.
+* ``source:`` selectors now match the way dbt's source method does under ``LoadMode.DBT_MANIFEST`` and ``LoadMode.CUSTOM``: ``source:<source>`` selects every table of the source, ``source:<package>.<source>.<table>`` also checks the package, and each part accepts ``*`` wildcards. Previously only ``source:<source>.<table>`` matched, so ``select=["source:raw+"]`` rendered no task. **An** ``exclude`` **such as** ``exclude=["source:raw+"]`` **that used to match nothing now removes the source tables and their downstream models, so tasks can disappear from an existing DAG.** A value with more than three parts, which dbt rejects, now logs a warning. See #3212.
 * The Snowflake profile mappings now convert ``"true"`` and ``"false"`` strings (any case, surrounding whitespace ignored) in the connection Extra fields ``insecure_mode`` and ``client_session_keep_alive`` to booleans. Previously the string was copied to the dbt profile as is, for example from a connection defined as a URI, and every dbt task failed with ``'false' is not valid under any of the given schemas``. See #3217.
 
 1.16.1 (Unreleased)

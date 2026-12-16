@@ -669,7 +669,11 @@ class TestWatcherTriggerProducerUpForRetry:
                 events.append(event)
 
         assert len(events) == 1
-        assert events[0].payload == {"status": "failed", "reason": WatcherEventReason.PRODUCER_UP_FOR_RETRY}
+        assert events[0].payload == {
+            "status": "failed",
+            "reason": WatcherEventReason.PRODUCER_UP_FOR_RETRY,
+            "producer_state": "up_for_retry",
+        }
 
     @patch("cosmos.operators._watcher.triggerer.WatcherTrigger._log_startup_events")
     @pytest.mark.asyncio

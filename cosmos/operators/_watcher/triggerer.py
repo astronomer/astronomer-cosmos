@@ -299,7 +299,7 @@ class WatcherTrigger(BaseTrigger):
                     }
                 )
                 return
-            elif producer_task_state == ProducerTaskState.UP_FOR_RETRY:
+            elif is_producer_task_awaiting_retry(producer_task_state):
                 # No node status is available and the producer's retry self-skips without running dbt.
                 # End the trigger so the consumer falls back instead of polling until the self-skip lands.
                 logger.info(
@@ -308,7 +308,13 @@ class WatcherTrigger(BaseTrigger):
                     self.producer_task_id,
                     self.model_unique_id,
                 )
-                yield TriggerEvent({"status": EventStatus.FAILED, "reason": WatcherEventReason.PRODUCER_UP_FOR_RETRY})  # type: ignore[no-untyped-call]
+                yield TriggerEvent(  # type: ignore[no-untyped-call]
+                    {
+                        "status": EventStatus.FAILED,
+                        "reason": WatcherEventReason.PRODUCER_UP_FOR_RETRY,
+                        "producer_state": str(producer_task_state),
+                    }
+                )
                 return
             elif producer_task_state == ProducerTaskState.SUCCESS and dbt_node_status is None:
                 logger.info(

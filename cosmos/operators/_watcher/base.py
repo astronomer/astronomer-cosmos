@@ -799,7 +799,10 @@ class BaseConsumerSensor(BaseSensorOperator):
         if (
             self._should_fall_back_for_upstream_failure_skip(context["ti"], bool(event.get("upstream_failure_skip")))
             and (
-                is_producer_task_terminated(producer_task_state := self._get_producer_task_status(context))
+                # The producer's self-skipping retry may start before this task resumes, so use the trigger's view.
+                is_producer_task_terminated(
+                    producer_task_state := event.get("producer_state") or self._get_producer_task_status(context)
+                )
                 or is_producer_task_awaiting_retry(producer_task_state)
             )
             and self._fall_back_for_upstream_failure_skip(context)

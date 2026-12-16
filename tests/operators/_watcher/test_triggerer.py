@@ -218,7 +218,7 @@ class TestWatcherTrigger:
             (
                 {"status": "failed", "outlet_uris": []},
                 "failed",
-                {"status": "failed", "reason": WatcherEventReason.NODE_FAILED},
+                {"status": "failed", "reason": WatcherEventReason.NODE_FAILED, "producer_state": "failed"},
             ),
             (None, "failed", {"status": "failed", "reason": WatcherEventReason.PRODUCER_FAILED}),
             (None, "success", {"status": "success", "reason": WatcherEventReason.NODE_NOT_RUN}),
@@ -467,7 +467,11 @@ class TestWatcherTrigger:
         # the producer had terminated.
         assert sleep_mock.await_count == 2
         assert len(events) == 1
-        assert events[0].payload == {"status": "failed", "reason": WatcherEventReason.NODE_FAILED}
+        assert events[0].payload == {
+            "status": "failed",
+            "reason": WatcherEventReason.NODE_FAILED,
+            "producer_state": "failed",
+        }
 
     @pytest.mark.asyncio
     @patch("cosmos.operators._watcher.triggerer.WatcherTrigger._log_startup_events")
@@ -485,6 +489,7 @@ class TestWatcherTrigger:
         assert events[0].payload == {
             "status": "failed",
             "reason": WatcherEventReason.NODE_FAILED,
+            "producer_state": producer_state,
             "upstream_failure_skip": True,
         }
 
@@ -693,7 +698,11 @@ class TestWatcherTriggerProducerUpForRetry:
                 events.append(event)
 
         assert len(events) == 1
-        assert events[0].payload == {"status": "failed", "reason": WatcherEventReason.NODE_FAILED}
+        assert events[0].payload == {
+            "status": "failed",
+            "reason": WatcherEventReason.NODE_FAILED,
+            "producer_state": "up_for_retry",
+        }
 
     @patch("cosmos.operators._watcher.triggerer.WatcherTrigger._log_startup_events")
     @pytest.mark.asyncio

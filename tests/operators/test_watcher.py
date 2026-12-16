@@ -2418,6 +2418,26 @@ class TestDbtConsumerWatcherSensor:
 
         sensor._fallback_to_non_watcher_run.assert_called_once_with(1, context)
 
+    @pytest.mark.parametrize("producer_state_at_resume", ["scheduled", "queued", "running"])
+    def test_execute_complete_falls_back_when_producer_retry_starts_before_resume(self, producer_state_at_resume):
+        """The trigger saw the producer awaiting retry, so its retry starting before the consumer resumes changes nothing."""
+        sensor = self.make_sensor(retries=0)
+        sensor._get_producer_task_status.return_value = producer_state_at_resume
+        sensor._fallback_to_non_watcher_run = MagicMock(return_value=True)
+        context = self.make_context(self.make_xcom_ti(self.UPSTREAM_SKIP_XCOMS))
+
+        sensor.execute_complete(
+            context=context,
+            event={
+                "status": "failed",
+                "reason": WatcherEventReason.NODE_FAILED,
+                "upstream_failure_skip": True,
+                "producer_state": "up_for_retry",
+            },
+        )
+
+        sensor._fallback_to_non_watcher_run.assert_called_once_with(1, context)
+
     @pytest.mark.parametrize(
         "retries, event",
         [

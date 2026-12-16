@@ -25,9 +25,18 @@ Bug Fixes
 1.16.1 (Unreleased)
 -------------------
 
+Behaviour Changes
+
+* **An** ``exclude`` **such as** ``exclude=["source:raw+"]`` **that used to match nothing now removes the source tables and their downstream models, so tasks can disappear from an existing DAG.** A table whose name contains a dot (source ``raw``, table ``orders.v1``) can no longer be selected with ``source:raw.orders.v1``, which matched before and now selects nothing, with no warning, as in ``dbt ls``. See #3212.
+
 Enhancements
 
 * When the watcher producer stops before a model finishes, for example on a DAG run timeout, the model's watcher task now logs when the model started and which producer task log to search, instead of only ``No XCom value found``, by @tatiana in #3201
+
+Bug Fixes
+
+* ``source:`` selectors now match the way dbt's source method does under ``LoadMode.DBT_MANIFEST``: ``source:<source>`` selects every table of the source, ``source:<package>.<source>.<table>`` also checks the package, and each part accepts ``*`` wildcards. Previously only ``source:<source>.<table>`` matched, so ``select=["source:raw+"]`` rendered no task. A value with more than three parts, which dbt rejects, now logs a warning. See #3212.
+* Fix ``ExecutionMode.WATCHER`` tasks with ``retries=0`` failing when cleared together with a failed upstream task. A task whose node dbt skipped for an upstream failure now runs its dbt command on its first attempt, on the task's own queue even when ``watcher_dbt_retry_queue`` is set. This also applies outside a clear, for example after a failing source test, by @m1racoli in #3207
 
 1.16.0 (2026-11-03)
 -------------------

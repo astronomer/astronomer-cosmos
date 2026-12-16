@@ -924,15 +924,15 @@ class BaseConsumerSensor(BaseSensorOperator):
     def _should_fall_back_for_upstream_failure_skip(self, ti: Any, upstream_failure_skip: bool) -> bool:
         """Whether to build now a failed node that dbt skipped for an upstream failure, instead of on a retry.
 
-        Only when the task has ``retries`` configured, so a retry would fall back too. The node then gets
-        ``retries + 1`` real dbt runs, like a node that failed inside the producer, instead of losing try 1.
-        The caller must also check that the producer has terminated or is awaiting its self-skipping retry. See #3023.
+        dbt never ran the node, so building it is its first run, not a retry. It is left to a retry only when
+        ``watcher_dbt_retry_queue`` is set and a retry is left. The caller must also check that the producer
+        has terminated or is awaiting its self-skipping retry. See #3023 and #3206.
         """
-        if not self.retries:
-            return False
-        # The cluster policy moves only retries to the retry queue, so leave the build to the retry.
+        # The cluster policy moves only retries to the retry queue, so leave the build to the retry, if one will come.
         retry_queue = settings.watcher_dbt_retry_queue
-        if retry_queue and self.queue != retry_queue:
+        # Airflow 2 keeps a None assigned to ``retries`` after construction, for example by a cluster policy.
+        retries = self.retries or 0
+        if retry_queue and self.queue != retry_queue and ti.try_number <= retries:
             return False
         if self.is_test_sensor:
             # dbt never runs a model's tests when the model did not succeed.
@@ -943,7 +943,7 @@ class BaseConsumerSensor(BaseSensorOperator):
     def _fall_back_for_upstream_failure_skip(self, context: Context) -> bool:
         """Build the node that dbt skipped for an upstream failure now, instead of on a retry."""
         self.log.info(
-            "dbt skipped %s '%s' for an upstream failure, so it never ran. Running it now instead of on a retry.",
+            "dbt skipped %s '%s' for an upstream failure, so it never ran. Running it now.",
             self._resource_label.lower(),
             self.model_unique_id,
         )

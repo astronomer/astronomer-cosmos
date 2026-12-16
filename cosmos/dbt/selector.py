@@ -6,6 +6,7 @@ import inspect
 import re
 from collections import defaultdict
 from dataclasses import dataclass
+from fnmatch import fnmatch
 from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -116,6 +117,45 @@ def _node_matches_bare_identifier(node: DbtNode, identifier: str) -> bool:
         or node.name == identifier.replace(".", "_")
         or identifier in node.original_file_path.parent.parts
     )
+
+
+def _source_selector_parts(selector: str) -> tuple[str, str, str] | None:
+    """
+    Split a ``source:`` value into ``(package, source, table)`` patterns as dbt's ``SourceSelectorMethod`` does, or
+    return None for more than three parts, which dbt rejects as an invalid source selector.
+    """
+    parts = selector.split(".")
+    if len(parts) == 1:
+        return "*", parts[0], "*"
+    if len(parts) == 2:
+        return "*", parts[0], parts[1]
+    if len(parts) == 3:
+        return parts[0], parts[1], parts[2]
+    return None
+
+
+def _warn_if_invalid_source_selector(selector: str) -> None:
+    """Log a warning for a ``source:`` value that dbt rejects, so a typo does not silently select nothing."""
+    if _source_selector_parts(selector) is None:
+        logger.warning(
+            "Invalid source selector value %s selects nothing. Sources must be of the form <source_name>, "
+            "<source_name>.<table_name> or <package_name>.<source_name>.<table_name>.",
+            selector,
+        )
+
+
+def _source_selector_matches(node: DbtNode, selector: str) -> bool:
+    """
+    Port of dbt's ``SourceSelectorMethod``: ``source:<source>`` matches every table of the source,
+    ``source:<source>.<table>`` one table and ``source:<package>.<source>.<table>`` also checks the
+    package. Each part accepts ``*`` wildcards.
+    """
+    patterns = _source_selector_parts(selector)
+    if node.resource_type != DbtResourceType.SOURCE or patterns is None:
+        return False
+    package, source, table = patterns
+    source_name, _, table_name = node.resource_name.partition(".")
+    return fnmatch(node.package_name or "", package) and fnmatch(source_name, source) and fnmatch(table_name, table)
 
 
 def _check_nested_value_in_dict(dict_: dict[Any, Any], pattern: str) -> bool:
@@ -320,14 +360,9 @@ class GraphSelector:
 
         elif SOURCE_SELECTOR in self.node_name:
             source_selection = self.node_name[len(SOURCE_SELECTOR) :]
-
-            # match node.resource_type == SOURCE, node.resource_name == source_selection
+            _warn_if_invalid_source_selector(source_selection)
             root_nodes.update(
-                {
-                    node_id
-                    for node_id, node in nodes.items()
-                    if node.resource_type == DbtResourceType.SOURCE and node.resource_name == source_selection
-                }
+                {node_id for node_id, node in nodes.items() if _source_selector_matches(node, source_selection)}
             )
 
         elif EXPOSURE_SELECTOR in self.node_name:
@@ -660,6 +695,9 @@ class NodeSelector:
         if self.config.is_empty:
             return set(self.nodes.keys())
 
+        for source_selection in self.config.sources:
+            _warn_if_invalid_source_selector(source_selection)
+
         selected_nodes: set[str] = set()
         self.visited_nodes: set[str] = set()
 
@@ -783,12 +821,8 @@ class NodeSelector:
         return node.resource_type.value in self.config.exclude_resource_types
 
     def _is_source_matching(self, node: DbtNode) -> bool:
-        """Checks if the node's source is a subset of the config's source."""
-        if node.resource_type != DbtResourceType.SOURCE:
-            return False
-        if node.resource_name not in self.config.sources:
-            return False
-        return True
+        """Checks if the node matches any of the config's ``source:`` selectors."""
+        return any(_source_selector_matches(node, source) for source in self.config.sources)
 
     def _is_exposure_matching(self, node: DbtNode) -> bool:
         """Checks if the node's exposure is a subset of the config's exposure."""

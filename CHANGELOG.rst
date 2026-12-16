@@ -1,7 +1,7 @@
 Changelog
 =========
 
-1.16.1a2 (2026-12-15)
+1.16.1a2 (2026-12-17)
 ---------------------
 
 Behaviour Changes
@@ -28,6 +28,7 @@ Bug Fixes
 * Fall back in ``ExecutionMode.WATCHER`` consumer sensors, including deferrable ones, when the producer ends ``upstream_failed`` or ``removed``, instead of polling or waiting until the timeout. The consumers now run their own ``dbt run --select <node>``, which fails with the dbt error if the upstream data is broken. When clearing a producer that never ran, clear it together with its consumers, by @pankajkoti in #3219
 * Fix the deferrable ``DbtProducerWatcherKubernetesOperator`` after it resumes from deferral: it now replays the dbt pod log through its callbacks, so dbt severities are kept (errors are no longer logged as INFO) and per-model status reaches the consumers, and it restores its state and deletes the XCom backup, by @pankajastro in #3233
 * ``source:`` selectors now match the way dbt's source method does under ``LoadMode.DBT_MANIFEST``: ``source:<source>`` selects every table of the source, ``source:<package>.<source>.<table>`` also checks the package, and each part accepts ``*`` wildcards. Previously only ``source:<source>.<table>`` matched, so ``select=["source:raw+"]`` rendered no task. A value with more than three parts, which dbt rejects, now logs a warning, by @omarboukherys in #3213
+* Fix ``ExecutionMode.WATCHER`` tasks with ``retries=0`` failing when cleared together with a failed upstream task. A task whose node dbt skipped for an upstream failure now runs its dbt command on its first attempt, on the task's own queue even when ``watcher_dbt_retry_queue`` is set. This also applies outside a clear, for example after a failing source test, by @m1racoli in #3207
 
 Docs
 
@@ -41,6 +42,7 @@ Others
 
 * Copy only tracked files in the dbt project fixture used by tests, by @tatiana in #3202
 * Fix the Kubernetes operator flags test on ``kubernetes`` 37 or later (Airflow 3.4 CI), by @pankajastro in #3249
+* Add an integration test for clearing ``ExecutionMode.WATCHER`` nodes without retries, by @tatiana in #3266
 
 1.16.0 (2026-11-03)
 -------------------

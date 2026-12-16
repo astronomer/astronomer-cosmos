@@ -36,6 +36,7 @@ Enhancements
 Bug Fixes
 
 * ``source:`` selectors now match the way dbt's source method does under ``LoadMode.DBT_MANIFEST``: ``source:<source>`` selects every table of the source, ``source:<package>.<source>.<table>`` also checks the package, and each part accepts ``*`` wildcards. Previously only ``source:<source>.<table>`` matched, so ``select=["source:raw+"]`` rendered no task. A value with more than three parts, which dbt rejects, now logs a warning. See #3212.
+* Fix ``ExecutionMode.WATCHER`` tasks with ``retries=0`` failing when cleared together with a failed upstream task. A task whose node dbt skipped for an upstream failure now runs its dbt command on its first attempt, on the task's own queue even when ``watcher_dbt_retry_queue`` is set. This also applies outside a clear, for example after a failing source test, by @m1racoli in #3207
 
 1.16.0 (2026-11-03)
 -------------------

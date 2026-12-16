@@ -7,6 +7,7 @@ from enum import Enum
 from threading import Lock
 from typing import Any
 
+from cosmos.constants import AIRFLOW_VERSION
 from cosmos.log import get_logger
 
 logger = get_logger(__name__)
@@ -153,12 +154,15 @@ def is_producer_task_terminated(state: str | None) -> bool:
 
 
 def is_producer_task_awaiting_retry(state: str | None) -> bool:
-    """Return True when the producer is waiting on its own retry attempt.
+    """Return True when the producer is waiting on its own retry attempt and its node results are readable.
 
     A producer retry always self-skips (see ``DbtProducerWatcherOperator.execute``),
     so in this state the producer is alive but will never deliver new node results.
+
+    Airflow 3.4 stores XComs per attempt, so the results of the failed attempt are hidden until the retry restores
+    them. There the producer counts as still running and the consumers wait for its retry.
     """
-    return state == ProducerTaskState.UP_FOR_RETRY
+    return state == ProducerTaskState.UP_FOR_RETRY and AIRFLOW_VERSION < Version("3.4.0")
 
 
 def is_producer_task_still_running(state: str | None) -> bool:

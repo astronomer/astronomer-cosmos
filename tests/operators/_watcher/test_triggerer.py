@@ -13,6 +13,7 @@ _STARTUP_EVENTS = [{"name": "MainReportVersion", "msg": "Running with dbt=1.0.0"
 _real_import = __import__
 
 
+@pytest.mark.usefixtures("producer_xcoms_readable_while_awaiting_retry")
 class TestWatcherTrigger:
 
     def setup_method(self):
@@ -587,6 +588,7 @@ class TestBuildSuccessEvent:
         assert event == {"status": "success", "compiled_sql": "SELECT 1", "outlet_uris": ["uri://dataset1"]}
 
 
+@pytest.mark.usefixtures("producer_xcoms_readable_while_awaiting_retry")
 class TestWatcherTriggerProducerSkipped:
 
     def setup_method(self):
@@ -642,6 +644,7 @@ class TestWatcherTriggerProducerSkipped:
         mock_producer_status.assert_called_once()
 
 
+@pytest.mark.usefixtures("producer_xcoms_readable_while_awaiting_retry")
 class TestWatcherTriggerProducerUpForRetry:
     """Trigger behaviour while the producer waits on a retry that always self-skips (#3001)."""
 

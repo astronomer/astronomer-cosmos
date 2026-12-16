@@ -263,6 +263,8 @@ rendered, or when a user marks an upstream task as success, the task runs its db
    retry. A task whose node dbt skipped for an upstream failure, or whose node never reported a status, runs its
    dbt command on its first attempt
    (`#3001 <https://github.com/astronomer/astronomer-cosmos/issues/3001>`_).
+   On Airflow 3.4 and newer the consumer sensors still wait for the producer's retry, because Airflow keeps XComs
+   per attempt and the statuses of the failed attempt cannot be read until the retry restores them.
 
 When the ``DbtProducerWatcherOperator`` is triggered for a retry (``try_number > 1``), it raises
 ``AirflowSkipException`` instead of re-running the ``dbt build`` command. Before skipping, it restores

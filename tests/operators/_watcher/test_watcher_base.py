@@ -227,6 +227,7 @@ class TestBaseConsumerSensor:
             mock_log.assert_called_once()
 
 
+@pytest.mark.usefixtures("producer_xcoms_readable_while_awaiting_retry")
 class TestHandleNoDbtNodeStatus:
     """Tests for BaseConsumerSensor._handle_no_dbt_node_status."""
 
@@ -325,6 +326,7 @@ class TestHandleNoDbtNodeStatus:
         assert sensor.poke_retry_number == 0
 
 
+@pytest.mark.usefixtures("producer_xcoms_readable_while_awaiting_retry")
 class TestHandleRetry:
     """Tests for BaseConsumerSensor._handle_retry (#3001)."""
 
@@ -378,6 +380,7 @@ class TestHandleRetry:
         mock_fallback.assert_not_called()
 
 
+@pytest.mark.usefixtures("producer_xcoms_readable_while_awaiting_retry")
 class TestPokeWithProducerUpForRetry:
     """Full poke() flow for #3001: while the producer waits on a retry that self-skips,
     the consumer raises for a failed node before falling back on its own retry."""
@@ -464,6 +467,7 @@ class TestPokeWithProducerUpForRetry:
         mock_fallback.assert_not_called()
 
 
+@pytest.mark.usefixtures("producer_xcoms_readable_while_awaiting_retry")
 class TestExecuteCompleteProducerUpForRetry:
     """execute_complete handling of the PRODUCER_UP_FOR_RETRY trigger event (#3001)."""
 

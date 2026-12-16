@@ -1822,6 +1822,7 @@ def test_run_dbt_runner_callback_error_fails_producer_after_run(caplog):
 MODEL_UNIQUE_ID = "model.jaffle_shop.stg_orders"
 
 
+@pytest.mark.usefixtures("producer_xcoms_readable_while_awaiting_retry")
 class TestDbtConsumerWatcherSensor:
     def make_sensor(self, **kwargs):
         extra_context = {"dbt_node_config": {"unique_id": "model.jaffle_shop.stg_orders"}}
@@ -3675,6 +3676,10 @@ def test_dbt_task_group_watcher_after_each_recovers_skipped_nodes_on_first_try(f
 @pytest.mark.skipif(
     Version("3.0.0") <= AIRFLOW_VERSION < Version("3.2.0"),
     reason="dag.test() cannot run watcher retries on Airflow 3.0 and 3.1, as explained above.",
+)
+@pytest.mark.skipif(
+    AIRFLOW_VERSION >= Version("3.4.0"),
+    reason="Airflow 3.4 hides the XComs of the failed producer attempt, so consumers wait for the producer's retry.",
 )
 @pytest.mark.integration
 def test_dbt_task_group_watcher_builds_nodes_while_producer_awaits_retry(fresh_fail_once_state):

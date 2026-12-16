@@ -533,3 +533,130 @@ def test_producer_on_kill_pushes_unfinished_dbt_events_when_parent_on_kill_raise
         op.on_kill()
 
     ti.xcom_push.assert_called_once_with(key="model__pkg__my_model_dbt_event", value={"status": "started"})
+
+
+# --- Deferrable producer re-entry (#3254): mirrors the WATCHER_KUBERNETES re-entry tests from #3233 ---
+
+_DBT_FAILED_MODEL_LINE = (
+    '{"info": {"level": "error", "msg": "Database Error in model orders (models/orders.sql)", '
+    '"name": "LogModelResult", "ts": "2026-11-18T16:00:00.000000Z"}, '
+    '"data": {"node_info": {"unique_id": "model.pkg.orders", "node_status": "error", "resource_type": "model"}}}'
+)
+
+
+@pytest.fixture
+def variable_store():
+    """In-memory stand-in for the Airflow Variables the XCom backup persists to (the unit-test DB has none)."""
+    store: dict = {}
+    with (
+        patch("cosmos.operators._watcher.xcom.set_variable", side_effect=store.__setitem__),
+        patch("cosmos.operators._watcher.xcom.get_variable", side_effect=lambda k, default=None: store.get(k, default)),
+        patch("cosmos.operators._watcher.xcom.delete_variable", side_effect=lambda k: store.pop(k)),
+    ):
+        yield store
+
+
+def _run_deferrable_trigger_reentry(log_lines, status="failed", configure=None):
+    """Drive ``trigger_reentry`` on a fresh deferrable GKE producer (``execute()`` never ran), with the pod log stubbed."""
+    op = DbtProducerWatcherGcpGkeOperator(
+        project_dir=".",
+        profile_config=None,
+        image="dbt-image:latest",
+        deferrable=True,
+        get_logs=True,
+        **GKE_KWARGS,
+    )
+    if configure:
+        configure(op)
+    ti = MagicMock()
+    ti.xcom_pull.return_value = None
+    ti.dag_id = "dbt_dag"
+    ti.task.task_group.group_id = None
+    context = {"ti": ti, "run_id": "manual__1"}
+
+    pod = MagicMock()
+    pod.metadata.name = "dbt-pod"
+    pod.metadata.namespace = "default"
+    raw_logs = [(line + "\n").encode() for line in log_lines]
+
+    with (
+        patch.object(DbtProducerWatcherGcpGkeOperator, "hook", MagicMock(get_pod=MagicMock(return_value=pod))),
+        patch.object(DbtProducerWatcherGcpGkeOperator, "client", MagicMock()) as client,
+        patch.object(DbtProducerWatcherGcpGkeOperator, "_clean"),
+    ):
+        client.read_namespaced_pod_log.return_value = raw_logs
+        event = {"status": status, "name": "dbt-pod", "namespace": "default", "message": "Container state failed"}
+        try:
+            op.trigger_reentry(context, event)
+        except AirflowException:
+            pass
+    return ti
+
+
+def test_deferrable_producer_replays_dbt_errors_at_error_level(caplog, variable_store):
+    """dbt ``error`` events must keep their severity when the GKE producer replays the pod log after deferral."""
+    import logging
+
+    with caplog.at_level(logging.DEBUG):
+        _run_deferrable_trigger_reentry([_DBT_FAILED_MODEL_LINE])
+
+    # Ignore DEBUG records: Cosmos echoes the raw parsed line at DEBUG, which is not user-facing.
+    dbt_records = [
+        r for r in caplog.records if "Database Error in model orders" in r.getMessage() and r.levelno > logging.DEBUG
+    ]
+    assert dbt_records, "dbt error message was not logged at all"
+    assert all(r.levelno >= logging.ERROR for r in dbt_records), [(r.name, r.levelname) for r in dbt_records]
+
+
+def test_deferrable_producer_publishes_status_after_fresh_reentry(variable_store):
+    """Per-model status XCom must be published from the replayed log, using the context passed to re-entry."""
+    ti = _run_deferrable_trigger_reentry([_DBT_FAILED_MODEL_LINE])
+
+    pushed_keys = [call.kwargs.get("key") for call in ti.xcom_push.call_args_list]
+    assert "model__pkg__orders_status" in pushed_keys
+
+
+@patch("cosmos.dataset.compute_model_outlet_uris", return_value={"model.pkg.orders": ["postgres://h:5432/db.s.orders"]})
+@patch("cosmos.dataset.get_dataset_namespace", return_value="postgres://h:5432")
+def test_deferrable_reentry_restores_model_outlet_uris(mock_namespace, mock_compute, variable_store):
+    def configure(op):
+        op.profile_config = MagicMock()
+        op.manifest_filepath = "manifest.json"
+
+    ti = _run_deferrable_trigger_reentry([_DBT_FAILED_MODEL_LINE], configure=configure)
+
+    pushed = {call.kwargs["key"]: call.kwargs["value"] for call in ti.xcom_push.call_args_list}
+    assert pushed["model__pkg__orders_status"]["outlet_uris"] == ["postgres://h:5432/db.s.orders"]
+
+
+@patch("cosmos.settings.enable_watcher_reliable_retry", True)
+@patch("cosmos.operators._k8s_common._delete_xcom_backup")
+def test_deferrable_producer_deletes_xcom_backup_on_successful_reentry(mock_delete, variable_store):
+    ti = _run_deferrable_trigger_reentry([_DBT_FAILED_MODEL_LINE], status="success")
+
+    mock_delete.assert_called_once()
+    assert isinstance(ti._cosmos_xcom_backup_var_key, str)
+
+
+@patch("cosmos.settings.enable_watcher_reliable_retry", True)
+@patch("cosmos.operators._k8s_common._delete_xcom_backup")
+def test_deferrable_producer_keeps_xcom_backup_on_failed_reentry(mock_delete, variable_store):
+    ti = _run_deferrable_trigger_reentry([_DBT_FAILED_MODEL_LINE], status="failed")
+
+    mock_delete.assert_not_called()
+    assert "model__pkg__orders_status" in ti._cosmos_xcom_backup_buffer
+
+
+def test_deferrable_producer_ignores_provider_since_time(variable_store):
+    """The provider's ``since_time`` is ignored: the fresh instance must replay the whole log."""
+    op_holder = []
+
+    def configure(op):
+        op_holder.append(op)
+
+    with patch("cosmos.operators._k8s_common.replay_pod_logs_through_callbacks") as mock_replay:
+        _run_deferrable_trigger_reentry([_DBT_FAILED_MODEL_LINE], configure=configure)
+
+    mock_replay.assert_called_once()
+    assert mock_replay.call_args.args[0] is op_holder[0]
+    assert "since_time" not in mock_replay.call_args.kwargs

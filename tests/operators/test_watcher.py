@@ -3707,6 +3707,7 @@ def test_dbt_task_group_watcher_clear_with_downstream_builds_skipped_nodes_witho
     assert (tis[f"{group}.model_flaky.run"].state, tis[f"{group}.model_flaky.run"].try_number) == ("failed", 1)
     for task_id in task_ids_dbt_skipped:
         assert tis[task_id].state == "upstream_failed", task_id
+    producer_end_date_before_clear = tis[f"{group}.dbt_producer_watcher"].end_date
 
     model_flaky_run = dag.task_dict[f"{group}.model_flaky.run"]
     task_ids_to_clear = {model_flaky_run.task_id, *model_flaky_run.get_flat_relative_ids(upstream=False)}
@@ -3718,7 +3719,9 @@ def test_dbt_task_group_watcher_clear_with_downstream_builds_skipped_nodes_witho
     assert (tis[f"{group}.model_flaky.run"].state, tis[f"{group}.model_flaky.run"].try_number) == ("success", 2)
     for task_id in task_ids_dbt_skipped:
         assert (tis[task_id].state, tis[task_id].try_number) == ("success", 1), task_id
-    assert tis[f"{group}.dbt_producer_watcher"].try_number == 1
+    producer = tis[f"{group}.dbt_producer_watcher"]
+    assert (producer.state, producer.try_number) == ("failed", 1)
+    assert producer.end_date == producer_end_date_before_clear
 
 
 @pytest.mark.skipif(

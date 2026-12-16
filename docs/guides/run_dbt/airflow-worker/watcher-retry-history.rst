@@ -135,6 +135,16 @@ Task-level retry — consumer
        the consumer already runs on it), because the cluster policy moves only retries to that
        queue. Otherwise the consumer keeps the 1.15.0 behavior
        (`#3023 <https://github.com/astronomer/astronomer-cosmos/issues/3023>`_).
+   * - **1.16.1**
+     - Same as 1.16.0, except that consumers for nodes that dbt skipped due to upstream failure
+       (``upstream_failure``) run their fallback on attempt 1 with or without ``retries``. Before,
+       a task with ``retries=0`` failed on the status the producer had saved, for example when it
+       was cleared together with its failed upstream task, or when a user marked its upstream task
+       as success. One case still waits for the retry: when ``watcher_dbt_retry_queue`` is
+       configured, the consumer does not run on it yet and the task has a retry left, attempt 1
+       fails and the retry runs the dbt command on that queue. A task with no retry left runs it
+       on attempt 1, on its own queue
+       (`#3206 <https://github.com/astronomer/astronomer-cosmos/issues/3206>`_).
 
 The consumer rows above that mention nodes skipped due to upstream failure apply to dbt OSS as well as to
 dbt 1. dbt OSS does not emit the dbt 1 skip events, so the producer reads the ``MarkSkippedChildren`` event that dbt OSS

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import inspect
 import re
+import time
 from collections.abc import Callable
 from os import PathLike
 from typing import TYPE_CHECKING, Any, Protocol
@@ -201,6 +202,10 @@ def build_and_run_cmd(
     result = pod_operator_class.execute(operator, context)
     operator.log.info(result)
 
+
+# Bounded retry for reading the producer pod's log when replaying it on deferrable re-entry.
+_LOG_REPLAY_MAX_ATTEMPTS = 3
+_LOG_REPLAY_BACKOFF_SECONDS = 1.0
 
 # Pre-compiled regex patterns for warning detection (constant, compiled once)
 #
@@ -531,39 +536,69 @@ def replay_pod_logs_through_callbacks(
     The whole log is always replayed (the provider's ``since_time`` is deliberately not accepted): the producer
     is a fresh instance on re-entry, so skipping already-displayed lines would lose earlier models' statuses
     and test results. Status XCom pushes are idempotent, so re-reading is safe.
+
+    A failed log read is retried up to ``_LOG_REPLAY_MAX_ATTEMPTS`` times, re-reading the log from the start
+    each time. If every attempt fails, ``AirflowException`` is raised so the task fails instead of succeeding
+    with incomplete watcher state. It must not be the original ``HTTPError`` / ``ApiException``:
+    ``cncf.kubernetes`` 10.16.0+ catches those around ``_write_logs`` in ``trigger_reentry`` and only logs a
+    warning.
     """
-    from airflow.providers.cncf.kubernetes.callbacks import ExecutionMode
     from kubernetes.client.exceptions import ApiException
     from urllib3.exceptions import HTTPError
 
-    try:
-        raw_logs = operator.client.read_namespaced_pod_log(
-            name=pod.metadata.name,
-            namespace=pod.metadata.namespace,
-            container=operator.base_container_name,
-            follow=follow,
-            timestamps=False,
-            _preload_content=False,
-        )
-        for raw_line in raw_logs:
-            line = raw_line.decode("utf-8", errors="backslashreplace").rstrip("\n")
-            if not line:
-                continue
-            for callback in operator.callbacks:
-                callback.progress_callback(
-                    line=line,
-                    client=operator.client,
-                    mode=ExecutionMode.SYNC,
-                    container_name=operator.base_container_name,
-                    timestamp=None,
-                    pod=pod,
-                    **operator.pod_manager._extra_kwargs_for(callback),
+    for attempt in range(1, _LOG_REPLAY_MAX_ATTEMPTS + 1):
+        try:
+            _replay_pod_log_once(operator, pod, follow=follow)
+            return
+        except (HTTPError, ApiException) as e:
+            reason = e.reason if isinstance(e, ApiException) else e
+            if attempt == _LOG_REPLAY_MAX_ATTEMPTS:
+                operator.log.error(
+                    "Reading of logs failed after %s attempts with error %r; failing the task so the "
+                    "watcher state is not left incomplete.",
+                    attempt,
+                    reason,
                 )
-    except (HTTPError, ApiException) as e:
-        operator.log.warning(
-            "Reading of logs interrupted with error %r. Set log level to DEBUG for traceback.",
-            e if not isinstance(e, ApiException) else e.reason,
-        )
+                raise AirflowException(
+                    f"Reading the producer pod's log failed after {attempt} attempts: {reason!r}"
+                ) from e
+            delay = _LOG_REPLAY_BACKOFF_SECONDS * 2 ** (attempt - 1)
+            operator.log.warning(
+                "Reading of logs interrupted with error %r (attempt %s/%s); will retry in %ss.",
+                reason,
+                attempt,
+                _LOG_REPLAY_MAX_ATTEMPTS,
+                delay,
+            )
+            time.sleep(delay)
+
+
+def _replay_pod_log_once(operator: Any, pod: Any, *, follow: bool) -> None:
+    """Read the producer pod's full log once and pass each non-empty line to the operator's callbacks."""
+    from airflow.providers.cncf.kubernetes.callbacks import ExecutionMode
+
+    raw_logs = operator.client.read_namespaced_pod_log(
+        name=pod.metadata.name,
+        namespace=pod.metadata.namespace,
+        container=operator.base_container_name,
+        follow=follow,
+        timestamps=False,
+        _preload_content=False,
+    )
+    for raw_line in raw_logs:
+        line = raw_line.decode("utf-8", errors="backslashreplace").rstrip("\n")
+        if not line:
+            continue
+        for callback in operator.callbacks:
+            callback.progress_callback(
+                line=line,
+                client=operator.client,
+                mode=ExecutionMode.SYNC,
+                container_name=operator.base_container_name,
+                timestamp=None,
+                pod=pod,
+                **operator.pod_manager._extra_kwargs_for(callback),
+            )
 
 
 def inject_watcher_callback(kwargs: dict[str, Any]) -> None:

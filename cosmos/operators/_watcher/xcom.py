@@ -122,8 +122,11 @@ def _persist_backup(var_key: str, backup_buffer: dict[str, Any]) -> None:
     """Write the whole backup buffer to an Airflow Variable."""
     if not backup_buffer:
         return
-    set_variable(var_key, _encode_backup(backup_buffer))
-    logger.debug("Persisted %d XCom entries to Variable '%s'", len(backup_buffer), var_key)
+    encoded_backup = _encode_backup(backup_buffer)
+    set_variable(var_key, encoded_backup)
+    logger.info(
+        "SPIKE backup Variable '%s' written: %d entries, %d bytes", var_key, len(backup_buffer), len(encoded_backup)
+    )
 
 
 def _persist_backup_row(ti: Any, key: str, value: Any) -> None:
@@ -205,7 +208,9 @@ def _backup_xcom_to_variable(context: Any) -> None:
     if not isinstance(var_key, str):
         return
 
-    if getattr(ti, TASK_STATE_STORE_TI_ATTRIBUTE, None) is not None:
+    if AIRFLOW_VERSION >= Version("3.4.0"):
+        backup_buffer = getattr(ti, "_cosmos_xcom_backup_buffer", {})
+    elif getattr(ti, TASK_STATE_STORE_TI_ATTRIBUTE, None) is not None:
         if ti._cosmos_xcom_backup_open_row_persisted:
             return
         backup_buffer = ti._cosmos_xcom_backup_open_row
@@ -214,6 +219,13 @@ def _backup_xcom_to_variable(context: Any) -> None:
     _persist_backup(var_key, backup_buffer)
     if backup_buffer:
         logger.debug("Backed up %d XCom entries to Variable '%s'", len(backup_buffer), var_key)
+
+
+def read_producer_xcom_backup_variable(dag_id: str, producer_task_id: str, run_id: str) -> dict[str, Any] | None:
+    """SPIKE: return the producer's backup entries from its Variable, or None when it is not there."""
+    producer_task_group_id = producer_task_id.rpartition(".")[0] or None
+    compressed = get_variable(_xcom_backup_variable_key(dag_id, producer_task_group_id, run_id), default=None)
+    return None if compressed is None else _decode_backup(compressed)
 
 
 def _compose_backup_callback(existing: Any) -> Any:

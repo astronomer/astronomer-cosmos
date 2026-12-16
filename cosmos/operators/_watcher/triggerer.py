@@ -127,8 +127,11 @@ class WatcherTrigger(BaseTrigger):
         )
         if AIRFLOW_VERSION < Version("3.0.0"):
             return await self.get_xcom_val_af2(key)
-        else:
-            return await self.get_xcom_val_af3(key)
+        value = await self.get_xcom_val_af3(key)
+        producer_backup_entries = getattr(self, "_producer_backup_entries", None)
+        if value is None and isinstance(producer_backup_entries, dict):
+            return producer_backup_entries.get(key)
+        return value
 
     async def _get_node_status(self) -> Any | None:
         """Return the dbt node status from XCom.
@@ -190,7 +193,31 @@ class WatcherTrigger(BaseTrigger):
         if fetch_state is None:
             return None
 
-        return await sync_to_async(fetch_state)()
+        producer_task_state = await sync_to_async(fetch_state)()
+        if producer_task_state != ProducerTaskState.UP_FOR_RETRY or AIRFLOW_VERSION < Version("3.4.0"):
+            return producer_task_state
+
+        # SPIKE: on Airflow 3.4+, act on up_for_retry only when the backup Variable holds this node's status.
+        from cosmos.operators._watcher.xcom import read_producer_xcom_backup_variable
+
+        entries = await sync_to_async(read_producer_xcom_backup_variable)(
+            self.dag_id, self.producer_task_id, self.run_id
+        )
+        if self.is_test_sensor:
+            from cosmos.operators._watcher.aggregation import get_tests_status_xcom_key
+
+            status_key = get_tests_status_xcom_key(self.model_unique_id)
+        else:
+            status_key = get_status_xcom_key(self.model_unique_id)
+        if entries is None:
+            logger.info("SPIKE trigger: producer is up_for_retry, backup Variable missing, keep waiting")
+            return "running"
+        if status_key not in entries:
+            logger.info("SPIKE trigger: producer is up_for_retry, backup has no status for this node, keep waiting")
+            return "running"
+        logger.info("SPIKE trigger: producer is up_for_retry, using %d backup entries from the Variable", len(entries))
+        self._producer_backup_entries = entries
+        return producer_task_state
 
     async def _log_startup_events(self) -> None:
         """Wait for dbt_startup_events from producer (pushed early in runner callback; from log in subprocess) and log versions."""

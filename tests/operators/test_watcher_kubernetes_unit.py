@@ -764,18 +764,57 @@ def test_replay_pod_logs_skips_empty_lines_and_forwards_follow():
     assert op.client.read_namespaced_pod_log.call_args.kwargs["follow"] is True
 
 
-@pytest.mark.parametrize(
-    "error",
-    [ApiException(status=500, reason="Internal Server Error"), HTTPError("connection reset")],
-)
-def test_replay_pod_logs_logs_warning_instead_of_raising_on_read_error(error):
-    op, callback = _replay_operator(read_side_effect=error)
+_READ_ERRORS = [ApiException(status=500, reason="Internal Server Error"), HTTPError("connection reset")]
+
+
+@pytest.mark.parametrize("error", _READ_ERRORS)
+@patch("cosmos.operators._k8s_common.time.sleep")
+def test_replay_pod_logs_retries_transient_read_error_and_recovers(mock_sleep, error):
+    op, callback = _replay_operator(read_side_effect=[error, [b"first\n", b"second\n"]])
 
     _k8s_common.replay_pod_logs_through_callbacks(op, MagicMock())
 
-    callback.progress_callback.assert_not_called()
+    assert op.client.read_namespaced_pod_log.call_count == 2
+    assert [c.kwargs["line"] for c in callback.progress_callback.call_args_list] == ["first", "second"]
+    mock_sleep.assert_called_once_with(_k8s_common._LOG_REPLAY_BACKOFF_SECONDS)
     op.log.warning.assert_called_once()
-    assert "will retry" not in op.log.warning.call_args.args[0]
+    assert "will retry" in op.log.warning.call_args.args[0]
+    op.log.error.assert_not_called()
+
+
+@pytest.mark.parametrize("error", _READ_ERRORS)
+@patch("cosmos.operators._k8s_common.time.sleep")
+def test_replay_pod_logs_raises_after_exhausting_retries(mock_sleep, error):
+    op, callback = _replay_operator(read_side_effect=error)
+
+    # Not the original error type: the provider's ``trigger_reentry`` swallows HTTPError / ApiException.
+    with pytest.raises(AirflowException, match="failed after 3 attempts") as exc_info:
+        _k8s_common.replay_pod_logs_through_callbacks(op, MagicMock())
+
+    assert exc_info.value.__cause__ is error
+    assert op.client.read_namespaced_pod_log.call_count == _k8s_common._LOG_REPLAY_MAX_ATTEMPTS
+    # Exponential backoff between attempts, and no sleep after the final one.
+    assert [c.args[0] for c in mock_sleep.call_args_list] == [
+        _k8s_common._LOG_REPLAY_BACKOFF_SECONDS * 2**i for i in range(_k8s_common._LOG_REPLAY_MAX_ATTEMPTS - 1)
+    ]
+    callback.progress_callback.assert_not_called()
+    op.log.error.assert_called_once()
+
+
+@patch("cosmos.operators._k8s_common.time.sleep")
+def test_replay_pod_logs_rereads_full_log_after_mid_stream_failure(mock_sleep):
+    """A failure while iterating the stream re-reads from the start; repeated status pushes are idempotent."""
+
+    def interrupted_stream():
+        yield b"first\n"
+        raise HTTPError("connection reset")
+
+    op, callback = _replay_operator(read_side_effect=[interrupted_stream(), [b"first\n", b"second\n"]])
+
+    _k8s_common.replay_pod_logs_through_callbacks(op, MagicMock())
+
+    assert [c.kwargs["line"] for c in callback.progress_callback.call_args_list] == ["first", "first", "second"]
+    mock_sleep.assert_called_once()
 
 
 @patch("cosmos.settings.enable_watcher_reliable_retry", True)
@@ -799,6 +838,39 @@ def test_deferrable_producer_keeps_xcom_backup_on_failed_reentry(mock_delete, va
     assert (
         "model__pkg__orders_status" in ti._cosmos_xcom_backup_buffer
     ), "status XCom pushes should be buffered for the failure-path flush"
+
+
+@patch("cosmos.settings.enable_watcher_reliable_retry", True)
+@patch("cosmos.operators._k8s_common._delete_xcom_backup")
+@patch("cosmos.operators._k8s_common.time.sleep")
+def test_deferrable_producer_fails_when_log_replay_keeps_failing(mock_sleep, mock_delete, variable_store):
+    """Through the provider's real ``trigger_reentry``: a pod that succeeded but whose log can't be read must not
+    finish green with missing statuses, and its XCom backup must be kept."""
+    op = DbtProducerWatcherKubernetesOperator(
+        project_dir=".", profile_config=None, image="dbt-image:latest", deferrable=True, get_logs=True
+    )
+    ti = MagicMock()
+    ti.xcom_pull.return_value = None
+    ti.dag_id = "dbt_dag"
+    ti.task.task_group.group_id = None
+    context = {"ti": ti, "run_id": "manual__1"}
+    pod = MagicMock()
+    pod.metadata.name = "dbt-pod"
+    pod.metadata.namespace = "default"
+
+    with (
+        patch.object(DbtProducerWatcherKubernetesOperator, "hook", MagicMock(get_pod=MagicMock(return_value=pod))),
+        patch.object(DbtProducerWatcherKubernetesOperator, "client", MagicMock()) as client,
+        patch.object(DbtProducerWatcherKubernetesOperator, "_clean") as clean,
+    ):
+        client.read_namespaced_pod_log.side_effect = HTTPError("connection reset")
+        event = {"status": "success", "name": "dbt-pod", "namespace": "default", "message": ""}
+        with pytest.raises(AirflowException, match="failed after 3 attempts"):
+            op.trigger_reentry(context, event)
+
+    assert client.read_namespaced_pod_log.call_count == _k8s_common._LOG_REPLAY_MAX_ATTEMPTS
+    clean.assert_called_once()  # the provider still cleans up the pod
+    mock_delete.assert_not_called()
 
 
 @patch("cosmos.settings.enable_watcher_reliable_retry", False)

@@ -37,6 +37,7 @@ Bug Fixes
 
 * ``source:`` selectors now match the way dbt's source method does under ``LoadMode.DBT_MANIFEST``: ``source:<source>`` selects every table of the source, ``source:<package>.<source>.<table>`` also checks the package, and each part accepts ``*`` wildcards. Previously only ``source:<source>.<table>`` matched, so ``select=["source:raw+"]`` rendered no task. A value with more than three parts, which dbt rejects, now logs a warning. See #3212.
 * Fix ``ExecutionMode.WATCHER`` tasks with ``retries=0`` failing when cleared together with a failed upstream task. A task whose node dbt skipped for an upstream failure now runs its dbt command on its first attempt, on the task's own queue even when ``watcher_dbt_retry_queue`` is set. This also applies outside a clear, for example after a failing source test, by @m1racoli in #3207
+* Fix ``ExecutionMode.WATCHER`` tasks waiting for the producer task's retry before they recover a node. While the producer is ``up_for_retry`` its next attempt only skips, so the tasks now act as they do after that skip: a task whose node failed fails its first attempt and runs its dbt command on its retry, and a task whose node dbt skipped for an upstream failure, or whose node never reported a status, runs its dbt command on its first attempt. Previously each of them waited for the producer's ``retry_delay``, by @goingforstudying-ctrl and @tatiana in #3003
 
 1.16.0 (2026-11-03)
 -------------------
@@ -184,7 +185,6 @@ Others
 * Enable and unskip more integration tests in the dbt-oss CI jobs by @pankajastro and @pankajkoti in #3090, #3093, #3097, #3098, #3100, #3102, #3106, #3107, #3110, #3114, #3115, #3116, #3118, #3120, #3121, #3122, #3125, #3126, #3127, #3128, and #3129
 * Run the test workflows on ``ubuntu-24.04`` by @pankajastro in #3134
 * Dependency updates by @dependabot and @pre-commit-ci in #2854, #2856, #2866, #2872, #2882, #2894, #2897, #2898, #2899, #2907, #2909, #2911, #2912, #2915, #2916, #2919, #2922, #2923, #2924, #2929, #2934, #2937, #2941, #2943, #2946, #2949, #2951, #2954, #2955, #2958, #2963, #2971, #2973, #2974, #2975, #2984, #2985, #2987, #2989, #2994, #3002, #3009, #3010, #3012, #3013, #3014, #3017, #3019, #3020, #3026, #3028, #3029, #3032, #3033, #3039, #3053, #3054, #3056, #3057, #3064, #3065, #3066, #3067, #3074, #3079, #3085, #3086, #3094, #3131, #3141, #3143, #3164, and #3165
-* WATCHER consumers can fall back while the producer is ``up_for_retry``, because its next attempt self-skips without running dbt. Failed nodes still raise on the first consumer attempt and run independently only on retry, preserving the retry count and ``watcher_dbt_retry_queue``. Consumers with no node status, or nodes skipped for upstream failures that meet the existing retry and queue guards, no longer wait for the producer's skip. See #3001.
 
 1.15.1 (2026-08-04)
 -------------------

@@ -257,12 +257,11 @@ rendered, or when a user marks an upstream task as success, the task runs its db
    to an Airflow Variable so consumer sensors can read model statuses from the first attempt
    (`#2559 <https://github.com/astronomer/astronomer-cosmos/pull/2559>`_).
 
-.. versionchanged:: 1.16.0
-   Consumer sensors treat a producer sitting in ``up_for_retry`` like a terminated producer, instead of
-   polling the failed attempt's stale XCom until the producer's self-skipping retry lands. Both the
-   failed-status path and a missing node status are two-step: the first try raises, and the consumer's
-   own retry falls back to a standalone dbt run, respecting the consumer's retry count and
-   ``watcher_dbt_retry_queue``
+.. versionchanged:: 1.16.1
+   Consumer sensors no longer wait for a producer that is ``up_for_retry``, because its retry only skips. They act
+   as they do after that skip. A task whose node failed fails its first attempt and runs its dbt command on its
+   retry. A task whose node dbt skipped for an upstream failure, or whose node never reported a status, runs its
+   dbt command on its first attempt
    (`#3001 <https://github.com/astronomer/astronomer-cosmos/issues/3001>`_).
 
 When the ``DbtProducerWatcherOperator`` is triggered for a retry (``try_number > 1``), it raises

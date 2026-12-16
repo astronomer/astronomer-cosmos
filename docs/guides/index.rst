@@ -26,6 +26,7 @@ Make your dbt projects available to Airflow and install dbt into the environment
    dbt_setup/dbt-fusion
    dbt_setup/dbt-oss
    dbt_setup/execution-modes-local-conflicts
+   dbt_setup/paths-outside-project
 
 Connect to your dbt database
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~

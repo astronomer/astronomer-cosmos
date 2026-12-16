@@ -63,9 +63,12 @@ from cosmos.dataset import get_dataset_alias_name, make_dataset_uri_builder
 from cosmos.dbt.project import (
     copy_dbt_packages,
     copy_manifest_file_if_exists,
+    create_symlinks_for_paths_outside_project,
     environ,
+    find_paths_outside_project,
     get_partial_parse_path,
     has_non_empty_dependencies_file,
+    prepare_dbt_project_clone_dir,
     remove_dags_folder_from_pythonpath,
 )
 from cosmos.exceptions import CosmosDbtRunError, CosmosValueError
@@ -554,22 +557,42 @@ class AbstractDbtLocalBase(AbstractDbtBase):
             sql_content: str = sql_file.read()
         return sql_content
 
-    def _clone_project(self, tmp_dir_path: Path) -> None:
+    def _clone_project(self, tmp_dir_path: Path, env: dict[str, Any] | None = None) -> Path:
+        """
+        Clone the dbt project into a writable temporary directory and return the directory dbt should treat as the
+        project root.
+
+        When the project references paths above its root (e.g. ``model-paths: ["models", "../shared"]`` or
+        ``- local: ../../dbt_utils`` in ``packages.yml``), the clone is nested inside ``tmp_dir_path`` and those paths
+        are linked next to it, so the ``..`` references resolve inside the temporary tree instead of escaping to the
+        filesystem root. Without such references the returned directory is ``tmp_dir_path`` itself.
+
+        :param tmp_dir_path: The temporary directory to clone the project into.
+        :param env: The environment dbt runs with when it only sees that environment (``InvocationMode.SUBPROCESS``),
+            so ``env_var()`` in the project paths is rendered as dbt renders it. When None, the process environment
+            is used, which is what ``InvocationMode.DBT_RUNNER`` sees.
+        """
+        paths_outside_project = find_paths_outside_project(Path(self.project_dir), env)
+        clone_dir = prepare_dbt_project_clone_dir(tmp_dir_path, paths_outside_project)
         self.log.info(
             "Cloning project to writable temp directory %s from %s",
-            tmp_dir_path,
+            clone_dir,
             self.project_dir,
         )
         should_not_create_dbt_deps_symbolic_link = self._should_install_deps() or self.copy_dbt_packages
-        create_symlinks(
-            Path(self.project_dir), tmp_dir_path, ignore_dbt_packages=should_not_create_dbt_deps_symbolic_link
-        )
+        create_symlinks(Path(self.project_dir), clone_dir, ignore_dbt_packages=should_not_create_dbt_deps_symbolic_link)
         if self.copy_dbt_packages:
             self.log.info("Copying dbt packages to temporary folder.")
-            copy_dbt_packages(Path(self.project_dir), tmp_dir_path)
+            copy_dbt_packages(Path(self.project_dir), clone_dir)
             self.log.info("Completed copying dbt packages to temporary folder.")
 
-        copy_manifest_file_if_exists(self.manifest_filepath, Path(tmp_dir_path))
+        if paths_outside_project:
+            self.log.info("Including paths outside the dbt project in temporary folder: %s", paths_outside_project)
+            create_symlinks_for_paths_outside_project(Path(self.project_dir), clone_dir, paths_outside_project)
+
+        copy_manifest_file_if_exists(self.manifest_filepath, clone_dir)
+
+        return clone_dir
 
     def _handle_partial_parse(self, tmp_dir_path: Path) -> None:
         if self.cache_dir is None:
@@ -827,8 +850,14 @@ class AbstractDbtLocalBase(AbstractDbtBase):
             tmp_dir_path = Path(tmp_project_dir)
             env = {k: str(v) for k, v in env.items()}
 
+            # ``_clone_project`` may nest the clone inside the temporary directory so that paths referenced above the
+            # project root resolve; use the returned directory as the effective dbt project root.
             with environ(env):
-                self._clone_project(tmp_dir_path)
+                # A dbt subprocess sees only ``env``; dbtRunner sees the process environment updated with ``env``.
+                tmp_dir_path = self._clone_project(
+                    tmp_dir_path, env=env if self.invocation_mode == InvocationMode.SUBPROCESS else None
+                )
+            tmp_project_dir = str(tmp_dir_path)
 
             if self.partial_parse:
                 self._handle_partial_parse(tmp_dir_path)

@@ -3658,7 +3658,9 @@ def test_dbt_task_group_watcher_after_each_recovers_skipped_nodes_on_first_try(f
     reason="clear_tasks_and_resume_dag_run only supports the dag.test() internals of Airflow 3.2 and newer.",
 )
 @pytest.mark.integration
-def test_dbt_task_group_watcher_clear_with_downstream_builds_skipped_nodes_without_retries(fresh_fail_once_state):
+def test_dbt_task_group_watcher_clear_with_downstream_builds_skipped_nodes_without_retries(
+    caplog, fresh_fail_once_state
+):
     """Without ``retries``, clearing a failed model with Downstream builds the nodes dbt skipped below it (#3206).
 
     The cleared model is on attempt 2 and builds locally. The tasks below it are on attempt 1 and the producer does
@@ -3667,6 +3669,8 @@ def test_dbt_task_group_watcher_clear_with_downstream_builds_skipped_nodes_witho
     from airflow import DAG
 
     from cosmos import DbtTaskGroup
+
+    caplog.set_level(logging.INFO, logger="cosmos.operators.base")
 
     group = "watcher_upstream_failure_recovery"
     task_ids_dbt_skipped = {
@@ -3713,12 +3717,17 @@ def test_dbt_task_group_watcher_clear_with_downstream_builds_skipped_nodes_witho
     task_ids_to_clear = {model_flaky_run.task_id, *model_flaky_run.get_flat_relative_ids(upstream=False)}
     assert task_ids_to_clear == {model_flaky_run.task_id, *task_ids_dbt_skipped}
 
-    clear_tasks_and_resume_dag_run(dag, dag_run, task_ids_to_clear)
+    resumed_dag_run = clear_tasks_and_resume_dag_run(dag, dag_run, task_ids_to_clear)
 
-    tis = {ti.task_id: ti for ti in dag_run.get_task_instances()}
+    assert resumed_dag_run.state == DagRunState.SUCCESS
+    tis = {ti.task_id: ti for ti in resumed_dag_run.get_task_instances()}
     assert (tis[f"{group}.model_flaky.run"].state, tis[f"{group}.model_flaky.run"].try_number) == ("success", 2)
     for task_id in task_ids_dbt_skipped:
         assert (tis[task_id].state, tis[task_id].try_number) == ("success", 1), task_id
+    fallback_messages = [
+        message for message in caplog.messages if "for an upstream failure, so it never ran. Running it now." in message
+    ]
+    assert len(fallback_messages) == len(task_ids_dbt_skipped)
     producer = tis[f"{group}.dbt_producer_watcher"]
     assert (producer.state, producer.try_number) == ("failed", 1)
     assert producer.end_date == producer_end_date_before_clear

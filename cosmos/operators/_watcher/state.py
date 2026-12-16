@@ -7,6 +7,7 @@ from enum import Enum
 from threading import Lock
 from typing import Any
 
+from cosmos.constants import AIRFLOW_VERSION  # noqa: F401
 from cosmos.log import get_logger
 
 logger = get_logger(__name__)

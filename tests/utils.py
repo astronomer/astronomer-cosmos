@@ -147,7 +147,9 @@ def clear_tasks_and_resume_dag_run(dag: DAG, dag_run: DagRun, task_ids: set[str]
         session.expire_all()
         schedulable_task_instances, _ = dag_run.update_state(session=session)
         for task_instance in schedulable_task_instances:
-            task_instance.try_number += 1
+            # Airflow 3.4 advances try_number when it clears a task instance, older versions when they schedule it.
+            if AIRFLOW_VERSION < Version("3.4.0") or task_instance.try_number == 0:
+                task_instance.try_number += 1
             task_instance.state = TaskInstanceState.SCHEDULED
         session.commit()
         for task_instance in schedulable_task_instances:

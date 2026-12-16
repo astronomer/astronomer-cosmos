@@ -566,6 +566,36 @@ def replay_pod_logs_through_callbacks(
         )
 
 
+class DeferrableWatcherProducerMixin:
+    """Deferrable-mode overrides shared by the Kubernetes-based watcher producers.
+
+    In deferrable mode the provider resumes the producer at ``trigger_reentry`` on a fresh operator instance and
+    replays the pod log through ``_write_logs``. These overrides restore the state ``execute()`` would have set up
+    and replay the log through Cosmos's callbacks, so dbt severities are kept and per-model status XCom is
+    published.
+
+    List it before the ``KubernetesPodOperator`` subclass in the bases, so its methods take precedence.
+    """
+
+    def trigger_reentry(self, context: Context, event: dict[str, Any]) -> Any:
+        """Resume after deferral on a fresh operator instance, where ``execute()`` has not run.
+
+        ``execute()`` is what normally publishes the context and per-model outlet URIs that the log-parsing
+        callback relies on, so restore them here before the provider replays the pod log.
+        """
+        prepare_producer_for_reentry(self, context)
+        result = super().trigger_reentry(context, event)  # type: ignore[misc]
+        finalize_producer_reentry(context)
+        return result
+
+    def _write_logs(self, pod: Any, follow: bool = False, since_time: Any = None) -> None:  # noqa: ARG002
+        """Replace the provider's INFO-only replay (used by ``trigger_reentry`` in deferrable mode).
+
+        See ``replay_pod_logs_through_callbacks``.
+        """
+        replay_pod_logs_through_callbacks(self, pod, follow=follow)
+
+
 def inject_watcher_callback(kwargs: dict[str, Any]) -> None:
     """Normalize the ``callbacks`` kwarg and append ``WatcherK8sCallback``."""
     existing_callbacks = kwargs.get("callbacks")

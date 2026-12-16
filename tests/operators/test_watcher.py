@@ -41,6 +41,7 @@ from cosmos.operators._watcher.base import store_compiled_sql_for_model
 from cosmos.operators._watcher.state import (
     DbtTestStatus,
     ProducerTaskState,
+    build_producer_state_fetcher,
     get_unfinished_dbt_events,
     safe_xcom_push,
 )
@@ -3669,6 +3670,88 @@ def test_dbt_task_group_watcher_after_each_recovers_skipped_nodes_on_first_try(f
         "model_downstream_2.test",
     ):
         assert (tis[f"{group}.{task_id}"].state, tis[f"{group}.{task_id}"].try_number) == ("success", 1), task_id
+
+
+@pytest.mark.skipif(
+    Version("3.0.0") <= AIRFLOW_VERSION < Version("3.2.0"),
+    reason="dag.test() cannot run watcher retries on Airflow 3.0 and 3.1, as explained above.",
+)
+@pytest.mark.integration
+def test_dbt_task_group_watcher_builds_nodes_while_producer_awaits_retry(fresh_fail_once_state):
+    """While the producer waits for its own retry, the consumers build what it left failed or skipped (#3001).
+
+    The producer's retry only skips, so no new status can arrive. Waiting for it would hold every consumer for the
+    producer's ``retry_delay``.
+    """
+    from airflow import DAG
+
+    from cosmos import DbtTaskGroup
+
+    try:
+        from airflow.providers.standard.sensors.python import PythonSensor
+    except ImportError:
+        from airflow.sensors.python import PythonSensor
+
+    group = "watcher_upstream_failure_recovery"
+    producer_task_id = f"{group}.dbt_producer_watcher"
+    consumer_task_ids_dbt_skipped = (f"{group}.model_downstream_run", f"{group}.model_downstream_2_run")
+
+    def is_producer_awaiting_retry(**context):
+        fetch_producer_state = build_producer_state_fetcher(
+            airflow_version=AIRFLOW_VERSION,
+            dag_id=context["ti"].dag_id,
+            run_id=context["run_id"],
+            producer_task_id=producer_task_id,
+            logger=logging.getLogger(__name__),
+        )
+        return fetch_producer_state() == "up_for_retry"
+
+    with DAG(
+        dag_id="watcher_producer_awaiting_retry_test",
+        start_date=datetime(2023, 1, 1),
+        default_args={"retries": 2, "retry_delay": timedelta(seconds=0)},
+        dagrun_timeout=timedelta(seconds=180),
+    ) as dag:
+        dbt_group = DbtTaskGroup(
+            group_id=group,
+            execution_config=ExecutionConfig(
+                execution_mode=ExecutionMode.WATCHER,
+                setup_operator_args={"retries": 1, "retry_delay": timedelta(seconds=60)},
+            ),
+            project_config=ProjectConfig(dbt_project_path=DBT_WATCHER_UPSTREAM_FAILURE_RECOVERY_PATH),
+            profile_config=profile_config,
+            render_config=RenderConfig(emit_datasets=False, test_behavior=TestBehavior.NONE),
+            # A consumer that waits for the producer blocks dag.test(), so let it time out instead.
+            operator_args={"deferrable": False, "poke_interval": 1, "timeout": 30},
+        )
+
+        # dag.test() runs one task at a time in no set order (apache/airflow#56723). A sensor in reschedule mode
+        # hands the loop back until the producer has failed its first attempt, and only then lets the consumers start.
+        producer_awaiting_retry = PythonSensor(
+            task_id="producer_awaiting_retry",
+            python_callable=is_producer_awaiting_retry,
+            mode="reschedule",
+            poke_interval=1,
+        )
+        for root_task in dbt_group.get_roots():
+            if root_task.task_id.endswith("_done") or root_task.task_id.endswith("dbt_producer_watcher"):
+                continue
+            producer_awaiting_retry >> root_task
+
+    dag_run = new_test_dag(dag, expected_dag_state=DagRunState.SUCCESS)
+
+    tis = {ti.task_id: ti for ti in dag_run.get_task_instances()}
+    producer = tis[producer_task_id]
+    assert (producer.state, producer.try_number) == ("skipped", 2)
+
+    # model_flaky failed for real inside the producer, so it recovers through its own retry.
+    assert (tis[f"{group}.model_flaky_run"].state, tis[f"{group}.model_flaky_run"].try_number) == ("success", 2)
+    for task_id in consumer_task_ids_dbt_skipped:
+        assert (tis[task_id].state, tis[task_id].try_number) == ("success", 1), task_id
+
+    # dag.test() on Airflow 2 leaves no start_date on the producer's retry, which ends as soon as it starts.
+    for task_id in (f"{group}.model_flaky_run", *consumer_task_ids_dbt_skipped):
+        assert tis[task_id].end_date < producer.end_date, f"{task_id} waited for the producer's retry"
 
 
 @pytest.mark.skipif(

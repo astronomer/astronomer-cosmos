@@ -203,3 +203,71 @@ def test_conn_is_fetched_again_when_conn_id_changes():
 
     with patch.object(BaseHook, "get_connection", return_value=Connection(conn_id="node_conn", conn_type="postgres")):
         assert profile_mapping.conn.conn_id == "node_conn"
+
+
+def test_get_redacted_profile_file_contents():
+    class CustomProfileMapping(BaseProfileMapping):
+        __test__ = False
+        dbt_profile_type = "fake-type"
+        secret_fields = ["secret_key", "missing_secret"]
+
+        @property
+        def profile(self) -> dict[str, Any]:
+            return {
+                "user": "alice",
+                "secret_key": "{{ env_var('SECRET_KEY') }}",
+                "sslpassword": "SSLPW",
+                "token": "TOK",
+                "private_key_passphrase": "PASS",
+                "oauth_access_token": "OAUTH_TOK",
+                "keyfile_json": {
+                    "project_id": "my-project",
+                    "private_key": "raw-private-key",
+                    "private_key_id": "{{ env_var('KEY_ID') }}",
+                },
+            }
+
+    mapping = CustomProfileMapping(conn_id="fake_conn")
+    redacted = mapping.get_redacted_profile_file_contents(profile_name="test_profile", target_name="test_target")
+    data = yaml.safe_load(redacted)
+
+    outputs = data["test_profile"]["outputs"]["test_target"]
+    assert outputs["user"] == "alice"
+    assert outputs["secret_key"] == "{{ env_var('SECRET_KEY') }}"
+    assert outputs["sslpassword"] == "***"
+    assert outputs["token"] == "***"
+    assert outputs["private_key_passphrase"] == "***"
+    assert outputs["oauth_access_token"] == "***"
+    assert outputs["keyfile_json"] == {
+        "project_id": "my-project",
+        "private_key": "***",
+        "private_key_id": "{{ env_var('KEY_ID') }}",
+    }
+    assert "missing_secret" not in outputs
+    assert "SSLPW" not in redacted
+    assert "TOK" not in redacted
+    assert "PASS" not in redacted
+    assert "OAUTH_TOK" not in redacted
+    assert "raw-private-key" not in redacted
+
+
+@pytest.mark.parametrize(
+    "raw_yaml",
+    [
+        "password: [unclosed",
+        "- item1\n- item2",
+        "p:\n",
+        "p:\n  outputs:\n",
+        "p:\n  outputs:\n    t:\n",
+        "password: hunter2",
+    ],
+)
+def test_get_redacted_profile_file_contents_fails_closed(raw_yaml: str):
+    mapping = TestProfileMapping(conn_id="fake_conn")
+    redacted = mapping.get_redacted_profile_file_contents(
+        profile_name="p",
+        target_name="t",
+        profile_contents=raw_yaml,
+    )
+    assert redacted == "<profile contents not logged, could not be parsed for redaction>"
+    assert "hunter2" not in redacted

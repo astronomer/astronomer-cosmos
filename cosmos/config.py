@@ -536,7 +536,17 @@ class ProfileConfig:
                 profile_name=self.profile_name, target_name=self.target_name, use_mock_values=use_mock_values
             )
             profile_path = create_cache_profile(current_profile_version, profile_contents)
-            logger.info("Profile not found in cache storing and using profile: %s.", profile_path)
+            redacted_profile_contents = self.profile_mapping.get_redacted_profile_file_contents(
+                profile_name=self.profile_name,
+                target_name=self.target_name,
+                use_mock_values=use_mock_values,
+                profile_contents=profile_contents,
+            )
+            logger.info(
+                "Profile not found in cache, storing and using profile: %s with the following contents:\n%s",
+                profile_path,
+                redacted_profile_contents,
+            )
             return profile_path
 
     @contextlib.contextmanager
@@ -559,11 +569,18 @@ class ProfileConfig:
                 )
                 env_vars = {} if use_mock_values else self.profile_mapping.env_vars
 
+                redacted_profile_contents = self.profile_mapping.get_redacted_profile_file_contents(
+                    profile_name=self.profile_name,
+                    target_name=self.target_name,
+                    use_mock_values=use_mock_values,
+                    profile_contents=profile_contents,
+                )
+
                 if desired_profile_path:
                     logger.info(
                         "Writing profile to %s with the following contents:\n%s",
                         desired_profile_path,
-                        profile_contents,
+                        redacted_profile_contents,
                     )
                     # write profile_contents to desired_profile_path using yaml library
                     desired_profile_path.write_text(profile_contents)
@@ -575,7 +592,7 @@ class ProfileConfig:
                             "Creating temporary profiles.yml with use_mock_values=%s at %s with the following contents:\n%s",
                             use_mock_values,
                             temp_file,
-                            profile_contents,
+                            redacted_profile_contents,
                         )
                         temp_file.write_text(profile_contents)
                         yield temp_file, env_vars

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import warnings
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, fields
@@ -29,6 +30,43 @@ DBT_PROFILE_TYPE_FIELD = "type"
 DBT_PROFILE_METHOD_FIELD = "method"
 
 logger = get_logger(__name__)
+
+_UNPARSABLE_PROFILE_PLACEHOLDER = "<profile contents not logged, could not be parsed for redaction>"
+_SENSITIVE_KEY_PATTERN = re.compile(r"password|secret|token|key|passphrase", re.IGNORECASE)
+_ENV_VAR_REFERENCE_PATTERN = re.compile(r"\{\{-?\s*env_var\(\s*(?:'[^']+'|\"[^\"]+\")\s*\)\s*-?\}\}")
+
+
+def _is_env_var_reference(value: Any) -> bool:
+    return isinstance(value, str) and bool(_ENV_VAR_REFERENCE_PATTERN.fullmatch(value.strip()))
+
+
+def _redact_profile_value(value: Any, secret_fields: set[str]) -> Any:
+    if isinstance(value, dict):
+        redacted: dict[Any, Any] = {}
+        for k, v in value.items():
+            key_str = str(k)
+            is_sensitive = key_str in secret_fields or bool(_SENSITIVE_KEY_PATTERN.search(key_str))
+            if isinstance(v, dict):
+                redacted[k] = _redact_profile_value(v, secret_fields)
+            elif isinstance(v, list):
+                redacted[k] = [
+                    (
+                        _redact_profile_value(item, secret_fields)
+                        if isinstance(item, (dict, list))
+                        else (
+                            "***" if (is_sensitive and item is not None and not _is_env_var_reference(item)) else item
+                        )
+                    )
+                    for item in v
+                ]
+            elif is_sensitive and v is not None and not _is_env_var_reference(v):
+                redacted[k] = "***"
+            else:
+                redacted[k] = v
+        return redacted
+    if isinstance(value, list):
+        return [_redact_profile_value(item, secret_fields) for item in value]
+    return value
 
 
 LOG_FORMAT_VALUES = ("text", "json", "default")
@@ -289,6 +327,46 @@ class BaseProfileMapping(ABC):
             profile_contents[profile_name]["config"] = self.dbt_config_vars.as_dict()
 
         return str(yaml.dump(profile_contents, indent=4))
+
+    def get_redacted_profile_file_contents(
+        self,
+        profile_name: str,
+        target_name: str = "cosmos_target",
+        use_mock_values: bool = False,
+        profile_contents: str | None = None,
+    ) -> str:
+        """
+        Translates the profile into a string that can be written to a profiles.yml file,
+        or redacts an already-rendered profiles.yml string, redacting literal values for
+        secret_fields and sensitive keys with '***' while keeping env_var(...) references.
+        """
+        if profile_contents is None:
+            profile_contents = self.get_profile_file_contents(
+                profile_name=profile_name, target_name=target_name, use_mock_values=use_mock_values
+            )
+
+        try:
+            profile_data = yaml.safe_load(profile_contents)
+        except yaml.YAMLError:
+            return _UNPARSABLE_PROFILE_PLACEHOLDER
+
+        if not isinstance(profile_data, dict):
+            return _UNPARSABLE_PROFILE_PLACEHOLDER
+
+        profile_entry = profile_data.get(profile_name)
+        if not isinstance(profile_entry, dict):
+            return _UNPARSABLE_PROFILE_PLACEHOLDER
+
+        outputs = profile_entry.get("outputs")
+        if not isinstance(outputs, dict):
+            return _UNPARSABLE_PROFILE_PLACEHOLDER
+
+        target_outputs = outputs.get(target_name)
+        if not isinstance(target_outputs, dict):
+            return _UNPARSABLE_PROFILE_PLACEHOLDER
+
+        redacted_profile = _redact_profile_value(profile_data, set(self.secret_fields))
+        return str(yaml.dump(redacted_profile, indent=4))
 
     def _get_airflow_conn_field(self, airflow_field: str) -> Any:
         # make sure there's no "extra." prefix

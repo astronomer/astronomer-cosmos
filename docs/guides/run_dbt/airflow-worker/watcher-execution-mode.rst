@@ -239,9 +239,12 @@ When the ``dbt build`` command run by ``DbtProducerWatcherOperator`` fails, it w
 The individual watcher tasks that subclass ``DbtConsumerWatcherSensor`` can retry the dbt command themselves, using the same behavior as ``ExecutionMode.LOCAL``.
 
 If a branch of the DAG fails, users can clear the status of a failed consumer task, including its downstream tasks, via the Airflow UI, and each of them will run in ``ExecutionMode.LOCAL``.
-The downstream tasks run in ``ExecutionMode.LOCAL`` even when they never had an attempt of their own and the task has no
-``retries``. When ``watcher_dbt_retry_queue`` is set, such a task fails its first attempt and builds the node on a retry, which
-the cluster policy moves to that queue. If the task has no ``retries``, it builds the node on its own queue instead.
+A task whose node dbt skipped because of an upstream failure runs its dbt command on its first attempt, with or without
+``retries``. The exception is a task with ``retries`` when ``watcher_dbt_retry_queue`` is set: its first attempt fails
+and the retry runs the dbt command on that queue.
+
+This applies to any first attempt, not only after a clear. For example, when a source test fails and sources are not
+rendered, or when a user marks an upstream task as success, the task runs its dbt command instead of failing.
 
 **Producer retry behavior**
 
@@ -441,7 +444,8 @@ In watcher execution mode there are three different "types" of tasks that are ex
 - Producer tasks: execute a ``dbt build`` for the dbt project being rendered and orchestrated with watcher execution mode
 - Consumer tasks: (first try) lightweight sensors that wait for the producer task to complete
 - Consumer tasks: (retries) executes a dbt command for a specific node, **only when there is failure for that node**
-  (on the first attempt, when dbt skipped the node for an upstream failure)
+- Consumer tasks: (first try, node skipped by dbt for an upstream failure) executes the dbt command for the node,
+  unless ``watcher_dbt_retry_queue`` is set and the task has a retry left
 
 Producer tasks typically require a high-memory worker to execute the ``dbt build`` command. On their first attempt, the consumer sensors require minimal CPU and memory resources. However, if these tasks retry, they execute the dbt command for the node, which may require significantly more resources.
 

@@ -31,7 +31,7 @@ Enhancements
 
 Bug Fixes
 
-* ``ExecutionMode.WATCHER`` consumers of a node that dbt skipped for an upstream failure now build the node once the producer has finished, even without ``retries`` or when ``watcher_dbt_retry_queue`` is set and no retry is left. Previously, clearing a failed consumer task together with its downstream tasks failed the downstream tasks: they had never run, so they started on attempt 1, read the ``failed`` status the producer recorded for them, and raised, because the producer does not run again. If no retry is left to move the task to ``watcher_dbt_retry_queue``, the node is built on the queue the task runs on. See #3206.
+* Fix ``ExecutionMode.WATCHER`` tasks with ``retries=0`` failing when cleared together with a failed upstream task. A task whose node dbt skipped for an upstream failure now runs its dbt command on its first attempt, on the task's own queue even when ``watcher_dbt_retry_queue`` is set. This also applies outside a clear, for example after a failing source test, by @m1racoli in #3207
 
 1.16.0 (2026-11-03)
 -------------------

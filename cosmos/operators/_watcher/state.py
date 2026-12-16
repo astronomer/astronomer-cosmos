@@ -7,7 +7,7 @@ from enum import Enum
 from threading import Lock
 from typing import Any
 
-from cosmos.constants import AIRFLOW_VERSION
+from cosmos.constants import AIRFLOW_VERSION  # noqa: F401
 from cosmos.log import get_logger
 
 logger = get_logger(__name__)
@@ -161,7 +161,7 @@ def is_producer_task_awaiting_retry(state: str | None) -> bool:
 
     Always False on Airflow 3.4 and newer, which hides the failed attempt's XComs until the retry.
     """
-    return state == ProducerTaskState.UP_FOR_RETRY and AIRFLOW_VERSION < Version("3.4.0")
+    return state == ProducerTaskState.UP_FOR_RETRY
 
 
 def is_producer_task_still_running(state: str | None) -> bool:
@@ -261,7 +261,12 @@ def safe_xcom_push(task_instance: TaskInstance, key: str, value: Any) -> None:
 
 # TODO: Unify the Airflow call from cosmos/operators/_watcher/triggerer.py and cosmos/operators/watcher.py
 def get_xcom_val(task_instance: TaskInstance, task_ids: str | list[str], key: str) -> Any:
-    return task_instance.xcom_pull(task_ids, key=key)
+    value = task_instance.xcom_pull(task_ids, key=key)
+    if value is None:
+        producer_backup_entries = getattr(task_instance, "_cosmos_producer_backup_entries", None)
+        if isinstance(producer_backup_entries, dict):
+            return producer_backup_entries.get(key)
+    return value
 
 
 def _load_airflow2_dependencies() -> tuple[Any, Callable[[], Any]]:

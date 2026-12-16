@@ -646,7 +646,32 @@ class BaseConsumerSensor(BaseSensorOperator):
         if fetch_state is None:
             return None
 
-        return fetch_state()
+        return self._resolve_awaiting_retry_with_backup(context, fetch_state())
+
+    def _resolve_awaiting_retry_with_backup(self, context: Context, producer_task_state: str | None) -> str | None:
+        """SPIKE: on Airflow 3.4+, act on up_for_retry only when the backup Variable holds this node's status."""
+        from packaging.version import Version
+
+        from cosmos.operators._watcher.xcom import read_producer_xcom_backup_variable
+
+        if producer_task_state != ProducerTaskState.UP_FOR_RETRY or AIRFLOW_VERSION < Version("3.4.0"):
+            return producer_task_state
+        ti = context["ti"]
+        entries = read_producer_xcom_backup_variable(ti.dag_id, self.producer_task_id, context["run_id"])
+        status_key = (
+            get_tests_status_xcom_key(self.model_unique_id)
+            if self.is_test_sensor
+            else get_status_xcom_key(self.model_unique_id)
+        )
+        if entries is None:
+            logger.info("SPIKE consumer: producer is up_for_retry, backup Variable missing, keep waiting")
+            return "running"
+        if status_key not in entries:
+            logger.info("SPIKE consumer: producer is up_for_retry, backup has no status for this node, keep waiting")
+            return "running"
+        logger.info("SPIKE consumer: producer is up_for_retry, using %d backup entries from the Variable", len(entries))
+        ti._cosmos_producer_backup_entries = entries  # type: ignore[attr-defined]
+        return producer_task_state
 
     def _execute_core(self, context: Context) -> None:
         """Run or defer the sensor. Extracted so execute() can wrap it with debug tracking."""
@@ -739,6 +764,10 @@ class BaseConsumerSensor(BaseSensorOperator):
     def _process_completion_event(self, context: Context, event: dict[str, Any]) -> None:
         status = event.get("status")
         reason = event.get("reason")
+
+        if event.get("producer_state") == ProducerTaskState.UP_FOR_RETRY:
+            # SPIKE: load the backup entries for the reads below.
+            self._get_producer_task_status(context)
 
         # Log the node's dbt event once at terminal (poke() does the same for the non-deferrable path).
         self._log_last_dbt_event(context)

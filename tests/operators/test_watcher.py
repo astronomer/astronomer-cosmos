@@ -590,6 +590,7 @@ def test_dbt_consumer_watcher_sensor_execute_complete(mock_fallback, event, expe
     sensor.model_unique_id = "model.pkg.m"
 
     ti = MagicMock()
+    ti.try_number = 1
     ti.xcom_pull.return_value = None
     context = {"dag_run": MagicMock(), "ti": ti}
 
@@ -2381,6 +2382,7 @@ class TestDbtConsumerWatcherSensor:
     def test_execute_complete(self, mock_event):
         sensor = self.make_sensor()
         ti = MagicMock()
+        ti.try_number = 1
         ti.xcom_pull.return_value = None
         context = self.make_context(ti)
         if mock_event.get("status") == "failed":
@@ -2437,6 +2439,32 @@ class TestDbtConsumerWatcherSensor:
         )
 
         sensor._fallback_to_non_watcher_run.assert_called_once_with(1, context)
+
+    @pytest.mark.parametrize("producer_state", ["failed", "success", "skipped", "up_for_retry"])
+    def test_execute_complete_runs_dbt_on_a_retry_when_the_node_failed(self, producer_state):
+        """A retry that deferred while the producer was running runs dbt once the producer stops, as poke does."""
+        sensor = self.make_sensor(retries=1)
+        sensor._fallback_to_non_watcher_run = MagicMock(return_value=True)
+        context = self.make_context(self.make_xcom_ti(self.REAL_FAILURE_XCOMS, try_number=2))
+
+        sensor.execute_complete(
+            context=context,
+            event={"status": "failed", "reason": WatcherEventReason.NODE_FAILED, "producer_state": producer_state},
+        )
+
+        sensor._fallback_to_non_watcher_run.assert_called_once_with(2, context)
+
+    def test_execute_complete_raises_on_a_retry_when_the_producer_is_still_running(self):
+        sensor = self.make_sensor(retries=1)
+        sensor._fallback_to_non_watcher_run = MagicMock()
+        context = self.make_context(self.make_xcom_ti(self.REAL_FAILURE_XCOMS, try_number=2))
+
+        with pytest.raises(AirflowException, match="failed. Review the producer task"):
+            sensor.execute_complete(
+                context=context,
+                event={"status": "failed", "reason": WatcherEventReason.NODE_FAILED, "producer_state": "running"},
+            )
+        sensor._fallback_to_non_watcher_run.assert_not_called()
 
     @pytest.mark.parametrize(
         "retries, event",

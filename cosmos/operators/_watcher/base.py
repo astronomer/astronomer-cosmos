@@ -906,7 +906,7 @@ class BaseConsumerSensor(BaseSensorOperator):
         """
         # The cluster policy moves only retries to the retry queue, so leave the build to the retry, if one will come.
         retry_queue = settings.watcher_dbt_retry_queue
-        # Airflow types ``retries`` as ``int | None``, though it stores None as 0.
+        # Airflow 2 keeps a None assigned to ``retries`` after construction, for example by a cluster policy.
         retries = self.retries or 0
         if retry_queue and self.queue != retry_queue and ti.try_number <= retries:
             return False

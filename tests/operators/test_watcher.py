@@ -2157,6 +2157,16 @@ class TestDbtConsumerWatcherSensor:
 
         assert sensor._should_fall_back_for_upstream_failure_skip(ti, upstream_failure_skip=True) is True
 
+    @pytest.mark.skipif(AIRFLOW_VERSION >= Version("3.0.0"), reason="Airflow 3 stores retries=None as 0")
+    @patch("cosmos.settings.watcher_dbt_retry_queue", "dbt_retry")
+    def test_falls_back_off_the_retry_queue_when_retries_is_none(self):
+        """Airflow 2 keeps a None assigned to ``retries`` after construction, for example by a cluster policy."""
+        sensor = self.make_sensor(queue="dbt_consumer")
+        sensor.retries = None
+        ti = self.make_xcom_ti(self.UPSTREAM_SKIP_XCOMS, try_number=1)
+
+        assert sensor._should_fall_back_for_upstream_failure_skip(ti, upstream_failure_skip=True) is True
+
     @patch("cosmos.settings.watcher_dbt_retry_queue", "dbt_retry")
     def test_poke_falls_back_on_first_try_when_already_on_the_retry_queue(self):
         sensor = self.make_sensor(retries=1, queue="dbt_retry")

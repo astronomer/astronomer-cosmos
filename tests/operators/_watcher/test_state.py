@@ -136,7 +136,6 @@ class TestProducerTaskAwaitingRetry:
 
     @pytest.mark.parametrize("airflow_version", ["3.4.0", "3.4.1"])
     def test_up_for_retry_counts_as_running_when_xcoms_are_per_attempt(self, airflow_version: str):
-        """Airflow 3.4 hides the XComs of the failed attempt, so consumers wait for the producer's retry."""
         with patch("cosmos.operators._watcher.state.AIRFLOW_VERSION", Version(airflow_version)):
             assert is_producer_task_awaiting_retry("up_for_retry") is False
             assert is_producer_task_still_running("up_for_retry") is True

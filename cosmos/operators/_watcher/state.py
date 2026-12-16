@@ -154,13 +154,12 @@ def is_producer_task_terminated(state: str | None) -> bool:
 
 
 def is_producer_task_awaiting_retry(state: str | None) -> bool:
-    """Return True when the producer is waiting on its own retry attempt and its node results are readable.
+    """Return True when the producer is waiting on its own retry attempt.
 
     A producer retry always self-skips (see ``DbtProducerWatcherOperator.execute``),
     so in this state the producer is alive but will never deliver new node results.
 
-    Airflow 3.4 stores XComs per attempt, so the results of the failed attempt are hidden until the retry restores
-    them. There the producer counts as still running and the consumers wait for its retry.
+    Always False on Airflow 3.4 and newer, which hides the failed attempt's XComs until the retry.
     """
     return state == ProducerTaskState.UP_FOR_RETRY and AIRFLOW_VERSION < Version("3.4.0")
 

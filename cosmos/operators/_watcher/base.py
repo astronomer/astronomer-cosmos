@@ -968,8 +968,7 @@ class BaseConsumerSensor(BaseSensorOperator):
                 # Failed producer on the first poke: fall back to a non-watcher run instead of raising.
                 return self._fallback_to_non_watcher_run(try_number, context)
 
-        # No dbt node status will ever arrive (e.g. the producer is upstream_failed, or awaits a retry that only
-        # skips), so run the node instead of polling.
+        # No dbt node status will ever arrive, so run the node instead of polling.
         if producer_task_state in PRODUCER_NO_DBT_NODE_STATUS_STATES or is_producer_task_awaiting_retry(
             producer_task_state
         ):

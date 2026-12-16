@@ -313,8 +313,7 @@ class TestHandleNoDbtNodeStatus:
     @patch("cosmos.operators._watcher.base.BaseConsumerSensor._fallback_to_non_watcher_run", return_value=True)
     @pytest.mark.parametrize("try_number", [1, 2])
     def test_producer_up_for_retry_falls_back(self, mock_fallback, try_number):
-        """The producer's retry only skips, so no node status can arrive. As with a skipped producer, the node
-        never reported a result, so it is built on any attempt, including the only one of a task without retries."""
+        """A node without a status is built on any attempt, as for a skipped producer."""
         sensor = self._make_sensor()
         sensor.poke_retry_number = 0
         context = MagicMock()
@@ -487,7 +486,6 @@ class TestExecuteCompleteProducerUpForRetry:
 
     @pytest.mark.parametrize("try_number", [1, 2])
     def test_producer_up_for_retry_event_falls_back(self, try_number, caplog):
-        """The node never reported a result, so it is built on any attempt, as for a skipped producer."""
         sensor = self._make_sensor()
         mock_ti = Mock()
         mock_ti.try_number = try_number

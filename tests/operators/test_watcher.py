@@ -58,7 +58,7 @@ from cosmos.operators.watcher import (
     store_dbt_resource_status_from_log,
 )
 from cosmos.profiles import PostgresUserPasswordProfileMapping, get_automatic_profile_mapping
-from tests.utils import AIRFLOW_VERSION, new_test_dag
+from tests.utils import AIRFLOW_VERSION, clear_tasks_and_resume_dag_run, new_test_dag
 
 DBT_PROJECT_PATH = Path(__file__).parent.parent.parent / "dev/dags/dbt/jaffle_shop"
 DBT_PROFILES_YAML_FILEPATH = DBT_PROJECT_PATH / "profiles.yml"
@@ -3718,6 +3718,86 @@ def test_dbt_task_group_watcher_after_each_recovers_skipped_nodes_on_first_try(f
         "model_downstream_2.test",
     ):
         assert (tis[f"{group}.{task_id}"].state, tis[f"{group}.{task_id}"].try_number) == ("success", 1), task_id
+
+
+@pytest.mark.skipif(
+    AIRFLOW_VERSION < Version("3.2.0"),
+    reason="clear_tasks_and_resume_dag_run only supports the dag.test() internals of Airflow 3.2 and newer.",
+)
+@pytest.mark.integration
+def test_dbt_task_group_watcher_clear_with_downstream_builds_skipped_nodes_without_retries(
+    caplog, fresh_fail_once_state
+):
+    """Without ``retries``, clearing a failed model with Downstream builds the nodes dbt skipped below it (#3206).
+
+    The cleared model is on attempt 2 and builds locally. The tasks below it are on attempt 1 and the producer does
+    not run again, so they have to build their node instead of failing on the status the producer saved.
+    """
+    from airflow import DAG
+
+    from cosmos import DbtTaskGroup
+
+    caplog.set_level(logging.INFO, logger="cosmos.operators.base")
+
+    group = "watcher_upstream_failure_recovery"
+    task_ids_dbt_skipped = {
+        f"{group}.model_flaky.test",
+        f"{group}.model_downstream.run",
+        f"{group}.model_downstream.test",
+        f"{group}.model_downstream_2.run",
+        f"{group}.model_downstream_2.test",
+    }
+
+    with DAG(
+        dag_id="watcher_upstream_failure_recovery_clear_without_retries_test",
+        start_date=datetime(2023, 1, 1),
+        default_args={"retries": 0},
+        dagrun_timeout=timedelta(seconds=180),
+    ) as dag:
+        dbt_group = DbtTaskGroup(
+            group_id=group,
+            execution_config=ExecutionConfig(execution_mode=ExecutionMode.WATCHER),
+            project_config=ProjectConfig(dbt_project_path=DBT_WATCHER_UPSTREAM_FAILURE_RECOVERY_PATH),
+            profile_config=profile_config,
+            render_config=RenderConfig(emit_datasets=False, test_behavior=TestBehavior.AFTER_EACH),
+            operator_args={"execution_timeout": timedelta(seconds=180)},
+        )
+
+        # Same dag.test() ordering workaround as test_dbt_task_group_watcher_retry_recovers_skipped_downstream. The
+        # producer fails for good without retries, so the root consumers must run whatever the gateway's state.
+        gateway = dag.task_dict[f"{group}.dbt_producer_watcher_done"]
+        for root_task in dbt_group.get_roots():
+            if root_task.task_id.endswith("_done") or root_task.task_id.endswith("dbt_producer_watcher"):
+                continue
+            root_task.trigger_rule = "all_done"
+            gateway >> root_task
+
+    dag_run = new_test_dag(dag, expected_dag_state=DagRunState.FAILED)
+
+    tis = {ti.task_id: ti for ti in dag_run.get_task_instances()}
+    assert (tis[f"{group}.model_flaky.run"].state, tis[f"{group}.model_flaky.run"].try_number) == ("failed", 1)
+    for task_id in task_ids_dbt_skipped:
+        assert tis[task_id].state == "upstream_failed", task_id
+    producer_end_date_before_clear = tis[f"{group}.dbt_producer_watcher"].end_date
+
+    model_flaky_run = dag.task_dict[f"{group}.model_flaky.run"]
+    task_ids_to_clear = {model_flaky_run.task_id, *model_flaky_run.get_flat_relative_ids(upstream=False)}
+    assert task_ids_to_clear == {model_flaky_run.task_id, *task_ids_dbt_skipped}
+
+    resumed_dag_run = clear_tasks_and_resume_dag_run(dag, dag_run, task_ids_to_clear)
+
+    assert resumed_dag_run.state == DagRunState.SUCCESS
+    tis = {ti.task_id: ti for ti in resumed_dag_run.get_task_instances()}
+    assert (tis[f"{group}.model_flaky.run"].state, tis[f"{group}.model_flaky.run"].try_number) == ("success", 2)
+    for task_id in task_ids_dbt_skipped:
+        assert (tis[task_id].state, tis[task_id].try_number) == ("success", 1), task_id
+    fallback_messages = [
+        message for message in caplog.messages if "for an upstream failure, so it never ran. Running it now." in message
+    ]
+    assert len(fallback_messages) == len(task_ids_dbt_skipped)
+    producer = tis[f"{group}.dbt_producer_watcher"]
+    assert (producer.state, producer.try_number) == ("failed", 1)
+    assert producer.end_date == producer_end_date_before_clear
 
 
 @pytest.mark.skipif(

@@ -262,8 +262,8 @@ rendered, or when a user marks an upstream task as success, the task runs its db
    retry only skips. They act as they do after that skip. A task whose node failed fails its first attempt and runs
    its dbt command on its retry. A task whose node dbt skipped for an upstream failure runs its dbt command on its
    first attempt (`#3001 <https://github.com/astronomer/astronomer-cosmos/issues/3001>`_).
-   A task whose node never reported a status still waits for the producer's retry, so the producer's
-   ``retry_delay`` remains a pause after a transient failure.
+   On its first attempt, a task whose node never reported a status still waits for the producer's retry, so the
+   producer's ``retry_delay`` remains a pause after a transient failure.
    On Airflow 3.4 and newer all consumer sensors still wait for the producer's retry, because Airflow keeps XComs
    per attempt and the statuses of the failed attempt cannot be read until the retry restores them.
 
@@ -294,7 +294,7 @@ and later, the per-node backup uses the Airflow task store instead of a Variable
 
 On Airflow older than 3.4, consumer sensors can read the statuses of the producer's failed attempt, so steps 5 to 7
 start as soon as the producer fails, without waiting for steps 3 and 4. A consumer whose node has no status still
-waits for them.
+waits for them on its first attempt.
 
 **Important considerations:**
 

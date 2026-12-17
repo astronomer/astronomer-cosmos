@@ -266,6 +266,8 @@ rendered, or when a user marks an upstream task as success, the task runs its db
    producer's ``retry_delay`` remains a pause after a transient failure.
    On Airflow 3.4 and newer all consumer sensors still wait for the producer's retry, because Airflow keeps XComs
    per attempt and the statuses of the failed attempt cannot be read until the retry restores them.
+   `apache/airflow#79205 <https://github.com/apache/airflow/pull/79205>`_ proposes the Airflow change that would
+   lift this.
 
 When the ``DbtProducerWatcherOperator`` is triggered for a retry (``try_number > 1``), it raises
 ``AirflowSkipException`` instead of re-running the ``dbt build`` command. Before skipping, it restores

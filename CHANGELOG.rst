@@ -6,10 +6,13 @@ Changelog
 
 Behaviour Changes
 
-These changes adjust observable behaviour. None of them break the public API, but they are worth reviewing before upgrading.
+These changes adjust observable behaviour. Some of them can make a DAG that worked before fail or render differently, so review them before upgrading.
 
 * A failed ``dbt deps`` at task execution time now fails the task. Previously Cosmos only logged the failure and ran the dbt command with whatever packages were already in the project, so the task could succeed with outdated packages. This applies to every ``dbt deps`` failure and ignores ``skip_exit_code``, which only applies to the dbt command. **If your workers cannot reach the package sources and you ship pre-installed packages, set** ``install_dbt_deps=False`` **on** ``ProjectConfig`` **or** ``ExecutionConfig`` **so Cosmos uses them instead of running** ``dbt deps``. See #3173.
-* ``source:`` selectors now match the way dbt's source method does under ``LoadMode.DBT_MANIFEST``, so ``source:<source>`` selects every table of the source. **An** ``exclude`` **such as** ``exclude=["source:raw+"]`` **that used to match nothing now removes the source tables and their downstream models, so tasks can disappear from an existing DAG.** A table whose name contains a dot (source ``raw``, table ``orders.v1``) can no longer be selected with ``source:raw.orders.v1``, which matched before and now selects nothing, with no warning, as in ``dbt ls``. See #3213.
+* ``source:`` selectors now match the way dbt's source method does under ``LoadMode.DBT_MANIFEST``, so ``source:<source>`` selects every table of the source. **An** ``exclude`` **such as** ``exclude=["source:raw+"]`` **that used to match nothing now removes the source tables and their downstream models, so tasks can disappear from an existing DAG.** A table whose name contains a dot (source ``raw``, table ``orders.v1``) can no longer be selected with ``source:raw.orders.v1``, which matched before and now selects nothing, with no warning, as in ``dbt ls``. To select that table, use ``source:raw.orders?v1``. See #3213.
+* In ``ExecutionMode.WATCHER``, including the deferrable consumer sensors, a consumer now runs its own ``dbt run --select <node>`` when the producer ends ``upstream_failed`` or ``removed``, instead of polling or waiting until the timeout. If the upstream data is broken, the consumer now fails with the dbt error. When clearing a producer that never ran, clear it together with its consumers. See #3219.
+* The ``dbt ls`` cache key now includes the ``dbt ls`` output keys, so every existing ``dbt ls`` cache entry is rebuilt once after upgrading and the first DAG parse reruns ``dbt ls`` for every project. See #3179.
+* In ``ExecutionMode.WATCHER``, a task whose node dbt skipped for an upstream failure now runs its dbt command on its first attempt, on the task's own queue even when ``watcher_dbt_retry_queue`` is set. This includes tasks with ``retries=0`` that are cleared together with a failed upstream task, which used to fail. See #3207.
 
 Enhancements
 

@@ -782,22 +782,12 @@ class BaseConsumerSensor(BaseSensorOperator):
                 f"Watcher producer task '{self.producer_task_id}' failed before reporting results for {self._resource_label.lower()} '{self.model_unique_id}'. Check its logs for the underlying error."
             )
 
-        if reason == WatcherEventReason.PRODUCER_UP_FOR_RETRY and context["ti"].try_number <= 1:
-            # Two-step, like a failed node or producer: try 1 raises so the
-            # sensor's own retry (which the cluster policy moves to
-            # watcher_dbt_retry_queue) runs the fallback, instead of re-running
-            # a failed model on try 1 even when the sensor has retries=0.
-            raise AirflowException(
-                f"Watcher producer task '{self.producer_task_id}' is awaiting a retry that will skip; "
-                f"{self._resource_label.lower()} '{self.model_unique_id}' retries before falling back."
-            )
-
-        if reason in (WatcherEventReason.PRODUCER_SKIPPED, WatcherEventReason.PRODUCER_UP_FOR_RETRY):
+        if reason == WatcherEventReason.PRODUCER_SKIPPED:
             logger.info(
-                "Watcher producer task '%s' cannot deliver a node result (%s). "
+                "Watcher producer task '%s' ended in state '%s' without a dbt node status. "
                 "Falling back to running dbt for %s '%s'.",
                 self.producer_task_id,
-                event.get("producer_state") or reason,
+                event.get("producer_state"),
                 self._resource_label.lower(),
                 self.model_unique_id,
             )
@@ -805,16 +795,19 @@ class BaseConsumerSensor(BaseSensorOperator):
             return
 
     def _handle_node_failed_event(self, context: Context, event: dict[str, Any]) -> None:
-        """Build now a node that dbt skipped for an upstream failure (#3023), or raise for the failed node."""
-        if (
-            self._should_fall_back_for_upstream_failure_skip(context["ti"], bool(event.get("upstream_failure_skip")))
-            and (
-                is_producer_task_terminated(producer_task_state := self._get_producer_task_status(context))
-                or is_producer_task_awaiting_retry(producer_task_state)
-            )
-            and self._fall_back_for_upstream_failure_skip(context)
-        ):
-            return
+        """Run dbt for a retry, or for a node that dbt skipped for an upstream failure (#3023), else raise."""
+        ti = context["ti"]
+        is_retry = ti.try_number > 1
+        if is_retry or self._should_fall_back_for_upstream_failure_skip(ti, bool(event.get("upstream_failure_skip"))):
+            # The producer's self-skipping retry may start before this task resumes, so use the trigger's view.
+            producer_task_state = event.get("producer_state") or self._get_producer_task_status(context)
+            if is_producer_task_terminated(producer_task_state) or is_producer_task_awaiting_retry(producer_task_state):
+                if is_retry:
+                    # A retry that deferred while the producer was running must not raise the saved failure again.
+                    self._fallback_to_non_watcher_run(ti.try_number, context)
+                else:
+                    self._fall_back_for_upstream_failure_skip(context)
+                return
         raise AirflowException(
             f"dbt {self._resource_label.lower()} '{self.model_unique_id}' failed. Review the producer task '{self.producer_task_id}' logs for details."
         )
@@ -901,6 +894,9 @@ class BaseConsumerSensor(BaseSensorOperator):
         (producer still active on its current attempt).
         """
         if is_producer_task_awaiting_retry(producer_task_state):
+            if is_dbt_node_status_success(self._get_node_status(context["ti"], context)):
+                # The node succeeded before the producer failed, so let poke resolve it instead of running it again.
+                return None
             # The producer self-skips on retry, so its next attempt can never
             # publish a new node result. Fall back now instead of re-poking the
             # failed attempt's stale XCom until this sensor's retries run out.
@@ -980,19 +976,6 @@ class BaseConsumerSensor(BaseSensorOperator):
 
         # No dbt node status will ever arrive (e.g. the producer is upstream_failed), so run the node instead of polling.
         if producer_task_state in PRODUCER_NO_DBT_NODE_STATUS_STATES:
-            return self._fallback_to_non_watcher_run(try_number, context)
-
-        if is_producer_task_awaiting_retry(producer_task_state):
-            # No status can arrive while the producer waits on a retry that
-            # self-skips. Same two-step as the deferrable path: try 1 raises so
-            # the sensor's own retry (queued via watcher_dbt_retry_queue) runs
-            # the fallback; retries=0 surfaces the failure instead of re-running
-            # a failed model on try 1.
-            if try_number <= 1:
-                raise AirflowException(
-                    f"Watcher producer task '{self.producer_task_id}' is awaiting a retry that will skip; "
-                    f"{self._resource_label.lower()} '{self.model_unique_id}' retries before falling back."
-                )
             return self._fallback_to_non_watcher_run(try_number, context)
 
         self.poke_retry_number += 1

@@ -9,36 +9,57 @@ Breaking Changes
 * ``DbtSourceAzureContainerInstanceOperator`` has been removed from ``cosmos.operators.aws_eks``, where it was a misnamed copy of the AWS EKS source freshness operator, so importing it from there now raises ``ImportError``. Use ``DbtSourceAwsEksOperator`` instead, which is now also available as ``cosmos.DbtSourceAwsEksOperator`` and fixes ``ExecutionMode.AWS_EKS`` failing to render dbt ``source`` nodes. The real ``DbtSourceAzureContainerInstanceOperator`` in ``cosmos.operators.azure_container_instance`` is unchanged. See #3163.
 * With ``openlineage-integration-common`` 1.37.0 or older, the datasets (assets) that ``ExecutionMode.LOCAL`` and ``ExecutionMode.VIRTUALENV`` emit for dbt models, seeds and snapshots are now named after their ``alias``, which is the relation dbt materializes, instead of their ``name``. **If a model has a version (``stg_users`` materialized as ``stg_users_v1``) or a custom ``alias``, its dataset URI changes to the name of the materialized table; update any DAG scheduled on the previous URI.** Previously, every version of a versioned model emitted the same dataset, without the version suffix. The OpenLineage events Cosmos emits use the same names. Datasets of sources keep their name. With ``openlineage-integration-common`` 1.38.0 or later, which already uses the alias, nothing changes. See #2525.
 
-Behaviour Changes
-
-* A failed ``dbt deps`` at task execution time now fails the task. Previously Cosmos only logged the failure and ran the dbt command with whatever packages were already in the project, so the task could succeed with outdated packages. This applies to every ``dbt deps`` failure and ignores ``skip_exit_code``, which only applies to the dbt command. **If your workers cannot reach the package sources and you ship pre-installed packages, set** ``install_dbt_deps=False`` **on** ``ProjectConfig`` **or** ``ExecutionConfig`` **so Cosmos uses them instead of running** ``dbt deps``. See #3172.
-
 Features
 
 * Accept a Jinja template as the profile mapping ``conn_id``, rendered when each task runs, so the connection can come from a DAG param or ``dag_run.conf``. Supported with ``ExecutionMode.LOCAL``, ``VIRTUALENV`` and ``WATCHER``, and with ``AIRFLOW_ASYNC`` on BigQuery, by @tatiana in #3198
 * Add the ``[cosmos] emit_assets`` Airflow setting (``AIRFLOW__COSMOS__EMIT_ASSETS``), the default for whether Cosmos operators emit Airflow Assets (Datasets in Airflow 2), so emission can be turned off across a whole deployment. Defaults to ``True``, so nothing changes unless it is set, by @vincentpwls in #3238
 
-Bug Fixes
-
-* Cosmos now resolves ``env_var()`` in the ``packages-install-path`` of ``dbt_project.yml`` with ``ProjectConfig.env_vars`` and the operator ``env`` before the worker environment, as dbt does. Previously a path that depended on a variable set only there was resolved to the wrong folder, so Cosmos symlinked the real packages folder into the temporary project and ``dbt deps`` failed with ``Cannot call rmtree on a symbolic link``. See #3172.
-* The Snowflake profile mappings now convert ``"true"`` and ``"false"`` strings (any case, surrounding whitespace ignored) in the connection Extra fields ``insecure_mode`` and ``client_session_keep_alive`` to booleans. Previously the string was copied to the dbt profile as is, for example from a connection defined as a URI, and every dbt task failed with ``'false' is not valid under any of the given schemas``. See #3217.
-
-1.16.1 (Unreleased)
+1.16.1 (2026-12-17)
 -------------------
 
 Behaviour Changes
 
-* **An** ``exclude`` **such as** ``exclude=["source:raw+"]`` **that used to match nothing now removes the source tables and their downstream models, so tasks can disappear from an existing DAG.** A table whose name contains a dot (source ``raw``, table ``orders.v1``) can no longer be selected with ``source:raw.orders.v1``, which matched before and now selects nothing, with no warning, as in ``dbt ls``. See #3212.
+These changes adjust observable behaviour. Some of them can make a DAG that worked before fail or render differently, so review them before upgrading.
+
+* A failed ``dbt deps`` at task execution time now fails the task. Previously Cosmos only logged the failure and ran the dbt command with whatever packages were already in the project, so the task could succeed with outdated packages. This applies to every ``dbt deps`` failure and ignores ``skip_exit_code``, which only applies to the dbt command. **If your workers cannot reach the package sources and you ship pre-installed packages, set** ``install_dbt_deps=False`` **on** ``ProjectConfig`` **or** ``ExecutionConfig`` **so Cosmos uses them instead of running** ``dbt deps``. See #3173.
+* ``source:`` selectors now match the way dbt's source method does under ``LoadMode.DBT_MANIFEST``, so ``source:<source>`` selects every table of the source. **An** ``exclude`` **such as** ``exclude=["source:raw+"]`` **that used to match nothing now removes the source tables and their downstream models, so tasks can disappear from an existing DAG.** A table whose name contains a dot (source ``raw``, table ``orders.v1``) can no longer be selected with ``source:raw.orders.v1``, which matched before and now selects nothing, with no warning, as in ``dbt ls``. To select that table, use ``source:raw.orders?v1``. See #3213.
+* In ``ExecutionMode.WATCHER``, including the deferrable consumer sensors, a consumer now runs its own ``dbt run --select <node>`` when the producer ends ``upstream_failed`` or ``removed``, instead of polling or waiting until the timeout. If the upstream data is broken, the consumer now fails with the dbt error. When clearing a producer that never ran, clear it together with its consumers. See #3219.
+* The ``dbt ls`` cache key now includes the ``dbt ls`` output keys, so every existing ``dbt ls`` cache entry is rebuilt once after upgrading and the first DAG parse reruns ``dbt ls`` for every project. See #3179.
+* In ``ExecutionMode.WATCHER``, a task whose node dbt skipped for an upstream failure now runs its dbt command on its first attempt, on the task's own queue even when ``watcher_dbt_retry_queue`` is set. This includes tasks with ``retries=0`` that are cleared together with a failed upstream task, which used to fail. See #3207.
 
 Enhancements
 
 * When the watcher producer stops before a model finishes, for example on a DAG run timeout, the model's watcher task now logs when the model started and which producer task log to search, instead of only ``No XCom value found``, by @tatiana in #3201
+* Log a warning at render time when ``ExecutionMode.WATCHER``, ``WATCHER_KUBERNETES`` or ``WATCHER_GCP_GKE`` ignores per-node ``meta.cosmos.profile_config`` overrides, listing the affected nodes, by @tatiana in #3197
+* Log a warning when the folder task groups created by ``group_nodes_by_folder`` depend on each other in a cycle, naming the task groups and the dbt dependencies that form it, by @tatiana in #3091
+* Build the Airflow 3 dbt docs app on its first request, so the scheduler, triggerer and task runner no longer import the Airflow API server security modules, by @tatiana in #3084
 
 Bug Fixes
 
-* ``source:`` selectors now match the way dbt's source method does under ``LoadMode.DBT_MANIFEST``: ``source:<source>`` selects every table of the source, ``source:<package>.<source>.<table>`` also checks the package, and each part accepts ``*`` wildcards. Previously only ``source:<source>.<table>`` matched, so ``select=["source:raw+"]`` rendered no task. A value with more than three parts, which dbt rejects, now logs a warning. See #3212.
+* Avoid tasks hanging or aborting when Cosmos starts dbt from a task process with live gRPC threads (grpcio 1.68 or later, for example with the Google Secret Manager secrets backend), by starting dbt with ``start_new_session=True`` instead of ``preexec_fn``, by @tatiana in #3199
+* The Snowflake profile mappings now convert ``"true"`` and ``"false"`` strings (any case, surrounding whitespace ignored) in the connection Extra fields ``insecure_mode`` and ``client_session_keep_alive`` to booleans. Previously the string was copied to the dbt profile as is, for example from a connection defined as a URI, and every dbt task failed with ``'false' is not valid under any of the given schemas``, by @delasy in #3224
+* Cosmos now resolves ``env_var()`` in the ``packages-install-path`` of ``dbt_project.yml`` with ``ProjectConfig.env_vars`` and the operator ``env`` before the worker environment, as dbt does. Previously a path that depended on a variable set only there was resolved to the wrong folder, so Cosmos symlinked the real packages folder into the temporary project and ``dbt deps`` failed with ``Cannot call rmtree on a symbolic link``, by @hkc-8010 in #3173
+* ``RedshiftUserPasswordProfileMapping`` now passes the connection Extra ``timeout`` to the dbt profile as ``connect_timeout``, the field dbt-redshift reads. Previously it was written as ``timeout``, which dbt ignored. ``profile_args`` can still override it, by @jroachgolf84 in #3182
+* Include the ``dbt ls`` output keys in the ``dbt ls`` cache key, so changing ``source_rendering_behavior`` or upgrading to a Cosmos release that requests different keys no longer serves cached output with the old keys. Every existing ``dbt ls`` cache entry is rebuilt once after upgrading, so the first DAG parse reruns ``dbt ls`` for every project, by @sohailshk in #3179
+* Fall back in ``ExecutionMode.WATCHER`` consumer sensors, including deferrable ones, when the producer ends ``upstream_failed`` or ``removed``, instead of polling or waiting until the timeout. The consumers now run their own ``dbt run --select <node>``, which fails with the dbt error if the upstream data is broken. When clearing a producer that never ran, clear it together with its consumers, by @pankajkoti in #3219
+* Fix the deferrable ``DbtProducerWatcherKubernetesOperator`` after it resumes from deferral: it now replays the dbt pod log through its callbacks, so dbt severities are kept (errors are no longer logged as INFO) and per-model status reaches the consumers, and it restores its state and deletes the XCom backup, by @pankajastro in #3233
+* ``source:`` selectors now match the way dbt's source method does under ``LoadMode.DBT_MANIFEST``: ``source:<source>`` selects every table of the source, ``source:<package>.<source>.<table>`` also checks the package, and each part accepts ``*`` wildcards. Previously only ``source:<source>.<table>`` matched, so ``select=["source:raw+"]`` rendered no task. A value with more than three parts, which dbt rejects, now logs a warning, by @omarboukherys in #3213
 * Fix ``ExecutionMode.WATCHER`` tasks with ``retries=0`` failing when cleared together with a failed upstream task. A task whose node dbt skipped for an upstream failure now runs its dbt command on its first attempt, on the task's own queue even when ``watcher_dbt_retry_queue`` is set. This also applies outside a clear, for example after a failing source test, by @m1racoli in #3207
 * Fix ``ExecutionMode.WATCHER`` tasks waiting for the producer's ``retry_delay`` before they recover a node that failed or that dbt skipped for an upstream failure. This applies on Airflow older than 3.4; on 3.4 and newer they still wait for the producer's retry. A deferred task that is retried while the producer is still running now runs its dbt command once the producer stops, instead of failing that attempt too, by @goingforstudying-ctrl in #3003 and @tatiana in #3267
+
+Docs
+
+* Document the slow task completion on Airflow 3.0 to 3.3.0 caused by the growing ``AssetAlias`` event history, and how to avoid it, by @tatiana in #3200
+* Document that ``group_nodes_by_folder`` can create cyclic folder task groups, and how to avoid them, by @tatiana in #3092
+* Document that ``ExecutionMode.WATCHER`` works with dbt Fusion and dbt OSS, and update the dbt Fusion page now that dbt Fusion is generally available, by @tatiana in #3215
+* Document why the Assets tab can look empty on Airflow 3 and how to list the assets, by @pankajastro in #3248
+* Fix a broken AIP-103 link in the watcher execution mode docs that made the docs linkcheck fail, by @pankajastro in #3256
+
+Others
+
+* Copy only tracked files in the dbt project fixture used by tests, by @tatiana in #3202
+* Fix the Kubernetes operator flags test on ``kubernetes`` 37 or later (Airflow 3.4 CI), by @pankajastro in #3249
+* Add an integration test for clearing ``ExecutionMode.WATCHER`` nodes without retries, by @tatiana in #3266
 
 1.16.0 (2026-11-03)
 -------------------

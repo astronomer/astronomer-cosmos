@@ -14,6 +14,21 @@ from cosmos.operators._watcher.triggerer import WatcherEventReason
 from cosmos.operators.local import DbtRunLocalOperator
 
 
+def make_consumer_sensor():
+    class SubclassBaseConsumerSensor(BaseConsumerSensor, DbtRunLocalOperator):
+        something_to_be_implemented = True
+
+    extra_context = {"dbt_node_config": {"unique_id": "model.jaffle_shop.stg_orders"}}
+    sensor = SubclassBaseConsumerSensor(
+        task_id="test_sensor",
+        producer_task_id="dbt_run_local",
+        profile_config=None,
+        project_dir="/tmp/sample_project",
+        extra_context=extra_context,
+    )
+    return sensor
+
+
 class TestBaseConsumerSensor:
 
     def test_extra_context_is_stored_on_instance(self):
@@ -232,17 +247,7 @@ class TestHandleNoDbtNodeStatus:
     """Tests for BaseConsumerSensor._handle_no_dbt_node_status."""
 
     def _make_sensor(self):
-        class SubclassBaseConsumerSensor(BaseConsumerSensor, DbtRunLocalOperator):
-            something_to_be_implemented = True
-
-        extra_context = {"dbt_node_config": {"unique_id": "model.jaffle_shop.stg_orders"}}
-        sensor = SubclassBaseConsumerSensor(
-            task_id="test_sensor",
-            producer_task_id="dbt_run_local",
-            profile_config=None,
-            project_dir="/tmp/sample_project",
-            extra_context=extra_context,
-        )
+        sensor = make_consumer_sensor()
         sensor._get_producer_task_status = MagicMock(return_value=None)
         return sensor
 
@@ -311,47 +316,33 @@ class TestHandleNoDbtNodeStatus:
         assert sensor.poke_retry_number == 1
 
     @patch("cosmos.operators._watcher.base.BaseConsumerSensor._fallback_to_non_watcher_run", return_value=True)
-    @pytest.mark.parametrize("try_number", [1, 2])
-    def test_producer_up_for_retry_falls_back(self, mock_fallback, try_number):
-        """A node without a status is built on any attempt, as for a skipped producer."""
+    def test_producer_up_for_retry_keeps_waiting(self, mock_fallback):
+        """The producer's retry_delay stays a pause before a node without a status is built."""
         sensor = self._make_sensor()
         sensor.poke_retry_number = 0
-        context = MagicMock()
 
-        result = sensor._handle_no_dbt_node_status("up_for_retry", try_number=try_number, context=context)
+        result = sensor._handle_no_dbt_node_status("up_for_retry", try_number=1, context=MagicMock())
 
-        assert result is True
-        mock_fallback.assert_called_once_with(try_number, context)
-        assert sensor.poke_retry_number == 0
+        assert result is False
+        mock_fallback.assert_not_called()
+        assert sensor.poke_retry_number == 1
 
 
 @pytest.mark.usefixtures("producer_xcoms_readable_while_awaiting_retry")
 class TestHandleRetry:
     """Tests for BaseConsumerSensor._handle_retry (#3001)."""
 
-    def _make_sensor(self):
-        class SubclassBaseConsumerSensor(BaseConsumerSensor, DbtRunLocalOperator):
-            something_to_be_implemented = True
-
-        extra_context = {"dbt_node_config": {"unique_id": "model.jaffle_shop.stg_orders"}}
-        sensor = SubclassBaseConsumerSensor(
-            task_id="test_sensor",
-            producer_task_id="dbt_run_local",
-            profile_config=None,
-            project_dir="/tmp/sample_project",
-            extra_context=extra_context,
-        )
-        return sensor
-
     @patch("cosmos.operators._watcher.base.BaseConsumerSensor._fallback_to_non_watcher_run", return_value=True)
-    def test_producer_up_for_retry_falls_back(self, mock_fallback):
+    @pytest.mark.parametrize("node_status", [None, "failed", "skipped"])
+    def test_producer_up_for_retry_falls_back(self, mock_fallback, node_status):
         """A producer waiting on its own retry will self-skip on that retry,
         so the sensor must fall back immediately instead of burning its own
         retries re-poking the producer's stale XCom."""
-        sensor = self._make_sensor()
+        sensor = make_consumer_sensor()
         context = MagicMock()
 
-        result = sensor._handle_retry(try_number=2, producer_task_state="up_for_retry", context=context)
+        with patch.object(sensor, "_get_node_status", return_value=node_status):
+            result = sensor._handle_retry(try_number=2, producer_task_state="up_for_retry", context=context)
 
         assert result is True
         mock_fallback.assert_called_once_with(2, context)
@@ -359,7 +350,7 @@ class TestHandleRetry:
     @patch("cosmos.operators._watcher.base.BaseConsumerSensor._fallback_to_non_watcher_run", return_value=True)
     @pytest.mark.parametrize("state", ["success", "failed", "skipped", "upstream_failed", "removed"])
     def test_terminated_producer_falls_back(self, mock_fallback, state):
-        sensor = self._make_sensor()
+        sensor = make_consumer_sensor()
         context = MagicMock()
 
         result = sensor._handle_retry(try_number=2, producer_task_state=state, context=context)
@@ -370,7 +361,7 @@ class TestHandleRetry:
     @patch("cosmos.operators._watcher.base.BaseConsumerSensor._fallback_to_non_watcher_run", return_value=True)
     @pytest.mark.parametrize("state", ["running", "queued", "scheduled", "deferred", "up_for_reschedule", None])
     def test_active_producer_keeps_polling(self, mock_fallback, state):
-        sensor = self._make_sensor()
+        sensor = make_consumer_sensor()
         context = MagicMock()
 
         result = sensor._handle_retry(try_number=2, producer_task_state=state, context=context)
@@ -384,24 +375,8 @@ class TestPokeWithProducerUpForRetry:
     """Full poke() flow for #3001: while the producer waits on a retry that self-skips,
     the consumer raises for a failed node before falling back on its own retry."""
 
-    def _make_sensor(self):
-        class SubclassBaseConsumerSensor(BaseConsumerSensor, DbtRunLocalOperator):
-            something_to_be_implemented = True
-
-        extra_context = {"dbt_node_config": {"unique_id": "model.jaffle_shop.stg_orders"}}
-        sensor = SubclassBaseConsumerSensor(
-            task_id="test_sensor",
-            producer_task_id="dbt_run_local",
-            profile_config=None,
-            project_dir="/tmp/sample_project",
-            extra_context=extra_context,
-        )
-        return sensor
-
-    def test_retry_poke_falls_back_without_reading_stale_status(self):
-        """On a retried sensor, _handle_retry must short-circuit before the stale
-        XCom from the failed producer attempt is ever read."""
-        sensor = self._make_sensor()
+    def test_retry_poke_falls_back_instead_of_raising_the_stale_failure(self):
+        sensor = make_consumer_sensor()
         mock_ti = Mock()
         mock_ti.try_number = 2
         context = {"ti": mock_ti, "run_id": "run_123"}
@@ -409,19 +384,18 @@ class TestPokeWithProducerUpForRetry:
         with (
             patch.object(sensor, "_get_producer_task_status", return_value="up_for_retry"),
             patch.object(sensor, "_fallback_to_non_watcher_run", return_value=True) as mock_fallback,
-            patch.object(sensor, "_get_node_status") as mock_node_status,
+            patch.object(sensor, "_get_node_status", return_value="failed"),
             patch.object(sensor, "_log_startup_events"),
         ):
             assert sensor.poke(context) is True
 
         mock_fallback.assert_called_once_with(2, context)
-        mock_node_status.assert_not_called()
 
     @pytest.mark.parametrize("retries", [0, 1])
     @pytest.mark.parametrize("retry_queue", [None, "dbt_retry"])
     def test_failed_status_raises_before_consumer_retry(self, retries, retry_queue):
         """Do not run a failed model on try 1, even while the producer awaits its retry."""
-        sensor = self._make_sensor()
+        sensor = make_consumer_sensor()
         sensor.retries = retries
         sensor.queue = "dbt_consumer"
         mock_ti = Mock()
@@ -445,12 +419,13 @@ class TestPokeWithProducerUpForRetry:
                 assert sensor.poke(context) is True
                 mock_fallback.assert_called_once_with(2, context)
 
-    def test_successful_node_still_resolves_while_producer_up_for_retry(self):
+    @pytest.mark.parametrize("try_number", [1, 2])
+    def test_successful_node_still_resolves_while_producer_up_for_retry(self, try_number):
         """A node that succeeded before the producer failed keeps its result even
         while the producer sits up_for_retry."""
-        sensor = self._make_sensor()
+        sensor = make_consumer_sensor()
         mock_ti = Mock()
-        mock_ti.try_number = 1
+        mock_ti.try_number = try_number
         context = {"ti": mock_ti, "run_id": "run_123"}
 
         with (
@@ -468,48 +443,12 @@ class TestPokeWithProducerUpForRetry:
 
 @pytest.mark.usefixtures("producer_xcoms_readable_while_awaiting_retry")
 class TestExecuteCompleteProducerUpForRetry:
-    """execute_complete handling of the PRODUCER_UP_FOR_RETRY trigger event (#3001)."""
-
-    def _make_sensor(self):
-        class SubclassBaseConsumerSensor(BaseConsumerSensor, DbtRunLocalOperator):
-            something_to_be_implemented = True
-
-        extra_context = {"dbt_node_config": {"unique_id": "model.jaffle_shop.stg_orders"}}
-        sensor = SubclassBaseConsumerSensor(
-            task_id="test_sensor",
-            producer_task_id="dbt_run_local",
-            profile_config=None,
-            project_dir="/tmp/sample_project",
-            extra_context=extra_context,
-        )
-        return sensor
-
-    @pytest.mark.parametrize("try_number", [1, 2])
-    def test_producer_up_for_retry_event_falls_back(self, try_number, caplog):
-        sensor = self._make_sensor()
-        mock_ti = Mock()
-        mock_ti.try_number = try_number
-        context = {"ti": mock_ti, "run_id": "run_123"}
-        event = {
-            "status": "failed",
-            "reason": WatcherEventReason.PRODUCER_UP_FOR_RETRY,
-            "producer_state": "up_for_retry",
-        }
-
-        with (
-            patch("cosmos.operators._watcher.base.get_xcom_val", return_value=None),
-            patch.object(sensor, "_fallback_to_non_watcher_run") as mock_fallback,
-            caplog.at_level("INFO"),
-        ):
-            sensor._process_completion_event(context, event)
-
-        mock_fallback.assert_called_once_with(try_number=try_number, context=context)
-        assert "cannot deliver a node result (up_for_retry)" in caplog.text
+    """execute_complete while the producer waits on a retry that self-skips (#3001)."""
 
     @pytest.mark.parametrize("retries", [0, 1])
     @pytest.mark.parametrize("retry_queue", [None, "dbt_retry"])
     def test_failed_node_event_raises_before_consumer_retry(self, retries, retry_queue):
-        sensor = self._make_sensor()
+        sensor = make_consumer_sensor()
         sensor.retries = retries
         sensor.queue = "dbt_consumer"
         mock_ti = Mock()

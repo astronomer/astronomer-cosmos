@@ -161,7 +161,8 @@ def is_producer_task_awaiting_retry(state: str | None) -> bool:
 
     Always False on Airflow 3.4 and newer, which hides the failed attempt's XComs until the retry.
     """
-    return state == ProducerTaskState.UP_FOR_RETRY and AIRFLOW_VERSION < Version("3.4.0")
+    # A 3.4 pre-release compares lower than 3.4.0 but already keeps XComs per attempt.
+    return state == ProducerTaskState.UP_FOR_RETRY and Version(AIRFLOW_VERSION.base_version) < Version("3.4.0")
 
 
 def is_producer_task_still_running(state: str | None) -> bool:

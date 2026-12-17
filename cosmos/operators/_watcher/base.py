@@ -782,12 +782,12 @@ class BaseConsumerSensor(BaseSensorOperator):
                 f"Watcher producer task '{self.producer_task_id}' failed before reporting results for {self._resource_label.lower()} '{self.model_unique_id}'. Check its logs for the underlying error."
             )
 
-        if reason in (WatcherEventReason.PRODUCER_SKIPPED, WatcherEventReason.PRODUCER_UP_FOR_RETRY):
+        if reason == WatcherEventReason.PRODUCER_SKIPPED:
             logger.info(
-                "Watcher producer task '%s' cannot deliver a node result (%s). "
+                "Watcher producer task '%s' ended in state '%s' without a dbt node status. "
                 "Falling back to running dbt for %s '%s'.",
                 self.producer_task_id,
-                event.get("producer_state") or reason,
+                event.get("producer_state"),
                 self._resource_label.lower(),
                 self.model_unique_id,
             )
@@ -894,6 +894,9 @@ class BaseConsumerSensor(BaseSensorOperator):
         (producer still active on its current attempt).
         """
         if is_producer_task_awaiting_retry(producer_task_state):
+            if is_dbt_node_status_success(self._get_node_status(context["ti"], context)):
+                # The node succeeded before the producer failed, so let poke resolve it instead of running it again.
+                return None
             # The producer self-skips on retry, so its next attempt can never
             # publish a new node result. Fall back now instead of re-poking the
             # failed attempt's stale XCom until this sensor's retries run out.
@@ -971,10 +974,8 @@ class BaseConsumerSensor(BaseSensorOperator):
                 # Failed producer on the first poke: fall back to a non-watcher run instead of raising.
                 return self._fallback_to_non_watcher_run(try_number, context)
 
-        # No dbt node status will ever arrive, so run the node instead of polling.
-        if producer_task_state in PRODUCER_NO_DBT_NODE_STATUS_STATES or is_producer_task_awaiting_retry(
-            producer_task_state
-        ):
+        # No dbt node status will ever arrive (e.g. the producer is upstream_failed), so run the node instead of polling.
+        if producer_task_state in PRODUCER_NO_DBT_NODE_STATUS_STATES:
             return self._fallback_to_non_watcher_run(try_number, context)
 
         self.poke_retry_number += 1

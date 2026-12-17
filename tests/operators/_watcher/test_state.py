@@ -134,7 +134,7 @@ class TestProducerTaskAwaitingRetry:
         with patch("cosmos.operators._watcher.state.AIRFLOW_VERSION", Version(airflow_version)):
             assert is_producer_task_awaiting_retry("up_for_retry") is True
 
-    @pytest.mark.parametrize("airflow_version", ["3.4.0", "3.4.1"])
+    @pytest.mark.parametrize("airflow_version", ["3.4.0.dev0", "3.4.0b1", "3.4.0rc1", "3.4.0", "3.4.1"])
     def test_up_for_retry_counts_as_running_when_xcoms_are_per_attempt(self, airflow_version: str):
         with patch("cosmos.operators._watcher.state.AIRFLOW_VERSION", Version(airflow_version)):
             assert is_producer_task_awaiting_retry("up_for_retry") is False

@@ -40,7 +40,6 @@ class WatcherEventReason(str, Enum):
     PRODUCER_FAILED = "producer_failed"
     # Also sent when the producer task ends upstream_failed or removed (see PRODUCER_NO_DBT_NODE_STATUS_STATES).
     PRODUCER_SKIPPED = "producer_skipped"
-    PRODUCER_UP_FOR_RETRY = "producer_up_for_retry"
     NODE_NOT_RUN = "node_not_run"
 
 
@@ -243,9 +242,11 @@ class WatcherTrigger(BaseTrigger):
             event_data["test_result_summary"] = self._test_result_summary.to_dict()
         return event_data
 
-    def _build_node_failed_event(self, compiled_sql: str | None) -> dict[str, Any]:
+    def _build_node_failed_event(self, compiled_sql: str | None, producer_task_state: str | None) -> dict[str, Any]:
         """Build the TriggerEvent payload for a failed dbt node."""
         event_data: dict[str, Any] = {"status": EventStatus.FAILED, "reason": WatcherEventReason.NODE_FAILED}
+        if producer_task_state:
+            event_data["producer_state"] = str(producer_task_state)
         if compiled_sql:
             event_data["compiled_sql"] = compiled_sql
         if getattr(self, "_upstream_failure_skip", False):
@@ -273,7 +274,7 @@ class WatcherTrigger(BaseTrigger):
                 # Surface a node failure once the producer has terminated or awaits its self-skipping retry.
                 # While it is still running, fall through to the sleep below and keep polling. See #2947.
                 logger.warning("dbt node '%s' failed", self.model_unique_id)
-                yield TriggerEvent(self._build_node_failed_event(compiled_sql))  # type: ignore[no-untyped-call]
+                yield TriggerEvent(self._build_node_failed_event(compiled_sql, producer_task_state))  # type: ignore[no-untyped-call]
                 return
             elif producer_task_state == ProducerTaskState.FAILED:
                 logger.error(
@@ -298,17 +299,6 @@ class WatcherTrigger(BaseTrigger):
                         "producer_state": str(producer_task_state),
                     }
                 )
-                return
-            elif producer_task_state == ProducerTaskState.UP_FOR_RETRY:
-                # No node status is available and the producer's retry self-skips without running dbt.
-                # End the trigger so the consumer falls back instead of polling until the self-skip lands.
-                logger.info(
-                    "Watcher producer task '%s' is awaiting a retry that will skip. "
-                    "Consumer will fall back to running dbt for node '%s'.",
-                    self.producer_task_id,
-                    self.model_unique_id,
-                )
-                yield TriggerEvent({"status": EventStatus.FAILED, "reason": WatcherEventReason.PRODUCER_UP_FOR_RETRY})  # type: ignore[no-untyped-call]
                 return
             elif producer_task_state == ProducerTaskState.SUCCESS and dbt_node_status is None:
                 logger.info(

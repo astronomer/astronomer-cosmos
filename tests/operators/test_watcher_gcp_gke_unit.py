@@ -556,7 +556,7 @@ def variable_store():
         yield store
 
 
-def _run_deferrable_trigger_reentry(log_lines, status="failed", configure=None):
+def _run_deferrable_trigger_reentry(log_lines, status="failed", configure=None, event_extra=None):
     """Drive ``trigger_reentry`` on a fresh deferrable GKE producer (``execute()`` never ran), with the pod log stubbed."""
     op = DbtProducerWatcherGcpGkeOperator(
         project_dir=".",
@@ -586,6 +586,7 @@ def _run_deferrable_trigger_reentry(log_lines, status="failed", configure=None):
     ):
         client.read_namespaced_pod_log.return_value = raw_logs
         event = {"status": status, "name": "dbt-pod", "namespace": "default", "message": "Container state failed"}
+        event.update(event_extra or {})
         try:
             op.trigger_reentry(context, event)
         except AirflowException:
@@ -655,8 +656,67 @@ def test_deferrable_producer_ignores_provider_since_time(variable_store):
         op_holder.append(op)
 
     with patch("cosmos.operators._k8s_common.replay_pod_logs_through_callbacks") as mock_replay:
-        _run_deferrable_trigger_reentry([_DBT_FAILED_MODEL_LINE], configure=configure)
+        _run_deferrable_trigger_reentry(
+            [_DBT_FAILED_MODEL_LINE],
+            configure=configure,
+            event_extra={"last_log_time": datetime(2026, 11, 18, 16, 0, 0)},
+        )
 
     mock_replay.assert_called_once()
     assert mock_replay.call_args.args[0] is op_holder[0]
     assert "since_time" not in mock_replay.call_args.kwargs
+
+
+def test_deferrable_reentry_resolves_gke_hook_and_client_from_cluster_info(variable_store, monkeypatch):
+    """Only ``cluster_info`` is stubbed: the real ``GKEKubernetesHook`` and Kubernetes client are built from it.
+
+    On re-entry the producer is a fresh instance, so ``hook`` and ``client`` are resolved again from the cluster
+    endpoint and CA certificate. The Kubernetes API calls are stubbed at ``CoreV1Api``, below the hook and client.
+    """
+    from google.oauth2.credentials import Credentials
+    from kubernetes.client import CoreV1Api
+
+    monkeypatch.setenv("AIRFLOW_CONN_GOOGLE_CLOUD_DEFAULT", "google-cloud-platform://")
+    op = DbtProducerWatcherGcpGkeOperator(
+        project_dir=".",
+        profile_config=None,
+        image="dbt-image:latest",
+        deferrable=True,
+        get_logs=True,
+        **GKE_KWARGS,
+    )
+    ti = MagicMock()
+    ti.xcom_pull.return_value = None
+    ti.dag_id = "dbt_dag"
+    ti.task.task_group.group_id = None
+    context = {"ti": ti, "run_id": "manual__1"}
+
+    pod = MagicMock()
+    pod.metadata.name = "dbt-pod"
+    pod.metadata.namespace = "default"
+    ca_cert = "LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCg=="  # base64 of a PEM header; never used to connect
+
+    with (
+        patch.object(DbtProducerWatcherGcpGkeOperator, "cluster_info", ("https://10.0.0.1", ca_cert)),
+        patch(
+            "airflow.providers.google.cloud.hooks.kubernetes_engine.GKEKubernetesHook.get_credentials",
+            return_value=Credentials(token="gke-token"),
+        ),
+        patch.object(CoreV1Api, "read_namespaced_pod", return_value=pod),
+        patch.object(
+            CoreV1Api, "read_namespaced_pod_log", return_value=[(_DBT_FAILED_MODEL_LINE + "\n").encode()]
+        ) as read_log,
+        patch.object(DbtProducerWatcherGcpGkeOperator, "_clean"),
+    ):
+        event = {"status": "failed", "name": "dbt-pod", "namespace": "default", "message": "Container state failed"}
+        with pytest.raises(AirflowException):
+            op.trigger_reentry(context, event)
+
+        assert op.hook._cluster_url == "https://10.0.0.1"
+        configuration = op.client.api_client.configuration
+        assert configuration.host == "https://10.0.0.1"
+        assert configuration.api_key["BearerToken"] == "gke-token"
+
+    read_log.assert_called_once()
+    pushed_keys = [call.kwargs.get("key") for call in ti.xcom_push.call_args_list]
+    assert "model__pkg__orders_status" in pushed_keys

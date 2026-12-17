@@ -12,6 +12,7 @@ except ImportError:  # Airflow 2
     from airflow.models import BaseOperator
 
 from airflow.models.base import ID_LEN as AIRFLOW_MAX_ID_LENGTH
+from packaging.version import Version
 
 try:
     from airflow.sdk import DAG
@@ -28,6 +29,7 @@ from cosmos import settings
 from cosmos.airflow.compatibility import EMPTY_OPERATOR_CLASS_PATH
 from cosmos.config import ExecutionConfig, RenderConfig
 from cosmos.constants import (
+    AIRFLOW_VERSION,
     DBT_SETUP_ASYNC_TASK_ID,
     DBT_TEARDOWN_ASYNC_TASK_ID,
     DEFAULT_DBT_RESOURCES,
@@ -856,6 +858,62 @@ def _reject_cosmos_only_selectors(render_config: RenderConfig) -> None:
             )
 
 
+def _is_run_by_watcher_producer(node: DbtNode, execution_mode: ExecutionMode, render_config: RenderConfig) -> bool:
+    if node.has_ephemeral_materialization:
+        return False
+    if node.resource_type == DbtResourceType.TEST:
+        return render_config.test_behavior not in (TestBehavior.NONE, TestBehavior.AFTER_ALL)
+    if node.resource_type == DbtResourceType.SOURCE:
+        # Only the local producer checks freshness; the Kubernetes and GKE source tasks check it themselves.
+        return (
+            execution_mode == ExecutionMode.WATCHER
+            and render_config.source_rendering_behavior != SourceRenderingBehavior.NONE
+            and node.has_freshness
+        )
+    return True
+
+
+def _has_profile_override(node: DbtNode) -> bool:
+    # Read the raw meta: validation belongs to task creation, and a warning must not stop the DAG from rendering.
+    meta = node.config.get("meta")
+    cosmos_meta = meta.get("cosmos") if isinstance(meta, dict) else None
+    return isinstance(cosmos_meta, dict) and bool(cosmos_meta.get("profile_config"))
+
+
+def _is_own_profile_override_applied(node: DbtNode, render_config: RenderConfig) -> bool:
+    # A test runs with the profile of the node it tests, unless it is detached into a task of its own.
+    if node.resource_type != DbtResourceType.TEST:
+        return True
+    return should_create_detached_nodes(render_config) and is_detached_test(node)
+
+
+_MAX_LISTED_PROFILE_OVERRIDES = 10
+
+
+def _warn_about_profile_overrides_ignored_by_watcher_producer(
+    nodes: dict[str, DbtNode], execution_mode: ExecutionMode, render_config: RenderConfig
+) -> None:
+    overridden_node_ids = [
+        node_id
+        for node_id, node in nodes.items()
+        if _is_run_by_watcher_producer(node, execution_mode, render_config)
+        and _is_own_profile_override_applied(node, render_config)
+        and _has_profile_override(node)
+    ]
+    if overridden_node_ids:
+        listed_node_ids = ", ".join(overridden_node_ids[:_MAX_LISTED_PROFILE_OVERRIDES])
+        unlisted_count = len(overridden_node_ids) - _MAX_LISTED_PROFILE_OVERRIDES
+        if unlisted_count > 0:
+            listed_node_ids += f" and {unlisted_count} more"
+        logger.warning(
+            "ExecutionMode.%s runs these nodes in the producer, which ignores their meta.cosmos.profile_config: %s. "
+            "See https://astronomer.github.io/astronomer-cosmos/guides/run_dbt/airflow-worker/watcher-execution-mode.html"
+            "#per-node-profile-overrides",
+            execution_mode.name,
+            listed_node_ids,
+        )
+
+
 def _add_watcher_producer_task(
     dag: DAG,
     task_args: dict[str, Any],
@@ -1299,6 +1357,7 @@ def build_airflow_graph(
         # This property is only relevant for the setup task, not the other tasks:
         virtualenv_dir = task_args.pop("virtualenv_dir", None)
     elif execution_mode in (ExecutionMode.WATCHER, ExecutionMode.WATCHER_KUBERNETES, ExecutionMode.WATCHER_GCP_GKE):
+        _warn_about_profile_overrides_ignored_by_watcher_producer(nodes, execution_mode, render_config)
         setup_operator_args = getattr(execution_config, "setup_operator_args", None) or {}
         # We are intentionally creating the producer task ahead of the consumer tasks
         # Airflow priority weight is not being respected in multiple versions of the library, including 3.1
@@ -1359,6 +1418,8 @@ def build_airflow_graph(
     )
 
     create_airflow_task_dependencies(nodes, tasks_map)
+    if group_nodes_by_folder and AIRFLOW_VERSION >= Version("3.3.1"):
+        warn_about_folder_task_group_cycles(nodes, tasks_map)
 
     if producer_task:
         _add_watcher_dependencies(
@@ -1390,6 +1451,117 @@ def build_airflow_graph(
             async_py_requirements=async_py_requirements,
         )
     return tasks_map
+
+
+def _folder_task_group_path(task_or_group: TaskGroup | BaseOperator) -> list[str]:
+    group = task_or_group.parent_group if isinstance(task_or_group, TaskGroup) else task_or_group.task_group
+    path: list[str] = []
+    while group is not None and group.group_id is not None:
+        path.append(group.group_id)
+        group = group.parent_group
+    return path[::-1]
+
+
+def _task_or_group_id(task_or_group: TaskGroup | BaseOperator) -> str:
+    return str(task_or_group.group_id) if isinstance(task_or_group, TaskGroup) else task_or_group.task_id
+
+
+def _depth_first_finish_order(graph: dict[str, set[str]]) -> list[str]:
+    finished: list[str] = []
+    visited: set[str] = set()
+    for start in sorted(graph):
+        if start in visited:
+            continue
+        visited.add(start)
+        work = [(start, iter(sorted(graph[start])))]
+        while work:
+            vertex, successors = work[-1]
+            successor = next((unit for unit in successors if unit not in visited), None)
+            if successor is None:
+                work.pop()
+                finished.append(vertex)
+                continue
+            visited.add(successor)
+            work.append((successor, iter(sorted(graph.get(successor, ())))))
+    return finished
+
+
+def _cyclic_unit_sets(graph: dict[str, set[str]]) -> list[set[str]]:
+    """Return the strongly connected components with more than one unit (Kosaraju, linear in the graph size)."""
+    reversed_graph: dict[str, set[str]] = defaultdict(set)
+    for unit, successors in graph.items():
+        for successor in successors:
+            reversed_graph[successor].add(unit)
+    assigned: set[str] = set()
+    cycles: list[set[str]] = []
+    for start in reversed(_depth_first_finish_order(graph)):
+        if start in assigned:
+            continue
+        component = {start}
+        pending = [start]
+        assigned.add(start)
+        while pending:
+            for predecessor in reversed_graph.get(pending.pop(), ()):
+                if predecessor not in assigned:
+                    assigned.add(predecessor)
+                    component.add(predecessor)
+                    pending.append(predecessor)
+        if len(component) > 1:
+            cycles.append(component)
+    return cycles
+
+
+def warn_about_folder_task_group_cycles(
+    nodes: dict[str, DbtNode],
+    tasks_map: dict[str, TaskGroup | BaseOperator],
+) -> None:
+    """
+    Log a warning for every set of folder TaskGroups whose dependencies form a cycle.
+
+    ``RenderConfig.group_nodes_by_folder`` creates one TaskGroup per folder, so models that reference each other
+    across folders in both directions can make the groups cyclic even though the dbt graph is acyclic.
+    """
+    graphs: dict[str | None, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
+    model_edges: dict[str | None, list[tuple[str, str, str, str]]] = defaultdict(list)
+    for node_id, node in nodes.items():
+        for parent_node_id in node.depends_on:
+            if node_id not in tasks_map or parent_node_id not in tasks_map:
+                continue
+            parent_path = _folder_task_group_path(tasks_map[parent_node_id])
+            child_path = _folder_task_group_path(tasks_map[node_id])
+            depth = 0
+            while depth < min(len(parent_path), len(child_path)) and parent_path[depth] == child_path[depth]:
+                depth += 1
+            scope = parent_path[depth - 1] if depth else None
+            parent_unit = (
+                parent_path[depth] if depth < len(parent_path) else _task_or_group_id(tasks_map[parent_node_id])
+            )
+            child_unit = child_path[depth] if depth < len(child_path) else _task_or_group_id(tasks_map[node_id])
+            graphs[scope][parent_unit].add(child_unit)
+            graphs[scope].setdefault(child_unit, set())
+            model_edges[scope].append((parent_unit, child_unit, parent_node_id, node_id))
+
+    for scope, graph in graphs.items():
+        cycles = _cyclic_unit_sets(graph)
+        cycle_of_unit = {unit: index for index, members in enumerate(cycles) for unit in members}
+        edges_by_cycle: dict[int, list[str]] = defaultdict(list)
+        for parent_unit, child_unit, parent_node_id, node_id in model_edges[scope]:
+            cycle_index = cycle_of_unit.get(parent_unit)
+            if cycle_index is not None and cycle_of_unit.get(child_unit) == cycle_index:
+                edges_by_cycle[cycle_index].append(f"{parent_node_id} -> {node_id}")
+        for cycle_index, members in enumerate(cycles):
+            unit_names = sorted(members)
+            edges = sorted(edges_by_cycle[cycle_index])
+            logger.warning(
+                "The folder TaskGroups %s depend on each other in a cycle through these dbt dependencies: %s. "
+                "The dbt graph is acyclic, but Airflow orders TaskGroups as units: Airflow 3.3.1 and 3.3.2 fail to "
+                "render the Grid and Graph views, Airflow 3.4 renders them with a DAG warning, and Airflow 3.5 is "
+                "expected to reject the DAG at parse time. Move these models so the folder task groups no longer "
+                "depend on each other in a cycle, or disable RenderConfig.group_nodes_by_folder. "
+                "See https://github.com/astronomer/astronomer-cosmos/issues/3082.",
+                ", ".join(unit_names),
+                "; ".join(edges),
+            )
 
 
 def create_airflow_task_dependencies(

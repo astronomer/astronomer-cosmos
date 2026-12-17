@@ -45,6 +45,10 @@ This block illustrates a Cosmos-generated dataset for Postgres:
 
     Dataset("postgres://host:5432/database.schema.table")
 
+.. note::
+
+   On Airflow 3 versions before 3.3.2, the Assets tab in the UI may appear empty even though Cosmos tasks emit asset events. Cosmos registers the per-model assets at task runtime through an ``AssetAlias``, and no DAG file declares them. Airflow treats such assets as inactive, and the Assets tab and ``GET /api/v2/assets`` hide inactive assets by default. The asset events, lineage and scheduling on the DAG run are not affected. Airflow 3.3.2 fixes this (`apache/airflow#71555 <https://github.com/apache/airflow/pull/71555>`_). On earlier versions, upgrade Airflow, or list the assets with ``GET /api/v2/assets?only_active=false`` or ``airflow assets list``.
+
 
 For example, let's say you have:
 
@@ -275,6 +279,19 @@ If you want to use the Airflow 3 URI standard while still using Airflow 2, pleas
     export AIRFLOW__COSMOS__USE_DATASET_AIRFLOW3_URI_STANDARD=1
 
 Remember to update any DAGs that are scheduled using this dataset.
+
+Slow task completion on Airflow 3.0 to 3.3.0
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+On Airflow 3, Cosmos emits one asset event per dbt model through the task's ``AssetAlias``. Before Airflow 3.3.1, Airflow loads the alias's whole event history to record each event, while holding the task instance lock (`apache/airflow#66853 <https://github.com/apache/airflow/issues/66853>`_).
+
+As the alias grows, marking tasks as successful gets slower, and it can delay other tasks' heartbeats until they are killed. Tasks that run many models, such as ``DbtBuildLocalOperator`` or mapped tasks that share one alias, are the most affected.
+
+To avoid it:
+
+- Upgrade to Airflow 3.3.1 or later.
+- If nothing consumes these assets, set ``emit_datasets=False`` in ``RenderConfig`` or in the operator, or per node with ``meta.cosmos.operator_kwargs``.
+- Delete old asset events with ``airflow db clean --tables asset_event --clean-before-timestamp <timestamp>``. This only helps until the alias grows again.
 
 Airflow 2.9 and below, or ``enable_dataset_alias`` set to ``False``
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

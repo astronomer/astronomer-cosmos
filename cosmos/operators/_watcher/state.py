@@ -7,6 +7,7 @@ from enum import Enum
 from threading import Lock
 from typing import Any
 
+from cosmos.constants import AIRFLOW_VERSION
 from cosmos.log import get_logger
 
 logger = get_logger(__name__)
@@ -63,6 +64,7 @@ class ProducerTaskState(str, Enum):
     SUCCESS = "success"
     FAILED = "failed"
     SKIPPED = "skipped"
+    UP_FOR_RETRY = "up_for_retry"
     UPSTREAM_FAILED = "upstream_failed"
     REMOVED = "removed"
 
@@ -86,6 +88,15 @@ PRODUCER_FINAL_STATES = frozenset(
         ProducerTaskState.FAILED,
         ProducerTaskState.SUCCESS,
         ProducerTaskState.SKIPPED,
+    }
+)
+
+# Producer task states in which no dbt node status will ever be published, so the consumer runs its node itself.
+PRODUCER_NO_DBT_NODE_STATUS_STATES = frozenset(
+    {
+        ProducerTaskState.SKIPPED,
+        ProducerTaskState.UPSTREAM_FAILED,
+        ProducerTaskState.REMOVED,
     }
 )
 
@@ -142,14 +153,27 @@ def is_producer_task_terminated(state: str | None) -> bool:
     return state in PRODUCER_TERMINAL_STATES
 
 
+def is_producer_task_awaiting_retry(state: str | None) -> bool:
+    """Return True when the producer is waiting on its own retry attempt.
+
+    A producer retry always self-skips (see ``DbtProducerWatcherOperator.execute``),
+    so in this state the producer is alive but will never deliver new node results.
+
+    Always False on Airflow 3.4 and newer, which hides the failed attempt's XComs until the retry.
+    """
+    # A 3.4 pre-release compares lower than 3.4.0 but already keeps XComs per attempt.
+    return state == ProducerTaskState.UP_FOR_RETRY and Version(AIRFLOW_VERSION.base_version) < Version("3.4.0")
+
+
 def is_producer_task_still_running(state: str | None) -> bool:
-    """Return True when the producer task is still running (a known, non-terminal state).
+    """Return True when the producer task is still running and able to publish node results.
 
     Not the plain negation of ``is_producer_task_terminated``: an unknown/unfetchable state
     (``None`` or empty) is treated as *not* running, so a failed node with no known producer
-    state still surfaces rather than polling forever.
+    state still surfaces rather than polling forever. A producer awaiting retry is also
+    inactive: its next attempt self-skips without running dbt.
     """
-    return bool(state) and not is_producer_task_terminated(state)
+    return bool(state) and not is_producer_task_terminated(state) and not is_producer_task_awaiting_retry(state)
 
 
 def get_status_xcom_key(unique_id: str) -> str:
@@ -168,6 +192,44 @@ def get_compiled_sql_xcom_key(unique_id: str) -> str:
 
 
 xcom_set_lock = Lock()
+
+
+def get_unfinished_dbt_events(task_instance: Any) -> dict[str, Any]:
+    unfinished_dbt_events: dict[str, Any] = vars(task_instance).setdefault("_cosmos_unfinished_dbt_events", {})
+    return unfinished_dbt_events
+
+
+def push_unfinished_dbt_events(context: Any) -> None:
+    task_instance = context["ti"]
+    # on_kill runs in a SIGTERM handler, which can interrupt the thread that holds this non-reentrant lock.
+    if not xcom_set_lock.acquire(timeout=1):
+        return
+    try:
+        unfinished_dbt_events = get_unfinished_dbt_events(task_instance)
+        for unique_id, dbt_event in list(unfinished_dbt_events.items()):
+            key = get_dbt_event_xcom_key(unique_id)
+            _add_to_xcom_backup_without_persisting(task_instance, key, dbt_event)
+            try:
+                task_instance.xcom_push(key=key, value=dbt_event)
+            except Exception:
+                logger.warning("Could not push the dbt event of %s", unique_id, exc_info=True)
+            else:
+                unfinished_dbt_events.pop(unique_id, None)
+    finally:
+        xcom_set_lock.release()
+
+
+def _add_to_xcom_backup_without_persisting(task_instance: Any, key: str, value: Any) -> None:
+    backup_buffer: dict[str, Any] | None = getattr(task_instance, "_cosmos_xcom_backup_buffer", None)
+    if backup_buffer is None:
+        return
+    backup_buffer[key] = value
+    from cosmos.operators._watcher.xcom import TASK_STATE_STORE_TI_ATTRIBUTE
+
+    # Failure and retry callbacks cannot write the task store, so _backup_xcom_to_variable saves the open row instead.
+    if getattr(task_instance, TASK_STATE_STORE_TI_ATTRIBUTE, None) is not None:
+        task_instance._cosmos_xcom_backup_open_row[key] = value
+        task_instance._cosmos_xcom_backup_open_row_persisted = False
 
 
 def safe_xcom_push(task_instance: TaskInstance, key: str, value: Any) -> None:

@@ -1,4 +1,5 @@
 import base64
+import functools
 import importlib
 import json
 import logging
@@ -9,7 +10,7 @@ import tempfile
 import zlib
 from datetime import datetime
 from pathlib import Path
-from subprocess import PIPE, Popen
+from subprocess import PIPE, Popen, run
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -75,9 +76,52 @@ else:
     object_storage_path = "airflow.io.path.ObjectStoragePath"
 
 
+@functools.cache
+def _paths_tracked_by_git() -> frozenset[Path] | None:
+    try:
+        result = run(["git", "ls-files", "-z"], cwd=DBT_PROJECTS_ROOT_DIR, capture_output=True, text=True)
+    except FileNotFoundError:
+        return None
+    if result.returncode != 0:
+        return None
+    tracked_files = [DBT_PROJECTS_ROOT_DIR.resolve() / path for path in result.stdout.split("\0") if path]
+    return frozenset(path for tracked_file in tracked_files for path in (tracked_file, *tracked_file.parents))
+
+
 def _ignore_when_copying_dbt_project(directory: str, names: list[str]) -> list[str]:
-    """Names to skip in copytree so the fixture tree is deterministic."""
-    return [name for name in names if name in _DBT_PROJECT_COPY_IGNORED_FILE_AND_DIR_NAMES]
+    """Names to skip in copytree so the fixture tree is deterministic: generated files and anything git does not track."""
+    tracked_paths = _paths_tracked_by_git()
+    return [
+        name
+        for name in names
+        if name in _DBT_PROJECT_COPY_IGNORED_FILE_AND_DIR_NAMES
+        or (tracked_paths is not None and Path(directory).resolve() / name not in tracked_paths)
+    ]
+
+
+@pytest.mark.skipif(_paths_tracked_by_git() is None, reason="Needs a git checkout")
+def test_copying_dbt_project_skips_files_git_does_not_track():
+    project_dir = DBT_PROJECTS_ROOT_DIR / DBT_PROJECT_NAME
+
+    ignored = _ignore_when_copying_dbt_project(str(project_dir), ["dbt_project.yml", "untracked_by_git.sql"])
+
+    assert ignored == ["untracked_by_git.sql"]
+
+
+@pytest.mark.parametrize(
+    "git_run",
+    [MagicMock(side_effect=FileNotFoundError), MagicMock(return_value=MagicMock(returncode=128))],
+    ids=["git_missing", "git_fails"],
+)
+def test_copying_dbt_project_falls_back_to_ignored_names_without_git(git_run):
+    _paths_tracked_by_git.cache_clear()
+    try:
+        with patch(f"{__name__}.run", git_run):
+            ignored = _ignore_when_copying_dbt_project("any_dir", ["target", "untracked_by_git.sql"])
+    finally:
+        _paths_tracked_by_git.cache_clear()
+
+    assert ignored == ["target"]
 
 
 @pytest.fixture
@@ -704,6 +748,59 @@ def test_load_from_dbt_manifest_resolves_package_path(tmp_path):
     assert "dbt_packages" in str(node.file_path)
     assert "some_package" in node.file_path.parts
     assert node.file_path.name == "foo.sql"
+
+
+@pytest.mark.parametrize(
+    "env_vars,expected_packages_dir",
+    [
+        ({"dbt_packages_suffix": "RB"}, "dbt_packages_RB"),
+        ("xcom_arg", "dbt_packages"),
+    ],
+    ids=["dict", "xcom_arg"],
+)
+def test_load_from_dbt_manifest_resolves_package_path_with_env_vars(
+    tmp_path, monkeypatch, env_vars, expected_packages_dir
+):
+    """A packages-install-path that uses env_var() is resolved with ProjectConfig.env_vars when they are a dict."""
+    if env_vars == "xcom_arg":
+        try:
+            from airflow.sdk import XComArg
+            from airflow.sdk.bases.operator import BaseOperator
+        except ImportError:
+            from airflow.models import BaseOperator
+            from airflow.models.xcom_arg import XComArg
+        env_vars = XComArg(BaseOperator(task_id="build_env"))
+    monkeypatch.delenv("dbt_packages_suffix", raising=False)
+    (tmp_path / "dbt_project.yml").write_text(
+        'packages-install-path: \'dbt_packages{{ "_" + env_var("dbt_packages_suffix","") '
+        'if env_var("dbt_packages_suffix","")!="" }}\'\n'
+    )
+    manifest = {
+        "metadata": {"project_name": "my_project"},
+        "nodes": {
+            "model.some_package.foo": {
+                "original_file_path": "models/foo.sql",
+                "package_name": "some_package",
+                "resource_type": "model",
+                "depends_on": {"nodes": []},
+                "tags": [],
+                "config": {},
+            },
+        },
+        "sources": {},
+        "exposures": {},
+    }
+    manifest_file = tmp_path / "manifest.json"
+    manifest_file.write_text(json.dumps(manifest))
+    dbt_graph = DbtGraph(
+        project=ProjectConfig(manifest_path=manifest_file, project_name="my_project", env_vars=env_vars),
+        execution_config=ExecutionConfig(dbt_project_path=tmp_path),
+        render_config=RenderConfig(load_method=LoadMode.DBT_MANIFEST),
+    )
+    dbt_graph.load_from_dbt_manifest()
+
+    node = dbt_graph.nodes["model.some_package.foo"]
+    assert node.file_path == tmp_path / expected_packages_dir / "some_package" / "models" / "foo.sql"
 
 
 @pytest.mark.parametrize("materialization", ["metric_view", "semantic_view"])
@@ -3046,7 +3143,62 @@ def test_dbt_ls_args(render_config, project_config, dbt_vars, expected_dbt_ls_ar
 def test_dbt_ls_cache_key_args_sorts_envvars():
     project_config = ProjectConfig(env_vars={11: "November", 12: "December", 5: "May"})
     graph = DbtGraph(project=project_config)
-    assert graph.dbt_ls_cache_key_args == ['{"5": "May", "11": "November", "12": "December"}']
+    assert graph.dbt_ls_cache_key_args == [
+        *graph.dbt_ls_output_args,
+        '{"5": "May", "11": "November", "12": "December"}',
+    ]
+
+
+DBT_LS_OUTPUT_ARGS_WITH_KEYS = [
+    "--output",
+    "json",
+    "--output-keys",
+    "name",
+    "unique_id",
+    "resource_type",
+    "depends_on",
+    "original_file_path",
+    "tags",
+    "config",
+    "freshness",
+    "fqn",
+]
+DBT_LS_OUTPUT_ARGS_WITHOUT_KEYS = ["--output", "json"]
+
+
+@pytest.mark.parametrize(
+    "pre_dbt_fusion,source_rendering_behavior,expected_output_args",
+    [
+        (True, SourceRenderingBehavior.NONE, DBT_LS_OUTPUT_ARGS_WITHOUT_KEYS),
+        (True, SourceRenderingBehavior.ALL, DBT_LS_OUTPUT_ARGS_WITH_KEYS),
+        (False, SourceRenderingBehavior.NONE, DBT_LS_OUTPUT_ARGS_WITH_KEYS),
+        (False, SourceRenderingBehavior.ALL, DBT_LS_OUTPUT_ARGS_WITH_KEYS),
+    ],
+)
+def test_dbt_ls_cache_key_args_include_dbt_ls_output_args(
+    pre_dbt_fusion, source_rendering_behavior, expected_output_args
+):
+    with patch.object(settings, "pre_dbt_fusion", pre_dbt_fusion):
+        graph = DbtGraph(
+            project=ProjectConfig(), render_config=RenderConfig(source_rendering_behavior=source_rendering_behavior)
+        )
+        assert graph.dbt_ls_output_args == expected_output_args
+        assert graph.dbt_ls_cache_key_args[: len(expected_output_args)] == expected_output_args
+
+
+@pytest.mark.parametrize("pre_dbt_fusion", [True, False])
+@patch("cosmos.dbt.graph.run_command")
+def test_run_dbt_ls_builds_command_from_dbt_ls_output_args(mock_run_command, pre_dbt_fusion):
+    with patch.object(settings, "pre_dbt_fusion", pre_dbt_fusion):
+        graph = DbtGraph(
+            project=ProjectConfig(dbt_project_path="/tmp"),
+            render_config=RenderConfig(source_rendering_behavior=SourceRenderingBehavior.NONE),
+        )
+        graph.local_flags = []
+        graph.run_dbt_ls(dbt_cmd="dbt", project_path=Path("/tmp"), tmp_dir=Path("/tmp"), env_vars={})
+        ls_command = mock_run_command.call_args[0][0]
+        assert ls_command[:2] == ["dbt", "ls"]
+        assert ls_command[2 : 2 + len(graph.dbt_ls_output_args)] == graph.dbt_ls_output_args
 
 
 @patch("cosmos.dbt.graph.run_command")
@@ -3081,7 +3233,7 @@ def test_dbt_ls_cache_key_args_uses_airflow_vars_to_purge_dbt_ls_cache(airflow_v
             source_rendering_behavior=SOURCE_RENDERING_BEHAVIOR,
         ),
     )
-    assert graph.dbt_ls_cache_key_args == [key, value]
+    assert graph.dbt_ls_cache_key_args == [*graph.dbt_ls_output_args, key, value]
 
 
 @pytest.mark.integration
@@ -3100,7 +3252,9 @@ def test_get_dbt_yaml_selectors_cache_key_args_uses_airflow_vars_to_purge_dbt_ca
 
 @patch("cosmos.dbt.graph.datetime")
 @patch("cosmos.dbt.graph.Variable.set")
-def test_save_dbt_ls_cache(mock_variable_set, mock_datetime, tmp_dbt_project_dir):
+def test_save_dbt_ls_cache(mock_variable_set, mock_datetime, tmp_dbt_project_dir, monkeypatch):
+    # The expected args hash below assumes the default pre_dbt_fusion, whatever AIRFLOW__COSMOS__PRE_DBT_FUSION says.
+    monkeypatch.setattr(settings, "pre_dbt_fusion", False)
     mock_datetime.datetime.now.return_value = datetime(2022, 1, 1, 12, 0, 0)
     graph = DbtGraph(cache_identifier="something", project=ProjectConfig(dbt_project_path=tmp_dbt_project_dir))
     dbt_ls_output = "some output"
@@ -3110,7 +3264,7 @@ def test_save_dbt_ls_cache(mock_variable_set, mock_datetime, tmp_dbt_project_dir
     assert mock_variable_set.call_args[0][1]["last_modified"] == "2022-01-01T12:00:00"
     version = mock_variable_set.call_args[0][1].get("version")
     hash_dir, hash_args = version.split(",")
-    assert hash_args == "d41d8cd98f00b204e9800998ecf8427e"
+    assert hash_args == "88f09ee63edd34344108412d0f05f7d3"
     if sys.platform == "darwin":
         # macOS has historically produced a different directory hash than Linux; the hash below is the
         # Linux value, which recent macOS versions also produce. Adjust if a macOS release diverges again.
@@ -3820,3 +3974,33 @@ def test_add_downstream_nodes():
     target_node = "model.jaffle_shop.stg_payments"
     downstream_nodes = ["model.jaffle_shop.customers", "model.jaffle_shop.orders"]
     assert dbt_graph.nodes.get(target_node).downstream == downstream_nodes
+
+
+@pytest.mark.parametrize("copy_dbt_packages", [True, False])
+def test_copy_or_create_symbolic_links_resolves_packages_path_with_env_vars(copy_dbt_packages, tmp_path, monkeypatch):
+    """The packages folder named by ``ProjectConfig.env_vars`` must not be symlinked, or ``dbt deps`` cannot replace it."""
+    monkeypatch.delenv("dbt_packages_suffix", raising=False)
+    project_path = tmp_path / "project"
+    (project_path / "dbt_packages_RB" / "some_package").mkdir(parents=True)
+    (project_path / "models").mkdir()
+    (project_path / "package-lock.yml").write_text("packages: []")
+    (project_path / "dbt_project.yml").write_text(
+        'packages-install-path: \'dbt_packages{{ "_" + env_var("dbt_packages_suffix","") '
+        'if env_var("dbt_packages_suffix","")!="" }}\'\n'
+    )
+    dbt_graph = DbtGraph(
+        project=ProjectConfig(
+            dbt_project_path=project_path,
+            env_vars={"dbt_packages_suffix": "RB"},
+            copy_dbt_packages=copy_dbt_packages,
+        ),
+        render_config=RenderConfig(),
+    )
+    tmp_dir = tmp_path / "tmp"
+    tmp_dir.mkdir()
+
+    dbt_graph._copy_or_create_symbolic_links(project_path, tmp_dir)
+
+    assert not (tmp_dir / "dbt_packages_RB").is_symlink()
+    assert (tmp_dir / "dbt_packages_RB").is_dir() is copy_dbt_packages
+    assert (tmp_dir / "models").is_symlink()

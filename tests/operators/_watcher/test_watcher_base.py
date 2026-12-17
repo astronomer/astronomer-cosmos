@@ -1,10 +1,32 @@
+import json
 from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 from airflow.exceptions import AirflowException, AirflowSkipException
 
-from cosmos.operators._watcher.base import BaseConsumerSensor, _process_dbt_log_event
+from cosmos.operators._watcher.base import (
+    BaseConsumerSensor,
+    _process_dbt_log_event,
+    store_dbt_resource_status_from_log,
+)
+from cosmos.operators._watcher.state import get_unfinished_dbt_events, push_unfinished_dbt_events
+from cosmos.operators._watcher.triggerer import WatcherEventReason
 from cosmos.operators.local import DbtRunLocalOperator
+
+
+def make_consumer_sensor():
+    class SubclassBaseConsumerSensor(BaseConsumerSensor, DbtRunLocalOperator):
+        something_to_be_implemented = True
+
+    extra_context = {"dbt_node_config": {"unique_id": "model.jaffle_shop.stg_orders"}}
+    sensor = SubclassBaseConsumerSensor(
+        task_id="test_sensor",
+        producer_task_id="dbt_run_local",
+        profile_config=None,
+        project_dir="/tmp/sample_project",
+        extra_context=extra_context,
+    )
+    return sensor
 
 
 class TestBaseConsumerSensor:
@@ -220,21 +242,12 @@ class TestBaseConsumerSensor:
             mock_log.assert_called_once()
 
 
+@pytest.mark.usefixtures("producer_xcoms_readable_while_awaiting_retry")
 class TestHandleNoDbtNodeStatus:
     """Tests for BaseConsumerSensor._handle_no_dbt_node_status."""
 
     def _make_sensor(self):
-        class SubclassBaseConsumerSensor(BaseConsumerSensor, DbtRunLocalOperator):
-            something_to_be_implemented = True
-
-        extra_context = {"dbt_node_config": {"unique_id": "model.jaffle_shop.stg_orders"}}
-        sensor = SubclassBaseConsumerSensor(
-            task_id="test_sensor",
-            producer_task_id="dbt_run_local",
-            profile_config=None,
-            project_dir="/tmp/sample_project",
-            extra_context=extra_context,
-        )
+        sensor = make_consumer_sensor()
         sensor._get_producer_task_status = MagicMock(return_value=None)
         return sensor
 
@@ -256,15 +269,42 @@ class TestHandleNoDbtNodeStatus:
         with pytest.raises(AirflowException, match="dbt build command failed"):
             sensor._handle_no_dbt_node_status("failed", try_number=1, context=MagicMock())
 
+    @pytest.mark.parametrize("producer_state", ["skipped", "upstream_failed", "removed"])
     @patch("cosmos.operators._watcher.base.BaseConsumerSensor._fallback_to_non_watcher_run", return_value=True)
-    def test_producer_skipped_falls_back(self, mock_fallback):
+    def test_producer_not_run_falls_back(self, mock_fallback, producer_state):
         sensor = self._make_sensor()
         context = MagicMock()
 
-        result = sensor._handle_no_dbt_node_status("skipped", try_number=1, context=context)
+        result = sensor._handle_no_dbt_node_status(producer_state, try_number=1, context=context)
 
         assert result is True
         mock_fallback.assert_called_once_with(1, context)
+
+    @patch("cosmos.operators._watcher.base.BaseConsumerSensor._fallback_to_non_watcher_run", return_value=True)
+    @patch("cosmos.operators._watcher.base.get_xcom_val")
+    def test_producer_ended_logs_last_dbt_event_and_pointer(self, mock_get_xcom_val, mock_fallback, caplog):
+        mock_get_xcom_val.return_value = {
+            "status": "started",
+            "start_time": "2026-11-16T10:00:00",
+            "finish_time": None,
+            "msg": "",
+        }
+        sensor = self._make_sensor()
+        sensor.poke_retry_number = 0
+
+        with caplog.at_level("INFO"):
+            sensor._handle_no_dbt_node_status("failed", try_number=1, context=MagicMock())
+
+        assert "[STARTED] Start: 10:00:00, Finish: N/A" in caplog.text
+        assert "Search the log of task 'dbt_run_local' for 'model.jaffle_shop.stg_orders'" in caplog.text
+
+    @patch("cosmos.operators._watcher.base.get_xcom_val")
+    def test_producer_running_does_not_log_dbt_event(self, mock_get_xcom_val):
+        sensor = self._make_sensor()
+
+        sensor._handle_no_dbt_node_status("running", try_number=1, context=MagicMock())
+
+        mock_get_xcom_val.assert_not_called()
 
     def test_no_status_increments_poke_retry(self):
         sensor = self._make_sensor()
@@ -274,6 +314,161 @@ class TestHandleNoDbtNodeStatus:
 
         assert result is False
         assert sensor.poke_retry_number == 1
+
+    @patch("cosmos.operators._watcher.base.BaseConsumerSensor._fallback_to_non_watcher_run", return_value=True)
+    def test_producer_up_for_retry_keeps_waiting(self, mock_fallback):
+        """The producer's retry_delay stays a pause before a node without a status is built."""
+        sensor = self._make_sensor()
+        sensor.poke_retry_number = 0
+
+        result = sensor._handle_no_dbt_node_status("up_for_retry", try_number=1, context=MagicMock())
+
+        assert result is False
+        mock_fallback.assert_not_called()
+        assert sensor.poke_retry_number == 1
+
+
+@pytest.mark.usefixtures("producer_xcoms_readable_while_awaiting_retry")
+class TestHandleRetry:
+    """Tests for BaseConsumerSensor._handle_retry (#3001)."""
+
+    @patch("cosmos.operators._watcher.base.BaseConsumerSensor._fallback_to_non_watcher_run", return_value=True)
+    @pytest.mark.parametrize("node_status", [None, "failed", "skipped"])
+    def test_producer_up_for_retry_falls_back(self, mock_fallback, node_status):
+        """A producer waiting on its own retry will self-skip on that retry,
+        so the sensor must fall back immediately instead of burning its own
+        retries re-poking the producer's stale XCom."""
+        sensor = make_consumer_sensor()
+        context = MagicMock()
+
+        with patch.object(sensor, "_get_node_status", return_value=node_status):
+            result = sensor._handle_retry(try_number=2, producer_task_state="up_for_retry", context=context)
+
+        assert result is True
+        mock_fallback.assert_called_once_with(2, context)
+
+    @patch("cosmos.operators._watcher.base.BaseConsumerSensor._fallback_to_non_watcher_run", return_value=True)
+    @pytest.mark.parametrize("state", ["success", "failed", "skipped", "upstream_failed", "removed"])
+    def test_terminated_producer_falls_back(self, mock_fallback, state):
+        sensor = make_consumer_sensor()
+        context = MagicMock()
+
+        result = sensor._handle_retry(try_number=2, producer_task_state=state, context=context)
+
+        assert result is True
+        mock_fallback.assert_called_once_with(2, context)
+
+    @patch("cosmos.operators._watcher.base.BaseConsumerSensor._fallback_to_non_watcher_run", return_value=True)
+    @pytest.mark.parametrize("state", ["running", "queued", "scheduled", "deferred", "up_for_reschedule", None])
+    def test_active_producer_keeps_polling(self, mock_fallback, state):
+        sensor = make_consumer_sensor()
+        context = MagicMock()
+
+        result = sensor._handle_retry(try_number=2, producer_task_state=state, context=context)
+
+        assert result is None
+        mock_fallback.assert_not_called()
+
+
+@pytest.mark.usefixtures("producer_xcoms_readable_while_awaiting_retry")
+class TestPokeWithProducerUpForRetry:
+    """Full poke() flow for #3001: while the producer waits on a retry that self-skips,
+    the consumer raises for a failed node before falling back on its own retry."""
+
+    def test_retry_poke_falls_back_instead_of_raising_the_stale_failure(self):
+        sensor = make_consumer_sensor()
+        mock_ti = Mock()
+        mock_ti.try_number = 2
+        context = {"ti": mock_ti, "run_id": "run_123"}
+
+        with (
+            patch.object(sensor, "_get_producer_task_status", return_value="up_for_retry"),
+            patch.object(sensor, "_fallback_to_non_watcher_run", return_value=True) as mock_fallback,
+            patch.object(sensor, "_get_node_status", return_value="failed"),
+            patch.object(sensor, "_log_startup_events"),
+        ):
+            assert sensor.poke(context) is True
+
+        mock_fallback.assert_called_once_with(2, context)
+
+    @pytest.mark.parametrize("retries", [0, 1])
+    @pytest.mark.parametrize("retry_queue", [None, "dbt_retry"])
+    def test_failed_status_raises_before_consumer_retry(self, retries, retry_queue):
+        """Do not run a failed model on try 1, even while the producer awaits its retry."""
+        sensor = make_consumer_sensor()
+        sensor.retries = retries
+        sensor.queue = "dbt_consumer"
+        mock_ti = Mock()
+        mock_ti.try_number = 1
+        context = {"ti": mock_ti, "run_id": "run_123"}
+
+        with (
+            patch("cosmos.settings.watcher_dbt_retry_queue", retry_queue),
+            patch("cosmos.operators._watcher.base.get_xcom_val", return_value=None),
+            patch.object(sensor, "_get_producer_task_status", return_value="up_for_retry"),
+            patch.object(sensor, "_get_node_status", return_value="failed"),
+            patch.object(sensor, "_cache_compiled_sql"),
+            patch.object(sensor, "_fallback_to_non_watcher_run", return_value=True) as mock_fallback,
+            patch.object(sensor, "_log_startup_events"),
+        ):
+            with pytest.raises(AirflowException, match="finished with status 'failed'"):
+                sensor.poke(context)
+            mock_fallback.assert_not_called()
+            if retries:
+                mock_ti.try_number = 2
+                assert sensor.poke(context) is True
+                mock_fallback.assert_called_once_with(2, context)
+
+    @pytest.mark.parametrize("try_number", [1, 2])
+    def test_successful_node_still_resolves_while_producer_up_for_retry(self, try_number):
+        """A node that succeeded before the producer failed keeps its result even
+        while the producer sits up_for_retry."""
+        sensor = make_consumer_sensor()
+        mock_ti = Mock()
+        mock_ti.try_number = try_number
+        context = {"ti": mock_ti, "run_id": "run_123"}
+
+        with (
+            patch.object(sensor, "_get_producer_task_status", return_value="up_for_retry"),
+            patch.object(sensor, "_get_node_status", return_value="success"),
+            patch.object(sensor, "_cache_compiled_sql"),
+            patch.object(sensor, "_fallback_to_non_watcher_run") as mock_fallback,
+            patch.object(sensor, "_log_startup_events"),
+            patch("cosmos.operators._watcher.base.get_xcom_val", return_value=None),
+        ):
+            assert sensor.poke(context) is True
+
+        mock_fallback.assert_not_called()
+
+
+@pytest.mark.usefixtures("producer_xcoms_readable_while_awaiting_retry")
+class TestExecuteCompleteProducerUpForRetry:
+    """execute_complete while the producer waits on a retry that self-skips (#3001)."""
+
+    @pytest.mark.parametrize("retries", [0, 1])
+    @pytest.mark.parametrize("retry_queue", [None, "dbt_retry"])
+    def test_failed_node_event_raises_before_consumer_retry(self, retries, retry_queue):
+        sensor = make_consumer_sensor()
+        sensor.retries = retries
+        sensor.queue = "dbt_consumer"
+        mock_ti = Mock()
+        mock_ti.try_number = 1
+        context = {"ti": mock_ti, "run_id": "run_123"}
+        event = {"status": "failed", "reason": WatcherEventReason.NODE_FAILED}
+
+        with (
+            patch("cosmos.settings.watcher_dbt_retry_queue", retry_queue),
+            patch("cosmos.operators._watcher.base.get_xcom_val", return_value=None),
+            patch.object(sensor, "_get_producer_task_status", return_value="up_for_retry"),
+            patch.object(sensor, "_fallback_to_non_watcher_run", return_value=True) as mock_fallback,
+        ):
+            with pytest.raises(AirflowException, match="failed. Review the producer task"):
+                sensor.execute_complete(context, event)
+            mock_fallback.assert_not_called()
+            if retries:
+                mock_ti.try_number = 2
+                assert sensor.poke(context) is True
+                mock_fallback.assert_called_once_with(2, context)
 
 
 class TestBaseConsumerSensorEmitDatasets:
@@ -376,3 +571,59 @@ class TestBaseConsumerSensorEmitDatasets:
         with pytest.raises(AirflowException):
             sensor.execute_complete({"ti": MagicMock()}, {"status": "failed", "outlet_uris": ["x"]})
         mock_emit.assert_not_called()
+
+
+def test_store_dbt_resource_status_from_log_buffers_started_node_until_it_finishes():
+    task_instance = MagicMock()
+    extra_kwargs = {"context": {"ti": task_instance}}
+    node_info = {
+        "unique_id": "model.pkg.my_model",
+        "node_status": "started",
+        "node_started_at": "2026-11-16T10:00:00",
+        "resource_type": "model",
+    }
+    start_line = json.dumps({"data": {"node_info": node_info}, "info": {"name": "LogStartLine", "msg": "1 of 1 START"}})
+    finish_line = json.dumps(
+        {
+            "data": {"node_info": {**node_info, "node_status": "success"}},
+            "info": {"name": "LogModelResult", "msg": "1 of 1 OK"},
+        }
+    )
+
+    store_dbt_resource_status_from_log(start_line, extra_kwargs, should_generate_model_uris=False)
+
+    assert get_unfinished_dbt_events(task_instance) == {
+        "model.pkg.my_model": {
+            "status": "started",
+            "start_time": "10:00:00",
+            "finish_time": None,
+            "msg": "1 of 1 START",
+        }
+    }
+
+    store_dbt_resource_status_from_log(finish_line, extra_kwargs, should_generate_model_uris=False)
+
+    assert get_unfinished_dbt_events(task_instance) == {}
+
+
+def _dbt_node_log(event_name: str, node_status: str) -> dict:
+    node_info = {
+        "unique_id": "model.pkg.my_model",
+        "node_status": node_status,
+        "node_started_at": "2026-11-16T10:00:00",
+    }
+    return {"data": {"node_info": node_info}, "info": {"name": event_name, "msg": event_name}}
+
+
+def test_push_unfinished_dbt_events_keeps_a_later_pushed_dbt_event():
+    xcoms = {}
+    task_instance = MagicMock()
+    task_instance.xcom_push.side_effect = lambda key, value: xcoms.__setitem__(key, value)
+    _process_dbt_log_event(task_instance, _dbt_node_log("NodeStart", "started"))
+    _process_dbt_log_event(task_instance, _dbt_node_log("LogStartLine", "started"))
+    _process_dbt_log_event(task_instance, _dbt_node_log("NodeCompiling", "compiling"))
+    _process_dbt_log_event(task_instance, _dbt_node_log("NodeExecuting", "executing"))
+
+    push_unfinished_dbt_events({"ti": task_instance})
+
+    assert xcoms["model__pkg__my_model_dbt_event"]["status"] == "executing"

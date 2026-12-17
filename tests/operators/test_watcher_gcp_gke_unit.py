@@ -1,5 +1,5 @@
 import os
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -543,6 +543,12 @@ _DBT_FAILED_MODEL_LINE = (
     '"data": {"node_info": {"unique_id": "model.pkg.orders", "node_status": "error", "resource_type": "model"}}}'
 )
 
+_DBT_PASSED_MODEL_LINE = (
+    '{"info": {"level": "info", "msg": "1 of 2 OK created sql table model customers", '
+    '"name": "LogModelResult", "ts": "2026-11-18T16:00:00.000000Z"}, '
+    '"data": {"node_info": {"unique_id": "model.pkg.customers", "node_status": "success", "resource_type": "model"}}}'
+)
+
 
 @pytest.fixture
 def variable_store():
@@ -556,7 +562,7 @@ def variable_store():
         yield store
 
 
-def _run_deferrable_trigger_reentry(log_lines, status="failed", configure=None, event_extra=None):
+def _run_deferrable_trigger_reentry(log_lines, status="failed", configure=None, event_extra=None, return_client=False):
     """Drive ``trigger_reentry`` on a fresh deferrable GKE producer (``execute()`` never ran), with the pod log stubbed."""
     op = DbtProducerWatcherGcpGkeOperator(
         project_dir=".",
@@ -591,6 +597,8 @@ def _run_deferrable_trigger_reentry(log_lines, status="failed", configure=None, 
             op.trigger_reentry(context, event)
         except AirflowException:
             pass
+    if return_client:
+        return ti, client
     return ti
 
 
@@ -611,10 +619,11 @@ def test_deferrable_producer_replays_dbt_errors_at_error_level(caplog, variable_
 
 def test_deferrable_producer_publishes_status_after_fresh_reentry(variable_store):
     """Per-model status XCom must be published from the replayed log, using the context passed to re-entry."""
-    ti = _run_deferrable_trigger_reentry([_DBT_FAILED_MODEL_LINE])
+    ti = _run_deferrable_trigger_reentry([_DBT_PASSED_MODEL_LINE, _DBT_FAILED_MODEL_LINE])
 
-    pushed_keys = [call.kwargs.get("key") for call in ti.xcom_push.call_args_list]
-    assert "model__pkg__orders_status" in pushed_keys
+    pushed = {call.kwargs["key"]: call.kwargs["value"] for call in ti.xcom_push.call_args_list}
+    assert pushed["model__pkg__customers_status"]["status"] == "success"
+    assert pushed["model__pkg__orders_status"]["status"] == "error"
 
 
 @patch("cosmos.dataset.compute_model_outlet_uris", return_value={"model.pkg.orders": ["postgres://h:5432/db.s.orders"]})
@@ -631,12 +640,19 @@ def test_deferrable_reentry_restores_model_outlet_uris(mock_namespace, mock_comp
 
 
 @patch("cosmos.settings.enable_watcher_reliable_retry", True)
-@patch("cosmos.operators._k8s_common._delete_xcom_backup")
-def test_deferrable_producer_deletes_xcom_backup_on_successful_reentry(mock_delete, variable_store):
-    ti = _run_deferrable_trigger_reentry([_DBT_FAILED_MODEL_LINE], status="success")
+def test_deferrable_producer_deletes_xcom_backup_on_successful_reentry(variable_store):
+    """The backup Variable is written while the log is replayed and deleted once the resumed producer succeeds."""
+    written = []
 
-    mock_delete.assert_called_once()
-    assert isinstance(ti._cosmos_xcom_backup_var_key, str)
+    def record_and_store(key, value):
+        written.append(key)
+        variable_store[key] = value
+
+    with patch("cosmos.operators._watcher.xcom.set_variable", side_effect=record_and_store):
+        ti = _run_deferrable_trigger_reentry([_DBT_PASSED_MODEL_LINE], status="success")
+
+    assert ti._cosmos_xcom_backup_var_key in written
+    assert ti._cosmos_xcom_backup_var_key not in variable_store
 
 
 @patch("cosmos.settings.enable_watcher_reliable_retry", True)
@@ -649,29 +665,30 @@ def test_deferrable_producer_keeps_xcom_backup_on_failed_reentry(mock_delete, va
 
 
 def test_deferrable_producer_ignores_provider_since_time(variable_store):
-    """The provider's ``since_time`` is ignored: the fresh instance must replay the whole log."""
-    op_holder = []
+    """The event's ``last_log_time`` must not limit the read: the fresh instance replays the whole log.
 
-    def configure(op):
-        op_holder.append(op)
+    The provider's own ``_write_logs`` turns ``last_log_time`` into ``since_seconds``.
+    """
+    ti, client = _run_deferrable_trigger_reentry(
+        [_DBT_FAILED_MODEL_LINE],
+        event_extra={"last_log_time": datetime(2026, 11, 18, 16, 0, 0, tzinfo=timezone.utc)},
+        return_client=True,
+    )
 
-    with patch("cosmos.operators._k8s_common.replay_pod_logs_through_callbacks") as mock_replay:
-        _run_deferrable_trigger_reentry(
-            [_DBT_FAILED_MODEL_LINE],
-            configure=configure,
-            event_extra={"last_log_time": datetime(2026, 11, 18, 16, 0, 0)},
-        )
-
-    mock_replay.assert_called_once()
-    assert mock_replay.call_args.args[0] is op_holder[0]
-    assert "since_time" not in mock_replay.call_args.kwargs
+    client.read_namespaced_pod_log.assert_called_once()
+    read_kwargs = client.read_namespaced_pod_log.call_args.kwargs
+    assert read_kwargs.get("since_seconds") is None
+    assert read_kwargs.get("since_time") is None
+    pushed_keys = [call.kwargs.get("key") for call in ti.xcom_push.call_args_list]
+    assert "model__pkg__orders_status" in pushed_keys
 
 
-def test_deferrable_reentry_resolves_gke_hook_and_client_from_cluster_info(variable_store, monkeypatch):
-    """Only ``cluster_info`` is stubbed: the real ``GKEKubernetesHook`` and Kubernetes client are built from it.
+def test_deferrable_reentry_builds_gke_hook_and_client_from_cluster_info(variable_store, monkeypatch):
+    """On re-entry the fresh producer builds the real ``GKEKubernetesHook`` and Kubernetes client from ``cluster_info``.
 
-    On re-entry the producer is a fresh instance, so ``hook`` and ``client`` are resolved again from the cluster
-    endpoint and CA certificate. The Kubernetes API calls are stubbed at ``CoreV1Api``, below the hook and client.
+    ``cluster_info`` (normally fetched through ``gcp_conn_id``) and the GCP credentials are stubbed, and the Kubernetes
+    API calls are stubbed at ``CoreV1Api``, below the hook and the client. It proves the fresh-instance wiring,
+    not token acquisition through ``gcp_conn_id`` or a real API call.
     """
     from google.oauth2.credentials import Credentials
     from kubernetes.client import CoreV1Api
@@ -712,10 +729,10 @@ def test_deferrable_reentry_resolves_gke_hook_and_client_from_cluster_info(varia
         with pytest.raises(AirflowException):
             op.trigger_reentry(context, event)
 
-        assert op.hook._cluster_url == "https://10.0.0.1"
         configuration = op.client.api_client.configuration
         assert configuration.host == "https://10.0.0.1"
-        assert configuration.api_key["BearerToken"] == "gke-token"
+        # The api_key name depends on the google provider version ("authorization", plus "BearerToken" in newer ones).
+        assert "gke-token" in configuration.api_key.values()
 
     read_log.assert_called_once()
     pushed_keys = [call.kwargs.get("key") for call in ti.xcom_push.call_args_list]

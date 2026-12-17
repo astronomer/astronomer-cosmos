@@ -2466,6 +2466,17 @@ class TestDbtConsumerWatcherSensor:
             )
         sensor._fallback_to_non_watcher_run.assert_not_called()
 
+    @pytest.mark.parametrize("producer_state", ["failed", "up_for_retry"])
+    def test_execute_complete_runs_dbt_on_a_retry_when_the_event_has_no_producer_state(self, producer_state):
+        sensor = self.make_sensor(retries=1)
+        sensor._get_producer_task_status.return_value = producer_state
+        sensor._fallback_to_non_watcher_run = MagicMock(return_value=True)
+        context = self.make_context(self.make_xcom_ti(self.REAL_FAILURE_XCOMS, try_number=2))
+
+        sensor.execute_complete(context=context, event={"status": "failed", "reason": WatcherEventReason.NODE_FAILED})
+
+        sensor._fallback_to_non_watcher_run.assert_called_once_with(2, context)
+
     @pytest.mark.parametrize(
         "retries, event",
         [

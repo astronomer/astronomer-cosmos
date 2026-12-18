@@ -59,7 +59,12 @@ from cosmos.constants import (
     FILE_SCHEME_AIRFLOW_DEFAULT_CONN_ID_MAP,
     InvocationMode,
 )
-from cosmos.dataset import get_dataset_alias_name, make_dataset_uri_builder
+from cosmos.dataset import (
+    construct_dataset_uri,
+    get_asset_event_extras_from_run_results,
+    get_dataset_alias_name,
+    make_dataset_uri_builder,
+)
 from cosmos.dbt.project import (
     copy_dbt_packages,
     copy_manifest_file_if_exists,
@@ -223,6 +228,9 @@ class AbstractDbtLocalBase(AbstractDbtBase):
     # overwritten, so reject them at instantiation instead.
     _OUTPUT_ONLY_TEMPLATE_FIELDS: tuple[str, ...] = ("compiled_sql", "freshness")
     _process_log_line_callable: Callable[[str, Any], None] | None = None
+    # The project directory of the dbt run whose assets are being emitted. ``register_dataset`` reads the asset event
+    # metadata from it, so ``register_dataset`` and ``_handle_datasets`` keep their signatures for subclasses.
+    _dbt_run_project_dir: Path | None = None
 
     @classmethod
     def _reject_output_only_template_fields(cls, kwargs: dict[str, Any]) -> None:
@@ -649,6 +657,8 @@ class AbstractDbtLocalBase(AbstractDbtBase):
         self.log.info("Inlets: %s", inlets)
         self.log.info("Outlets: %s", outlets)
         self.register_dataset(inlets, outlets, context)
+        # A watcher consumer that builds its node itself emits from here first; it must not add these assets again.
+        self._emitted_outlet_uris = {outlet.uri for outlet in outlets}
 
         if settings.enable_uri_xcom and (uris := [outlet.uri for outlet in outlets]):
             context["ti"].xcom_push(key="uri", value=uris)
@@ -867,7 +877,11 @@ class AbstractDbtLocalBase(AbstractDbtBase):
                     context["task_instance"].openlineage_events_completes = self.openlineage_events_completes  # type: ignore[attr-defined]
 
                 if resolve_templated_bool(self.emit_datasets):
-                    self._handle_datasets(context)
+                    self._dbt_run_project_dir = tmp_dir_path
+                    try:
+                        self._handle_datasets(context)
+                    finally:
+                        self._dbt_run_project_dir = None
 
                 if self.partial_parse:
                     self._update_partial_parse_cache(tmp_dir_path)
@@ -1079,6 +1093,37 @@ class AbstractDbtLocalBase(AbstractDbtBase):
 
         return assets
 
+    def _get_outlet_extras(self, project_dir: Path) -> dict[str, dict[str, Any]]:
+        """Asset event ``extra`` of the outlets of this run, by URI, from the dbt ``run_results.json``.
+
+        Like the OpenLineage parsing, this must never fail the task: on any error the assets are emitted without it.
+        """
+        try:
+            node_config = self.extra_context.get("dbt_node_config") or {}
+            materialization = (node_config.get("config") or {}).get("materialized")
+            materializations = {node_config["unique_id"]: materialization} if materialization else None
+            extras_by_relation = get_asset_event_extras_from_run_results(
+                project_dir / "target" / "run_results.json", materializations
+            )
+            outlet_extras = {}
+            for completed in self.openlineage_events_completes:
+                for output in completed.outputs:
+                    extra = extras_by_relation.get(output.name.lower())
+                    if not extra:
+                        self.log.debug(
+                            "No successful dbt run result for %s; its asset event has no metadata.", output.name
+                        )
+                        continue
+                    # Key by the URI Airflow keeps, e.g. ``duckdb:///`` becomes ``duckdb:/``.
+                    uri = Asset(construct_dataset_uri(output.namespace, output.name, warn_uri_migration=False)).uri
+                    outlet_extras[uri] = extra
+        except Exception:
+            self.log.warning(
+                "Unable to read dbt metadata for the asset events; emitting them without it.", exc_info=True
+            )
+            return {}
+        return outlet_extras
+
     def register_dataset(self, new_inlets: list[Asset], new_outlets: list[Asset], context: Context) -> None:
         """
         Register a list of datasets as outlets of the current task, when possible.
@@ -1089,7 +1134,11 @@ class AbstractDbtLocalBase(AbstractDbtBase):
         """
         from cosmos.dataset import register_dataset_on_task
 
-        register_dataset_on_task(self, list(new_inlets), list(new_outlets), context)
+        project_dir = self._dbt_run_project_dir
+        outlet_extras = (
+            self._get_outlet_extras(project_dir) if project_dir and AIRFLOW_VERSION.major >= 3 and new_outlets else None
+        )
+        register_dataset_on_task(self, list(new_inlets), list(new_outlets), context, outlet_extras)
 
     def get_openlineage_facets_on_complete(self, task_instance: TaskInstance) -> OperatorLineage:
         """

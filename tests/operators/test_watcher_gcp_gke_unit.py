@@ -1,5 +1,5 @@
 import os
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -533,3 +533,310 @@ def test_producer_on_kill_pushes_unfinished_dbt_events_when_parent_on_kill_raise
         op.on_kill()
 
     ti.xcom_push.assert_called_once_with(key="model__pkg__my_model_dbt_event", value={"status": "started"})
+
+
+# --- Deferrable producer re-entry (#3254): mirrors the WATCHER_KUBERNETES re-entry tests from #3233 ---
+
+_DBT_FAILED_MODEL_LINE = (
+    '{"info": {"level": "error", "msg": "Database Error in model orders (models/orders.sql)", '
+    '"name": "LogModelResult", "ts": "2026-11-18T16:00:00.000000Z"}, '
+    '"data": {"node_info": {"unique_id": "model.pkg.orders", "node_status": "error", "resource_type": "model"}}}'
+)
+
+_DBT_PASSED_MODEL_LINE = (
+    '{"info": {"level": "info", "msg": "1 of 2 OK created sql table model customers", '
+    '"name": "LogModelResult", "ts": "2026-11-18T16:00:00.000000Z"}, '
+    '"data": {"node_info": {"unique_id": "model.pkg.customers", "node_status": "success", "resource_type": "model"}}}'
+)
+
+
+@pytest.fixture
+def variable_store():
+    """In-memory stand-in for the Airflow Variables the XCom backup persists to (the unit-test DB has none)."""
+    store: dict = {}
+    with (
+        patch("cosmos.operators._watcher.xcom.set_variable", side_effect=store.__setitem__),
+        patch("cosmos.operators._watcher.xcom.get_variable", side_effect=lambda k, default=None: store.get(k, default)),
+        patch("cosmos.operators._watcher.xcom.delete_variable", side_effect=lambda k: store.pop(k)),
+    ):
+        yield store
+
+
+def _run_deferrable_trigger_reentry(
+    log_lines,
+    status="failed",
+    configure=None,
+    event_extra=None,
+    return_client=False,
+    log_read_error=None,
+    return_outcome=False,
+):
+    """Drive ``trigger_reentry`` on a fresh deferrable GKE producer (``execute()`` never ran), with the pod log stubbed.
+
+    The ``AirflowException`` a failed/error/timeout event raises is captured rather than propagated, so
+    callers that only care about side effects stay terse; pass ``return_outcome=True`` to assert on it
+    (and on the pod callbacks / cleanup) explicitly.
+    """
+    op = DbtProducerWatcherGcpGkeOperator(
+        project_dir=".",
+        profile_config=None,
+        image="dbt-image:latest",
+        deferrable=True,
+        get_logs=True,
+        **GKE_KWARGS,
+    )
+    pod_callback = MagicMock()
+    op.callbacks = [*op.callbacks, pod_callback]
+    if configure:
+        configure(op)
+    ti = MagicMock()
+    ti.xcom_pull.return_value = None
+    ti.dag_id = "dbt_dag"
+    ti.task.task_group.group_id = None
+    context = {"ti": ti, "run_id": "manual__1"}
+
+    pod = MagicMock()
+    pod.metadata.name = "dbt-pod"
+    pod.metadata.namespace = "default"
+    raw_logs = [(line + "\n").encode() for line in log_lines]
+
+    exception = None
+    with (
+        patch.object(DbtProducerWatcherGcpGkeOperator, "hook", MagicMock(get_pod=MagicMock(return_value=pod))),
+        patch.object(DbtProducerWatcherGcpGkeOperator, "client", MagicMock()) as client,
+        patch.object(DbtProducerWatcherGcpGkeOperator, "_clean") as clean,
+    ):
+        if log_read_error is not None:
+            client.read_namespaced_pod_log.side_effect = log_read_error
+        else:
+            client.read_namespaced_pod_log.return_value = raw_logs
+        event = {"status": status, "name": "dbt-pod", "namespace": "default", "message": "Container state failed"}
+        event.update(event_extra or {})
+        try:
+            op.trigger_reentry(context, event)
+        except AirflowException as e:
+            exception = e
+    if return_outcome:
+        return {"ti": ti, "exception": exception, "clean": clean, "pod_callback": pod_callback, "client": client}
+    if return_client:
+        return ti, client
+    return ti
+
+
+def test_deferrable_producer_replays_dbt_errors_at_error_level(caplog, variable_store):
+    """dbt ``error`` events must keep their severity when the GKE producer replays the pod log after deferral."""
+    import logging
+
+    with caplog.at_level(logging.DEBUG):
+        _run_deferrable_trigger_reentry([_DBT_FAILED_MODEL_LINE])
+
+    # Ignore DEBUG records: Cosmos echoes the raw parsed line at DEBUG, which is not user-facing.
+    dbt_records = [
+        r for r in caplog.records if "Database Error in model orders" in r.getMessage() and r.levelno > logging.DEBUG
+    ]
+    assert dbt_records, "dbt error message was not logged at all"
+    assert all(r.levelno >= logging.ERROR for r in dbt_records), [(r.name, r.levelname) for r in dbt_records]
+
+
+def test_deferrable_producer_publishes_status_after_fresh_reentry(variable_store):
+    """Per-model status XCom must be published from the replayed log, using the context passed to re-entry."""
+    outcome = _run_deferrable_trigger_reentry([_DBT_PASSED_MODEL_LINE, _DBT_FAILED_MODEL_LINE], return_outcome=True)
+    ti = outcome["ti"]
+
+    # The failed pod event still fails the task with the pod's own error.
+    assert outcome["exception"] is not None
+    assert "Container state failed" in str(outcome["exception"])
+    outcome["pod_callback"].on_pod_completion.assert_called()
+    outcome["pod_callback"].on_pod_teardown.assert_called()
+    outcome["clean"].assert_called_once()
+
+    pushed = {call.kwargs["key"]: call.kwargs["value"] for call in ti.xcom_push.call_args_list}
+    assert pushed["model__pkg__customers_status"]["status"] == "success"
+    assert pushed["model__pkg__orders_status"]["status"] == "error"
+
+
+@patch("cosmos.dataset.compute_model_outlet_uris", return_value={"model.pkg.orders": ["postgres://h:5432/db.s.orders"]})
+@patch("cosmos.dataset.get_dataset_namespace", return_value="postgres://h:5432")
+def test_deferrable_reentry_restores_model_outlet_uris(mock_namespace, mock_compute, variable_store):
+    def configure(op):
+        op.profile_config = MagicMock()
+        op.manifest_filepath = "manifest.json"
+
+    ti = _run_deferrable_trigger_reentry([_DBT_FAILED_MODEL_LINE], configure=configure)
+
+    pushed = {call.kwargs["key"]: call.kwargs["value"] for call in ti.xcom_push.call_args_list}
+    assert pushed["model__pkg__orders_status"]["outlet_uris"] == ["postgres://h:5432/db.s.orders"]
+
+
+@patch("cosmos.settings.enable_watcher_reliable_retry", True)
+def test_deferrable_producer_deletes_xcom_backup_on_successful_reentry(variable_store):
+    """The backup Variable is written while the log is replayed and deleted once the resumed producer succeeds."""
+    written = []
+
+    def record_and_store(key, value):
+        written.append(key)
+        variable_store[key] = value
+
+    with patch("cosmos.operators._watcher.xcom.set_variable", side_effect=record_and_store):
+        ti = _run_deferrable_trigger_reentry([_DBT_PASSED_MODEL_LINE], status="success")
+
+    assert ti._cosmos_xcom_backup_var_key in written
+    assert ti._cosmos_xcom_backup_var_key not in variable_store
+
+
+@patch("cosmos.settings.enable_watcher_reliable_retry", True)
+@patch("cosmos.operators._k8s_common._delete_xcom_backup")
+def test_deferrable_producer_keeps_xcom_backup_on_failed_reentry(mock_delete, variable_store):
+    ti = _run_deferrable_trigger_reentry([_DBT_FAILED_MODEL_LINE], status="failed")
+
+    mock_delete.assert_not_called()
+    assert "model__pkg__orders_status" in ti._cosmos_xcom_backup_buffer
+
+
+@pytest.mark.parametrize("status", ["failed", "error", "timeout"])
+def test_deferrable_producer_failed_event_types_surface_pod_error(status, variable_store):
+    """Every non-success event type fails with the real pod error, after callbacks and pod cleanup."""
+    outcome = _run_deferrable_trigger_reentry([_DBT_FAILED_MODEL_LINE], status=status, return_outcome=True)
+
+    assert outcome["exception"] is not None
+    assert "Container state failed" in str(outcome["exception"])
+    outcome["pod_callback"].on_pod_completion.assert_called()
+    outcome["pod_callback"].on_pod_teardown.assert_called()
+    outcome["clean"].assert_called_once()
+    pushed_keys = [call.kwargs.get("key") for call in outcome["ti"].xcom_push.call_args_list]
+    assert "model__pkg__orders_status" in pushed_keys
+
+
+@pytest.mark.parametrize("api_status", [403, 404, 500])
+@pytest.mark.parametrize("status", ["failed", "error", "timeout"])
+@patch("tenacity.nap.time.sleep")
+@patch("cosmos.settings.enable_watcher_reliable_retry", True)
+@patch("cosmos.operators._k8s_common._delete_xcom_backup")
+def test_deferrable_producer_log_read_failure_keeps_pod_error(
+    mock_delete, mock_sleep, status, api_status, variable_store
+):
+    """An unreadable log (403/404/5xx) must not hide the real pod error or skip callbacks/cleanup."""
+    from kubernetes.client.exceptions import ApiException
+
+    outcome = _run_deferrable_trigger_reentry(
+        [],
+        status=status,
+        log_read_error=ApiException(status=api_status, reason="log read failed"),
+        return_outcome=True,
+    )
+
+    assert outcome["exception"] is not None
+    assert "Container state failed" in str(outcome["exception"])
+    outcome["pod_callback"].on_pod_completion.assert_called()
+    outcome["pod_callback"].on_pod_teardown.assert_called()
+    outcome["clean"].assert_called_once()
+    # The XCom backup is kept so the on-failure callback can flush it.
+    mock_delete.assert_not_called()
+
+
+@pytest.mark.parametrize("api_status", [403, 404, 500])
+@patch("tenacity.nap.time.sleep")
+@patch("cosmos.settings.enable_watcher_reliable_retry", True)
+@patch("cosmos.operators._k8s_common._delete_xcom_backup")
+def test_deferrable_producer_log_read_failure_on_success_fails_task(
+    mock_delete, mock_sleep, api_status, caplog, variable_store
+):
+    """A successful pod with an unreadable log fails the task instead of finishing green.
+
+    Same success-only raise as WATCHER_KUBERNETES (#3271), via the shared mixin: callbacks and
+    cleanup still run, and the XCom backup is kept.
+    """
+    import logging
+
+    from kubernetes.client.exceptions import ApiException
+
+    with caplog.at_level(logging.WARNING):
+        outcome = _run_deferrable_trigger_reentry(
+            [],
+            status="success",
+            log_read_error=ApiException(status=api_status, reason="log read failed"),
+            return_outcome=True,
+        )
+
+    assert outcome["exception"] is not None
+    assert "Reading the producer pod's log failed" in str(outcome["exception"])
+    assert "Pod event status: 'success'" in str(outcome["exception"])
+    outcome["pod_callback"].on_pod_completion.assert_called()
+    outcome["pod_callback"].on_pod_teardown.assert_called()
+    outcome["clean"].assert_called_once()
+    mock_delete.assert_not_called()
+
+
+def test_deferrable_producer_ignores_provider_since_time(variable_store):
+    """The event's ``last_log_time`` must not limit the read: the fresh instance replays the whole log.
+
+    The provider's own ``_write_logs`` turns ``last_log_time`` into ``since_seconds``.
+    """
+    ti, client = _run_deferrable_trigger_reentry(
+        [_DBT_FAILED_MODEL_LINE],
+        event_extra={"last_log_time": datetime(2026, 11, 18, 16, 0, 0, tzinfo=timezone.utc)},
+        return_client=True,
+    )
+
+    client.read_namespaced_pod_log.assert_called_once()
+    read_kwargs = client.read_namespaced_pod_log.call_args.kwargs
+    assert read_kwargs.get("since_seconds") is None
+    assert read_kwargs.get("since_time") is None
+    pushed_keys = [call.kwargs.get("key") for call in ti.xcom_push.call_args_list]
+    assert "model__pkg__orders_status" in pushed_keys
+
+
+def test_deferrable_reentry_builds_gke_hook_and_client_from_cluster_info(variable_store, monkeypatch):
+    """On re-entry the fresh producer builds the real ``GKEKubernetesHook`` and Kubernetes client from ``cluster_info``.
+
+    ``cluster_info`` (normally fetched through ``gcp_conn_id``) and the GCP credentials are stubbed, and the Kubernetes
+    API calls are stubbed at ``CoreV1Api``, below the hook and the client. It proves the fresh-instance wiring,
+    not token acquisition through ``gcp_conn_id`` or a real API call.
+    """
+    from google.oauth2.credentials import Credentials
+    from kubernetes.client import CoreV1Api
+
+    monkeypatch.setenv("AIRFLOW_CONN_GOOGLE_CLOUD_DEFAULT", "google-cloud-platform://")
+    op = DbtProducerWatcherGcpGkeOperator(
+        project_dir=".",
+        profile_config=None,
+        image="dbt-image:latest",
+        deferrable=True,
+        get_logs=True,
+        **GKE_KWARGS,
+    )
+    ti = MagicMock()
+    ti.xcom_pull.return_value = None
+    ti.dag_id = "dbt_dag"
+    ti.task.task_group.group_id = None
+    context = {"ti": ti, "run_id": "manual__1"}
+
+    pod = MagicMock()
+    pod.metadata.name = "dbt-pod"
+    pod.metadata.namespace = "default"
+    ca_cert = "LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCg=="  # base64 of a PEM header; never used to connect
+
+    with (
+        patch.object(DbtProducerWatcherGcpGkeOperator, "cluster_info", ("https://10.0.0.1", ca_cert)),
+        patch(
+            "airflow.providers.google.cloud.hooks.kubernetes_engine.GKEKubernetesHook.get_credentials",
+            return_value=Credentials(token="gke-token"),
+        ),
+        patch.object(CoreV1Api, "read_namespaced_pod", return_value=pod),
+        patch.object(
+            CoreV1Api, "read_namespaced_pod_log", return_value=[(_DBT_FAILED_MODEL_LINE + "\n").encode()]
+        ) as read_log,
+        patch.object(DbtProducerWatcherGcpGkeOperator, "_clean"),
+    ):
+        event = {"status": "failed", "name": "dbt-pod", "namespace": "default", "message": "Container state failed"}
+        with pytest.raises(AirflowException):
+            op.trigger_reentry(context, event)
+
+        configuration = op.client.api_client.configuration
+        assert configuration.host == "https://10.0.0.1"
+        # The api_key name depends on the google provider version ("authorization", plus "BearerToken" in newer ones).
+        assert "gke-token" in configuration.api_key.values()
+
+    read_log.assert_called_once()
+    pushed_keys = [call.kwargs.get("key") for call in ti.xcom_push.call_args_list]
+    assert "model__pkg__orders_status" in pushed_keys

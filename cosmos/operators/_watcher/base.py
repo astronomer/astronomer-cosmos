@@ -446,6 +446,7 @@ def store_dbt_resource_status_from_log(
     tests_per_model: TestsPerModel | None = None,
     test_results_per_model: ResultsTestsPerModel | None = None,
     test_warnings_per_model: TestWarningsPerModel | None = None,
+    pending_run_result_models: set[str] | None = None,
     model_outlet_uris: dict[str, list[str]] | None = None,
     dataset_namespace: str | None = None,
     should_generate_model_uris: bool = True,
@@ -470,6 +471,9 @@ def store_dbt_resource_status_from_log(
         for the same test is idempotent. Mutated in place by this function.
     :param test_warnings_per_model: Mutable accumulator of warning text for tests whose status is
         ``warn``. Folded into the aggregated test XCom. Mutated in place.
+    :param pending_run_result_models: Passed only by the ``InvocationMode.DBT_RUNNER`` producer. Defers the
+        aggregated test XCom of a model with a warned test until dbt reports the warning's ``run_result``
+        message. See ``push_test_result_or_aggregate``.
     :param model_outlet_uris: Mutable dict mapping unique_id to outlet URIs.
         Populated lazily from the manifest on first terminal status detection.
     :param dataset_namespace: The OL-compatible dataset namespace for URI construction.
@@ -533,6 +537,7 @@ def store_dbt_resource_status_from_log(
                     context["ti"],
                     warning=_test_warning_from_log(log_line),
                     test_warnings_per_model=test_warnings_per_model,
+                    pending_run_result_models=pending_run_result_models,
                 )
             else:
                 # Lazily populate per-model outlet URIs from the manifest, but only when the
@@ -1145,16 +1150,27 @@ class BaseConsumerSensor(BaseSensorOperator):
         return [str(name) for name in names], [str(result) for result in results]
 
     def _invoke_on_warning_callback(self, context: Context, event: dict[str, Any] | None = None) -> None:
-        """Call ``on_warning_callback`` with the same enriched context local mode provides.
+        """Call ``on_warning_callback`` with the warnings the producer reported for this node.
 
         No-op when no callback was set or the node has no warnings. The task still succeeds:
         a dbt warning is not a failure.
         """
-        callback = getattr(self, "on_warning_callback", None)
-        if callback is None:
+        if getattr(self, "on_warning_callback", None) is None:
             return
         test_names, test_results = self._warning_names_and_results(event)
-        if not test_names:
+        self._call_on_warning_callback(context, test_names, test_results)
+
+    def _call_on_warning_callback(self, context: Context, test_names: list[str], test_results: list[str]) -> None:
+        """Call ``on_warning_callback`` with the same enriched context local mode provides.
+
+        No-op when no callback was set or ``test_names`` is empty. Used both after the producer reported
+        the node and after a retry or clear reran dbt for it (``_fallback_to_non_watcher_run``).
+
+        An exception raised by the callback is not caught, as in ``ExecutionMode.LOCAL``: the task fails
+        even though dbt succeeded, and an Airflow retry reruns dbt for the node and calls the callback again.
+        """
+        callback = getattr(self, "on_warning_callback", None)
+        if callback is None or not test_names:
             return
         warning_context = dict(context)
         warning_context["test_names"] = test_names

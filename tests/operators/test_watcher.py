@@ -1904,6 +1904,88 @@ def test_run_dbt_runner_callback_error_fails_producer_after_run(caplog):
     assert "Error in dbt event callback" in caplog.text
 
 
+def _warned_test_event(name: str, with_run_result: bool) -> str:
+    node_info = {
+        "node_status": "warn",
+        "node_name": "not_null_orders_id",
+        "unique_id": "test.pkg.not_null_orders_id",
+        "resource_type": "test",
+    }
+    data: dict[str, Any] = {"node_info": node_info}
+    if with_run_result:
+        data["run_result"] = {"status": "warn", "message": "Got 1 result, configured to warn if != 0"}
+        msg = "Finished running node test.pkg.not_null_orders_id"
+    else:
+        data["status"] = "warn"
+        msg = "1 of 1 WARN 1 not_null_orders_id [WARN in 0.05s]"
+    return json.dumps({"info": {"name": name, "msg": msg}, "data": data})
+
+
+@pytest.mark.usefixtures("dbt_v1")
+def test_run_dbt_runner_pushes_test_aggregate_only_with_the_run_result_message():
+    """DBT_RUNNER emits LogTestResult then NodeFinished for a warned test. No consumer may read the
+    progress line from LogTestResult: the aggregate is pushed once, with NodeFinished's message."""
+    op = DbtProducerWatcherOperator(
+        project_dir=".",
+        profile_config=None,
+        tests_per_model={"model.pkg.orders": ["test.pkg.not_null_orders_id"]},
+    )
+    ti = _MockTI()
+    context = {"ti": ti, "run_id": "run-1"}
+    key = "model__pkg__orders_tests_status"
+    seen_after_progress_line: list[Any] = []
+
+    def fake_run_dbt_runner(self_inner, command, env, cwd, **kw):
+        callback = op._dbt_runner_callbacks[-1]
+        callback(MagicMock())  # LogTestResult
+        seen_after_progress_line.append(ti.store.get(key))
+        callback(MagicMock())  # NodeFinished
+
+    events = [_warned_test_event("LogTestResult", False), _warned_test_event("NodeFinished", True)]
+    with (
+        patch("cosmos.operators.local.DbtLocalBaseOperator.run_dbt_runner", fake_run_dbt_runner),
+        patch("google.protobuf.json_format.MessageToJson", side_effect=events),
+    ):
+        op.run_dbt_runner(command=["dbt", "build"], env={}, cwd="/tmp/proj", context=context)
+
+    assert seen_after_progress_line == [None]
+    assert ti.store[key]["warned_results"] == ["Got 1 result, configured to warn if != 0"]
+    assert op._pending_run_result_models == set()
+
+
+@pytest.mark.usefixtures("dbt_v1")
+def test_run_dbt_runner_flushes_deferred_test_aggregate_when_no_run_result_arrives():
+    """If dbt ends without a NodeFinished message, the deferred aggregate is still pushed."""
+    op = DbtProducerWatcherOperator(
+        project_dir=".",
+        profile_config=None,
+        tests_per_model={"model.pkg.orders": ["test.pkg.not_null_orders_id"]},
+    )
+    ti = _MockTI()
+    context = {"ti": ti, "run_id": "run-1"}
+
+    def fake_run_dbt_runner(self_inner, command, env, cwd, **kw):
+        op._dbt_runner_callbacks[-1](MagicMock())
+
+    with (
+        patch("cosmos.operators.local.DbtLocalBaseOperator.run_dbt_runner", fake_run_dbt_runner),
+        patch("google.protobuf.json_format.MessageToJson", return_value=_warned_test_event("LogTestResult", False)),
+    ):
+        op.run_dbt_runner(command=["dbt", "build"], env={}, cwd="/tmp/proj", context=context)
+
+    aggregated = ti.store["model__pkg__orders_tests_status"]
+    assert aggregated["status"] == "pass"
+    assert aggregated["warned_results"] == ["1 of 1 WARN 1 not_null_orders_id [WARN in 0.05s]"]
+
+
+def test_make_parse_callable_defers_warned_test_aggregates_only_when_asked():
+    op = DbtProducerWatcherOperator(project_dir=".", profile_config=None)
+
+    assert op._make_parse_callable().keywords["pending_run_result_models"] is None
+    deferred = op._make_parse_callable(defer_warned_test_aggregates=True)
+    assert deferred.keywords["pending_run_result_models"] is op._pending_run_result_models
+
+
 MODEL_UNIQUE_ID = "model.jaffle_shop.stg_orders"
 
 
@@ -4149,6 +4231,39 @@ def test_dbt_source_watcher_operator_fallback_runs_source_freshness():
     assert kwargs["cmd_flags"] == ["--select", "source:raw.orders"]
 
 
+@pytest.mark.parametrize(
+    "full_output, expected_names",
+    [
+        (["10:00:00  1 of 1 WARN freshness of raw.orders ... [WARN in 0.50s]"], ["raw.orders"]),
+        (["10:00:00  1 of 1 PASS freshness of raw.orders ... [PASS in 0.50s]"], None),
+    ],
+)
+def test_dbt_source_watcher_operator_fallback_invokes_on_warning_callback(full_output, expected_names):
+    """A warning that only shows up when the source task reruns dbt on retry or clear still calls the callback."""
+    from cosmos.hooks.subprocess import FullOutputSubprocessResult
+
+    callback = MagicMock()
+    sensor = DbtSourceWatcherOperator(
+        task_id="raw_orders.source",
+        project_dir="/tmp/project",
+        profile_config=None,
+        extra_context={"dbt_node_config": {"unique_id": "source.jaffle_shop.raw.orders"}},
+        on_warning_callback=callback,
+        invocation_mode=InvocationMode.SUBPROCESS,
+    )
+    sensor.build_and_run_cmd = MagicMock(return_value=FullOutputSubprocessResult(0, full_output[-1], full_output))
+    context = {"ti": MagicMock(), "run_id": "test-run"}
+
+    assert sensor._fallback_to_non_watcher_run(2, context) is True
+
+    if expected_names is None:
+        callback.assert_not_called()
+    else:
+        callback.assert_called_once()
+        assert callback.call_args.args[0]["test_names"] == expected_names
+        assert callback.call_args.args[0]["test_results"] == full_output
+
+
 class TestDbtTestWatcherOperator:
     """Tests for DbtTestWatcherOperator — the sensor that watches aggregated test results."""
 
@@ -4395,6 +4510,73 @@ class TestDbtTestWatcherOperator:
         sensor.build_and_run_cmd.assert_called_once()
         _, kwargs = sensor.build_and_run_cmd.call_args
         assert kwargs["cmd_flags"] == ["--select", DbtNode.get_resource_name_from_unique_id(self.MODEL_UID)]
+
+    def test_fallback_invokes_on_warning_callback_subprocess(self):
+        """A warning that only shows up when the test task reruns dbt on retry or clear still calls the callback."""
+        from cosmos.hooks.subprocess import FullOutputSubprocessResult
+
+        callback = MagicMock()
+        sensor = self.make_sensor(on_warning_callback=callback, invocation_mode=InvocationMode.SUBPROCESS)
+        full_output = [
+            "20:30:02  Warning in test not_null_orders_id (models/schema.yml)",
+            "20:30:02  Got 1 result, configured to warn if != 0",
+            "20:30:03  Done. PASS=1 WARN=1 ERROR=0 SKIP=0 TOTAL=2",
+        ]
+        sensor.build_and_run_cmd = MagicMock(return_value=FullOutputSubprocessResult(0, full_output[-1], full_output))
+        context = self.make_context(MagicMock(try_number=2))
+
+        assert sensor._fallback_to_non_watcher_run(2, context) is True
+
+        callback.assert_called_once()
+        warning_context = callback.call_args.args[0]
+        assert warning_context["test_names"] == ["not_null_orders_id"]
+        assert warning_context["test_results"] == ["Got 1 result, configured to warn if != 0"]
+
+    def test_fallback_invokes_on_warning_callback_dbt_runner(self):
+        callback = MagicMock()
+        sensor = self.make_sensor(on_warning_callback=callback, invocation_mode=InvocationMode.DBT_RUNNER)
+        warned = MagicMock(status="warn", message="Got 1 result, configured to warn if != 0")
+        warned.node.name = "not_null_orders_id"
+        passed = MagicMock(status="pass", message=None)
+        sensor.build_and_run_cmd = MagicMock(return_value=MagicMock(result=MagicMock(results=[warned, passed])))
+        context = self.make_context(MagicMock(try_number=2))
+
+        assert sensor._fallback_to_non_watcher_run(2, context) is True
+
+        callback.assert_called_once()
+        assert callback.call_args.args[0]["test_names"] == ["not_null_orders_id"]
+        assert callback.call_args.args[0]["test_results"] == ["Got 1 result, configured to warn if != 0"]
+
+    def test_fallback_does_not_invoke_on_warning_callback_without_warnings(self):
+        from cosmos.hooks.subprocess import FullOutputSubprocessResult
+
+        callback = MagicMock()
+        sensor = self.make_sensor(on_warning_callback=callback, invocation_mode=InvocationMode.SUBPROCESS)
+        full_output = ["20:30:03  Done. PASS=2 WARN=0 ERROR=0 SKIP=0 TOTAL=2"]
+        sensor.build_and_run_cmd = MagicMock(return_value=FullOutputSubprocessResult(0, full_output[-1], full_output))
+
+        assert sensor._fallback_to_non_watcher_run(2, self.make_context(MagicMock(try_number=2))) is True
+        callback.assert_not_called()
+
+    def test_on_warning_callback_error_fails_the_task_as_in_local_mode(self):
+        """The callback error is not swallowed: the task fails, as DbtTestLocalOperator does."""
+        callback = MagicMock(side_effect=RuntimeError("alerting is down"))
+        sensor = self.make_sensor(on_warning_callback=callback)
+        summary = {
+            "status": "pass",
+            "passed_count": 1,
+            "failed_count": 0,
+            "total_count": 1,
+            "failed_tests": [],
+            "warned_tests": ["not_null_orders_id"],
+            "warned_results": ["Got 1 result, configured to warn if != 0"],
+        }
+        ti = MagicMock()
+        ti.try_number = 1
+        ti.xcom_pull.side_effect = lambda *_, key=None, **__: summary if key == self.TESTS_STATUS_XCOM_KEY else None
+
+        with pytest.raises(RuntimeError, match="alerting is down"):
+            sensor.poke(self.make_context(ti))
 
     def make_xcom_ti(self, model_status: str | None) -> MagicMock:
         xcoms: dict = {self.TESTS_STATUS_XCOM_KEY: "fail"}

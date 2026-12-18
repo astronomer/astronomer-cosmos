@@ -622,6 +622,14 @@ is debug-level and is not on stdout. A source freshness warning uses the source 
 in the producer for ``ExecutionMode.WATCHER`` and in the source task itself for
 ``ExecutionMode.WATCHER_KUBERNETES`` and ``ExecutionMode.WATCHER_GCP_GKE``.
 
+When an ``ExecutionMode.WATCHER`` test or source task is retried or cleared, it runs ``dbt test`` or
+``dbt source freshness`` for its node itself and calls ``on_warning_callback`` for the warnings of that run,
+with ``test_names`` and ``test_results`` read as in ``local`` mode. In ``ExecutionMode.WATCHER_KUBERNETES``
+and ``ExecutionMode.WATCHER_GCP_GKE``, a retried or cleared test task does not call the callback.
+
+As in ``local`` mode, an exception raised by ``on_warning_callback`` fails the task even though dbt
+succeeded. An Airflow retry of that task then runs dbt for its node again and calls the callback again.
+
 Apache Airflow® Datasets and Assets
 ++++++++++++++++++++++++++++++++++++
 

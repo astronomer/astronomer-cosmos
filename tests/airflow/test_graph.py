@@ -2312,6 +2312,7 @@ def _render_with_profile_overrides(
     source_rendering_behavior=SourceRenderingBehavior.NONE,
     exclude=None,
     task_args=None,
+    tests_per_model=None,
 ):
     with DAG("test-profile-overrides", start_date=datetime(2022, 1, 1)) as dag:
         build_airflow_graph(
@@ -2320,6 +2321,7 @@ def _render_with_profile_overrides(
             execution_mode=execution_mode,
             test_indirect_selection=TestIndirectSelection.EAGER,
             task_args=task_args or _profile_task_args(),
+            tests_per_model=tests_per_model,
             render_config=RenderConfig(
                 test_behavior=test_behavior,
                 should_detach_multiple_parents_tests=should_detach_multiple_parents_tests,
@@ -2337,26 +2339,28 @@ def _producer(dag):
 
 
 @pytest.mark.parametrize(
-    "test_behavior,should_detach_multiple_parents_tests,excludes_detached_test",
+    "test_behavior,should_detach_multiple_parents_tests",
     [
-        (TestBehavior.AFTER_EACH, True, True),
-        (TestBehavior.AFTER_EACH, False, False),
-        (TestBehavior.NONE, True, False),
-        (TestBehavior.AFTER_ALL, True, False),
+        (TestBehavior.AFTER_EACH, True),
+        (TestBehavior.AFTER_EACH, False),
+        (TestBehavior.NONE, True),
+        (TestBehavior.AFTER_ALL, True),
     ],
 )
 def test_watcher_excludes_profile_overrides_from_the_producer(
-    nodes_with_profile_overrides, test_behavior, should_detach_multiple_parents_tests, excludes_detached_test
+    nodes_with_profile_overrides, test_behavior, should_detach_multiple_parents_tests
 ):
     dag = _render_with_profile_overrides(
         nodes_with_profile_overrides, ExecutionMode.WATCHER, test_behavior, should_detach_multiple_parents_tests
     )
 
-    exclude = _producer(dag).exclude or ""
-    assert "restricted_model+" in exclude
-    assert "default_model" not in exclude
-    assert "restricted_test" not in exclude
-    assert ("restricted_multi_parent_test+" in exclude) is excludes_detached_test
+    tokens = (_producer(dag).exclude or "").split()
+    assert "restricted_model" in tokens
+    assert all("+" not in token and not token.startswith("fqn:") for token in tokens)
+    assert "default_model" not in tokens
+    assert "restricted_test" not in tokens
+    # AFTER_EACH still runs tests in the producer, and dbt drops a test when any parent is excluded.
+    assert ("restricted_multi_parent_test" in tokens) is (test_behavior == TestBehavior.AFTER_EACH)
     restricted = dag.task_dict["restricted_model_run"]
     assert isinstance(restricted, DbtRunLocalOperator)
     assert restricted.profile_config.target_name == "restricted"
@@ -2365,10 +2369,33 @@ def test_watcher_excludes_profile_overrides_from_the_producer(
     default_task_id = "default_model.run" if test_behavior == TestBehavior.AFTER_EACH else "default_model_run"
     assert isinstance(dag.task_dict[default_task_id], DbtRunWatcherOperator)
     assert dag.task_dict[default_task_id].profile_config.target_name == "default"
-    if excludes_detached_test:
+    if test_behavior == TestBehavior.AFTER_EACH:
         detached = dag.task_dict["restricted_multi_parent_test_test"]
         assert isinstance(detached, DbtTestLocalOperator)
         assert detached.profile_config.target_name == "restricted"
+
+
+def test_watcher_multi_parent_test_is_removed_from_the_producer_sensor(nodes_with_profile_overrides):
+    """A relationships test on an overridden model and a normal model must not leave the normal model's sensor waiting."""
+    nodes = nodes_with_profile_overrides
+    restricted_id = f"{DbtResourceType.MODEL.value}.{SAMPLE_PROJ_PATH.stem}.restricted_model"
+    default_id = f"{DbtResourceType.MODEL.value}.{SAMPLE_PROJ_PATH.stem}.default_model"
+    multi_id = f"{DbtResourceType.TEST.value}.{SAMPLE_PROJ_PATH.stem}.restricted_multi_parent_test"
+    own_id = f"{DbtResourceType.TEST.value}.{SAMPLE_PROJ_PATH.stem}.restricted_test"
+    dag = _render_with_profile_overrides(
+        nodes,
+        ExecutionMode.WATCHER,
+        TestBehavior.AFTER_EACH,
+        should_detach_multiple_parents_tests=False,
+        tests_per_model={default_id: [own_id, multi_id], restricted_id: [multi_id]},
+    )
+
+    producer = _producer(dag)
+    assert producer.tests_per_model == {default_id: [own_id]}
+    assert isinstance(dag.task_dict["restricted_multi_parent_test_test"], DbtTestLocalOperator)
+    assert isinstance(dag.task_dict["default_model.run"], DbtRunWatcherOperator)
+    assert isinstance(dag.task_dict["default_model.test"], DbtTestWatcherOperator)
+    assert "restricted_multi_parent_test" in (producer.exclude or "").split()
 
 
 def test_watcher_runs_downstream_of_an_override_outside_the_producer_with_the_group_profile():
@@ -2399,7 +2426,9 @@ def test_watcher_runs_downstream_of_an_override_outside_the_producer_with_the_gr
         task_args=task_args,
     )
 
-    assert _producer(dag).exclude == "restricted_model+"
+    tokens = (_producer(dag).exclude or "").split()
+    assert tokens == ["restricted_model", "child_model"]
+    assert all("+" not in token and not token.startswith("fqn:") for token in tokens)
     assert isinstance(dag.task_dict["restricted_model.run"], DbtRunLocalOperator)
     assert isinstance(dag.task_dict["restricted_model.test"], DbtTestLocalOperator)
     assert dag.task_dict["restricted_model.test"].profile_config.target_name == "restricted"
@@ -2468,20 +2497,87 @@ def test_watcher_profile_override_keeps_render_config_exclude():
         exclude=["tag:nightly"],
     )
 
-    assert _producer(dag).exclude == "tag:nightly fqn:pkg.restricted_model+"
+    assert _producer(dag).exclude == "tag:nightly restricted_model"
+    assert "fqn:" not in _producer(dag).exclude
 
 
-def test_watcher_selector_with_profile_overrides_raises(nodes_with_profile_overrides):
-    with pytest.raises(CosmosValueError, match="RenderConfig.selector"):
-        _render_with_profile_overrides(
-            nodes_with_profile_overrides,
-            ExecutionMode.WATCHER,
-            TestBehavior.NONE,
-            selector="nightly",
-        )
+def test_watcher_exclude_does_not_drop_an_fqn_prefix_neighbor():
+    """``fqn:p.orders`` also matches ``orders/line_items``. The leaf name does not."""
+    orders = DbtNode(
+        unique_id="model.p.orders",
+        resource_type=DbtResourceType.MODEL,
+        depends_on=[],
+        path_base=SAMPLE_PROJ_PATH,
+        original_file_path=Path("models/orders.sql"),
+        fqn=["p", "orders"],
+        config={"materialized": "table", "meta": {"cosmos": {"profile_config": {"target_name": "restricted"}}}},
+    )
+    line_items = DbtNode(
+        unique_id="model.p.line_items",
+        resource_type=DbtResourceType.MODEL,
+        depends_on=[],
+        path_base=SAMPLE_PROJ_PATH,
+        original_file_path=Path("models/orders/line_items.sql"),
+        fqn=["p", "orders", "line_items"],
+        config={"materialized": "table"},
+    )
+    dag = _render_with_profile_overrides(
+        {orders.unique_id: orders, line_items.unique_id: line_items},
+        ExecutionMode.WATCHER,
+        TestBehavior.NONE,
+    )
+
+    assert _producer(dag).exclude == "orders"
+    assert isinstance(dag.task_dict["orders_run"], DbtRunLocalOperator)
+    assert isinstance(dag.task_dict["line_items_run"], DbtRunWatcherOperator)
 
 
-def test_watcher_selector_error_lists_at_most_ten_overridden_nodes():
+def test_watcher_follows_downstream_through_a_node_that_is_not_rendered():
+    overridden = DbtNode(
+        unique_id=f"{DbtResourceType.MODEL.value}.{SAMPLE_PROJ_PATH.stem}.restricted_model",
+        resource_type=DbtResourceType.MODEL,
+        depends_on=[],
+        path_base=SAMPLE_PROJ_PATH,
+        original_file_path=Path("models/restricted_model.sql"),
+        config={"materialized": "table", "meta": {"cosmos": {"profile_config": {"target_name": "restricted"}}}},
+    )
+    hidden_id = f"{DbtResourceType.MODEL.value}.{SAMPLE_PROJ_PATH.stem}.hidden_model"
+    child = DbtNode(
+        unique_id=f"{DbtResourceType.MODEL.value}.{SAMPLE_PROJ_PATH.stem}.child_model",
+        resource_type=DbtResourceType.MODEL,
+        depends_on=[hidden_id],
+        path_base=SAMPLE_PROJ_PATH,
+        original_file_path=Path("models/child_model.sql"),
+        config={"materialized": "table"},
+    )
+    # ``hidden_model`` is not rendered. The manifest still records child as downstream of the override.
+    overridden.all_downstream = [hidden_id, child.unique_id]
+    dag = _render_with_profile_overrides(
+        {overridden.unique_id: overridden, child.unique_id: child},
+        ExecutionMode.WATCHER,
+        TestBehavior.NONE,
+    )
+
+    assert isinstance(dag.task_dict["child_model_run"], DbtRunLocalOperator)
+    assert "child_model" in (_producer(dag).exclude or "").split()
+    assert "+" not in (_producer(dag).exclude or "")
+
+
+def test_watcher_selector_with_profile_overrides_warns(caplog, nodes_with_profile_overrides):
+    dag = _render_with_profile_overrides(
+        nodes_with_profile_overrides,
+        ExecutionMode.WATCHER,
+        TestBehavior.NONE,
+        selector="nightly",
+    )
+
+    assert "ignores their meta.cosmos.profile_config" in caplog.text
+    assert "restricted_model" in caplog.text
+    assert isinstance(dag.task_dict["restricted_model_run"], DbtRunWatcherOperator)
+    assert _producer(dag).exclude is None
+
+
+def test_watcher_selector_warning_lists_at_most_ten_overridden_nodes(caplog):
     overridden_models = [
         DbtNode(
             unique_id=f"{DbtResourceType.MODEL.value}.{SAMPLE_PROJ_PATH.stem}.model_{index:02d}",
@@ -2494,17 +2590,17 @@ def test_watcher_selector_error_lists_at_most_ten_overridden_nodes():
         for index in range(12)
     ]
 
-    with pytest.raises(CosmosValueError, match="model_09 and 2 more") as exc_info:
-        _render_with_profile_overrides(
-            {model.unique_id: model for model in overridden_models},
-            ExecutionMode.WATCHER,
-            TestBehavior.NONE,
-            selector="nightly",
-        )
+    _render_with_profile_overrides(
+        {model.unique_id: model for model in overridden_models},
+        ExecutionMode.WATCHER,
+        TestBehavior.NONE,
+        selector="nightly",
+    )
 
-    message = str(exc_info.value)
-    assert "model_09" in message
-    assert "model_10" not in message
+    warning = next(message for message in caplog.messages if "ignores their meta.cosmos.profile_config" in message)
+    assert "model_09" in warning
+    assert "model_10" not in warning
+    assert "and 2 more" in warning
 
 
 @pytest.mark.parametrize(
@@ -2535,7 +2631,7 @@ def test_watcher_excludes_source_overrides_only_when_the_producer_checks_freshne
     )
 
     assert (source.unique_id in outside) is is_excluded
-    assert (excludes == ["source:raw.orders+"]) is is_excluded
+    assert (excludes == ["source:raw.orders"]) is is_excluded
 
 
 def test_watcher_source_override_renders_downstream_outside_the_producer():
@@ -2667,7 +2763,8 @@ def test_watcher_kubernetes_profile_override_uses_the_kubernetes_operator():
 
     assert isinstance(dag.task_dict["restricted_model_run"], DbtRunKubernetesOperator)
     assert dag.task_dict["restricted_model_run"].profile_config.target_name == "restricted"
-    assert "restricted_model+" in (_producer(dag).exclude or "")
+    assert "restricted_model" in (_producer(dag).exclude or "").split()
+    assert "+" not in (_producer(dag).exclude or "")
 
 
 def test_custom_meta(hierarchical_naming_disabled):

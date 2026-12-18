@@ -12,6 +12,7 @@ from cosmos.operators._watcher.aggregation import (
     ResultsTestsPerModel,
     TestResultSummary,
     accumulate_test_result,
+    flush_pending_test_aggregates,
     get_aggregated_test_status,
     get_tests_status_xcom_key,
     push_test_result_or_aggregate,
@@ -452,6 +453,74 @@ class TestPushTestResultOrAggregate:
             "Got 1 result, configured to warn if != 0"
         ]
         assert mock_xcom_push.call_args.kwargs["value"]["status"] == DbtTestStatus.PASS
+
+
+class TestDeferWarnedAggregateUntilRunResult:
+    """DBT_RUNNER: LogTestResult (progress line) precedes NodeFinished (run_result message) for a warned test."""
+
+    PROGRESS = ("not_null_customers_id", "1 of 1 WARN 1 not_null_customers_id", False)
+    RUN_RESULT = ("not_null_customers_id", "Got 1 result, configured to warn if != 0", True)
+
+    def _push(self, warning, results, warnings, pending):
+        push_test_result_or_aggregate(
+            "test.pkg.not_null_customers_id",
+            "warn",
+            TESTS_PER_MODEL,
+            results,
+            MagicMock(),
+            warning=warning,
+            test_warnings_per_model=warnings,
+            pending_run_result_models=pending,
+        )
+
+    @patch("cosmos.operators._watcher.aggregation.safe_xcom_push")
+    def test_progress_line_is_never_pushed(self, mock_xcom_push: MagicMock):
+        results: ResultsTestsPerModel = {}
+        warnings: dict[str, dict[str, tuple[str, str, bool]]] = {}
+        pending: set[str] = set()
+
+        self._push(self.PROGRESS, results, warnings, pending)
+        mock_xcom_push.assert_not_called()
+        assert pending == {"model.pkg.customers"}
+
+        self._push(self.RUN_RESULT, results, warnings, pending)
+        mock_xcom_push.assert_called_once()
+        value = mock_xcom_push.call_args.kwargs["value"]
+        assert value["status"] == DbtTestStatus.PASS
+        assert value["warned_results"] == ["Got 1 result, configured to warn if != 0"]
+        assert pending == set()
+
+    @patch("cosmos.operators._watcher.aggregation.safe_xcom_push")
+    def test_flush_pushes_the_progress_line_when_no_run_result_arrives(self, mock_xcom_push: MagicMock):
+        results: ResultsTestsPerModel = {}
+        warnings: dict[str, dict[str, tuple[str, str, bool]]] = {}
+        pending: set[str] = set()
+        self._push(self.PROGRESS, results, warnings, pending)
+        mock_xcom_push.assert_not_called()
+
+        ti = MagicMock()
+        flush_pending_test_aggregates(pending, TESTS_PER_MODEL, results, warnings, ti)
+
+        mock_xcom_push.assert_called_once()
+        assert mock_xcom_push.call_args.kwargs["task_instance"] is ti
+        assert mock_xcom_push.call_args.kwargs["key"] == get_tests_status_xcom_key("model.pkg.customers")
+        assert mock_xcom_push.call_args.kwargs["value"]["warned_results"] == ["1 of 1 WARN 1 not_null_customers_id"]
+        assert pending == set()
+
+    @patch("cosmos.operators._watcher.aggregation.safe_xcom_push")
+    def test_aggregate_without_warnings_is_not_deferred(self, mock_xcom_push: MagicMock):
+        pending: set[str] = set()
+        push_test_result_or_aggregate(
+            "test.pkg.not_null_customers_id",
+            "pass",
+            TESTS_PER_MODEL,
+            {},
+            MagicMock(),
+            test_warnings_per_model={},
+            pending_run_result_models=pending,
+        )
+        mock_xcom_push.assert_called_once()
+        assert pending == set()
 
 
 class TestPushTestResultOrAggregateConcurrency:

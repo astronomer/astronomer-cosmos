@@ -220,6 +220,30 @@ def get_aggregated_test_status(
     )
 
 
+def _awaiting_run_result_message(
+    model_uid: str,
+    test_results_per_model: ResultsTestsPerModel,
+    test_warnings_per_model: TestWarningsPerModel | None,
+) -> bool:
+    """Whether a warned test of ``model_uid`` has no ``run_result`` message yet."""
+    warnings_for_model = (test_warnings_per_model or {}).get(model_uid, {})
+    for test_id, status in test_results_per_model.get(model_uid, {}).items():
+        if normalize_dbt_node_status(status) != DbtNodeStatus.WARN:
+            continue
+        recorded = warnings_for_model.get(test_id)
+        if recorded is None or not recorded[2]:
+            return True
+    return False
+
+
+def _push_aggregate(model_uid: str, aggregated: TestResultSummary, task_instance: Any) -> None:
+    safe_xcom_push(
+        task_instance=task_instance,
+        key=get_tests_status_xcom_key(model_uid),
+        value=aggregated.to_dict(),
+    )
+
+
 def push_test_result_or_aggregate(
     test_unique_id: str,
     status: str,
@@ -229,6 +253,7 @@ def push_test_result_or_aggregate(
     *,
     warning: TestWarningRecord | None = None,
     test_warnings_per_model: TestWarningsPerModel | None = None,
+    pending_run_result_models: set[str] | None = None,
 ) -> None:
     """Accumulate a test result and, when all tests for the parent model have reported, push aggregated XCom.
 
@@ -240,6 +265,11 @@ def push_test_result_or_aggregate(
     :param warning: Display name, message and whether the message came from ``run_result``, for a warn.
     :param test_warnings_per_model: Mutable accumulator of warning text, mutated in place. A later event
         for a test that already completed its model pushes the aggregate again so the message is not lost.
+    :param pending_run_result_models: Set only by the ``InvocationMode.DBT_RUNNER`` producer, where a warned
+        test emits ``LogTestResult`` (progress line) and then ``NodeFinished`` (``run_result`` message). When
+        given, a complete aggregate with a warned test that has no ``run_result`` message yet is not pushed;
+        its model is added to this set and pushed by the later ``NodeFinished``, or by
+        ``flush_pending_test_aggregates`` when dbt ends without one. Consumers never read the progress line.
     """
     with _test_results_lock:
         model_uids = accumulate_test_result(test_unique_id, status, tests_per_model, test_results_per_model)
@@ -249,9 +279,34 @@ def push_test_result_or_aggregate(
             aggregated = get_aggregated_test_status(
                 model_uid, tests_per_model, test_results_per_model, test_warnings_per_model
             )
+            if aggregated is None:
+                continue
+            if pending_run_result_models is not None:
+                if _awaiting_run_result_message(model_uid, test_results_per_model, test_warnings_per_model):
+                    logger.debug("Deferring test aggregate for '%s' until dbt reports the warning message", model_uid)
+                    pending_run_result_models.add(model_uid)
+                    continue
+                pending_run_result_models.discard(model_uid)
+            _push_aggregate(model_uid, aggregated, task_instance)
+
+
+def flush_pending_test_aggregates(
+    pending_run_result_models: set[str],
+    tests_per_model: TestsPerModel,
+    test_results_per_model: ResultsTestsPerModel,
+    test_warnings_per_model: TestWarningsPerModel | None,
+    task_instance: Any,
+) -> None:
+    """Push the aggregates still deferred by ``push_test_result_or_aggregate`` once dbt has finished.
+
+    Only reached when dbt did not emit a ``NodeFinished`` with a ``run_result`` message for a warned
+    test. The consumer then gets the progress line, as in subprocess mode, instead of no aggregate.
+    """
+    with _test_results_lock:
+        for model_uid in sorted(pending_run_result_models):
+            aggregated = get_aggregated_test_status(
+                model_uid, tests_per_model, test_results_per_model, test_warnings_per_model
+            )
             if aggregated is not None:
-                safe_xcom_push(
-                    task_instance=task_instance,
-                    key=get_tests_status_xcom_key(model_uid),
-                    value=aggregated.to_dict(),
-                )
+                _push_aggregate(model_uid, aggregated, task_instance)
+        pending_run_result_models.clear()

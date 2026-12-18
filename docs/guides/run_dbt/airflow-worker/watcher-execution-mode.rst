@@ -257,6 +257,18 @@ rendered, or when a user marks an upstream task as success, the task runs its db
    to an Airflow Variable so consumer sensors can read model statuses from the first attempt
    (`#2559 <https://github.com/astronomer/astronomer-cosmos/pull/2559>`_).
 
+.. versionchanged:: 1.16.1
+   Consumer sensors whose node has a status no longer wait for a producer that is ``up_for_retry``, because its
+   retry only skips. They act as they do after that skip. A task whose node failed fails its first attempt and runs
+   its dbt command on its retry. A task whose node dbt skipped for an upstream failure runs its dbt command on its
+   first attempt (`#3001 <https://github.com/astronomer/astronomer-cosmos/issues/3001>`_).
+   On its first attempt, a task whose node never reported a status still waits for the producer's retry, so the
+   producer's ``retry_delay`` remains a pause after a transient failure.
+   On Airflow 3.4 and newer all consumer sensors still wait for the producer's retry, because Airflow keeps XComs
+   per attempt and the statuses of the failed attempt cannot be read until the retry restores them.
+   `apache/airflow#79205 <https://github.com/apache/airflow/pull/79205>`_ proposes the Airflow change that would
+   lift this.
+
 When the ``DbtProducerWatcherOperator`` is triggered for a retry (``try_number > 1``), it raises
 ``AirflowSkipException`` instead of re-running the ``dbt build`` command. Before skipping, it restores
 XCom values from a backup so that consumer sensors can still read model statuses from the first attempt.
@@ -281,6 +293,10 @@ and later, the per-node backup uses the Airflow task store instead of a Variable
 6. Consumers for failed models detect the error status and raise ``AirflowException``.
 7. On their own retry, failed consumers fall back to running dbt individually for their model
    (via ``_fallback_to_non_watcher_run``), behaving like ``ExecutionMode.LOCAL``.
+
+On Airflow older than 3.4, consumer sensors can read the statuses of the producer's failed attempt, so steps 5 to 7
+start as soon as the producer fails, without waiting for steps 3 and 4. A consumer whose node has no status still
+waits for them on its first attempt.
 
 **Important considerations:**
 
@@ -789,7 +805,7 @@ Asynchronous sensor execution
 +++++++++++++++++++++++++++++
 
 - Deferrable execution is currently supported only for dbt models, seeds and snapshots.
-- Deferrable execution applies only to the first task attempt (try number 1). For subsequent retries, the sensor falls back to synchronous execution.
+- A retry (try number 2 or later) runs its dbt command synchronously once the producer has stopped. While the producer is still running, a retry defers as the first attempt does.
 
 To disable asynchronous execution, set the ``deferrable`` flag to ``False`` in the ``operator_args``.
 

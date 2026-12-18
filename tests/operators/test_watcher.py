@@ -41,6 +41,7 @@ from cosmos.operators._watcher.base import store_compiled_sql_for_model
 from cosmos.operators._watcher.state import (
     DbtTestStatus,
     ProducerTaskState,
+    build_producer_state_fetcher,
     get_unfinished_dbt_events,
     safe_xcom_push,
 )
@@ -589,6 +590,7 @@ def test_dbt_consumer_watcher_sensor_execute_complete(mock_fallback, event, expe
     sensor.model_unique_id = "model.pkg.m"
 
     ti = MagicMock()
+    ti.try_number = 1
     ti.xcom_pull.return_value = None
     context = {"dag_run": MagicMock(), "ti": ti}
 
@@ -1821,6 +1823,7 @@ def test_run_dbt_runner_callback_error_fails_producer_after_run(caplog):
 MODEL_UNIQUE_ID = "model.jaffle_shop.stg_orders"
 
 
+@pytest.mark.usefixtures("producer_xcoms_readable_while_awaiting_retry")
 class TestDbtConsumerWatcherSensor:
     def make_sensor(self, **kwargs):
         extra_context = {"dbt_node_config": {"unique_id": "model.jaffle_shop.stg_orders"}}
@@ -2073,11 +2076,12 @@ class TestDbtConsumerWatcherSensor:
         ti.xcom_pull.side_effect = lambda *args, key=None, **kwargs: xcoms.get(key)
         return ti
 
-    def test_poke_falls_back_on_first_try_for_upstream_failure_skip(self):
+    @pytest.mark.parametrize("producer_state", ["success", "up_for_retry"])
+    def test_poke_falls_back_on_first_try_for_upstream_failure_skip(self, producer_state):
         """#3023: dbt never ran a node it skipped for an upstream failure, so build it on try 1 instead of
         raising and waiting one retry_delay for try 2 to fall back."""
         sensor = self.make_sensor(retries=1)
-        sensor._get_producer_task_status.return_value = "success"
+        sensor._get_producer_task_status.return_value = producer_state
         sensor._fallback_to_non_watcher_run = MagicMock(return_value=True)
         context = self.make_context(self.make_xcom_ti(self.UPSTREAM_SKIP_XCOMS))
 
@@ -2103,6 +2107,7 @@ class TestDbtConsumerWatcherSensor:
             # dbt ran the node and it failed.
             (0, REAL_FAILURE_XCOMS, "success"),
             (1, REAL_FAILURE_XCOMS, "success"),
+            (1, REAL_FAILURE_XCOMS, "up_for_retry"),
             # Only the status XCom marks an upstream-failure skip, not the dbt event.
             (
                 1,
@@ -2136,10 +2141,11 @@ class TestDbtConsumerWatcherSensor:
         sensor._fallback_to_non_watcher_run.assert_not_called()
 
     @patch("cosmos.settings.watcher_dbt_retry_queue", "dbt_retry")
-    def test_poke_leaves_upstream_failure_skip_to_the_retry_queue(self):
+    @pytest.mark.parametrize("producer_state", ["success", "up_for_retry"])
+    def test_poke_leaves_upstream_failure_skip_to_the_retry_queue(self, producer_state):
         """The cluster policy moves only retries to watcher_dbt_retry_queue, so try 1 must not run dbt elsewhere."""
         sensor = self.make_sensor(retries=1, queue="dbt_consumer")
-        sensor._get_producer_task_status.return_value = "success"
+        sensor._get_producer_task_status.return_value = producer_state
         sensor._fallback_to_non_watcher_run = MagicMock()
         context = self.make_context(self.make_xcom_ti(self.UPSTREAM_SKIP_XCOMS))
 
@@ -2168,9 +2174,10 @@ class TestDbtConsumerWatcherSensor:
         assert sensor._should_fall_back_for_upstream_failure_skip(ti, upstream_failure_skip=True) is True
 
     @patch("cosmos.settings.watcher_dbt_retry_queue", "dbt_retry")
-    def test_poke_falls_back_on_first_try_when_already_on_the_retry_queue(self):
+    @pytest.mark.parametrize("producer_state", ["success", "up_for_retry"])
+    def test_poke_falls_back_on_first_try_when_already_on_the_retry_queue(self, producer_state):
         sensor = self.make_sensor(retries=1, queue="dbt_retry")
-        sensor._get_producer_task_status.return_value = "success"
+        sensor._get_producer_task_status.return_value = producer_state
         sensor._fallback_to_non_watcher_run = MagicMock(return_value=True)
         context = self.make_context(self.make_xcom_ti(self.UPSTREAM_SKIP_XCOMS))
 
@@ -2375,6 +2382,7 @@ class TestDbtConsumerWatcherSensor:
     def test_execute_complete(self, mock_event):
         sensor = self.make_sensor()
         ti = MagicMock()
+        ti.try_number = 1
         ti.xcom_pull.return_value = None
         context = self.make_context(ti)
         if mock_event.get("status") == "failed":
@@ -2383,10 +2391,11 @@ class TestDbtConsumerWatcherSensor:
         else:
             assert sensor.execute_complete(context=context, event=mock_event) is None
 
-    def test_execute_complete_falls_back_for_upstream_failure_skip(self):
+    @pytest.mark.parametrize("producer_state", ["success", "up_for_retry"])
+    def test_execute_complete_falls_back_for_upstream_failure_skip(self, producer_state):
         """#3023: a deferred consumer of a node dbt skipped for an upstream failure builds it instead of raising."""
         sensor = self.make_sensor(retries=1)
-        sensor._get_producer_task_status.return_value = "success"
+        sensor._get_producer_task_status.return_value = producer_state
         sensor._fallback_to_non_watcher_run = MagicMock(return_value=True)
         context = self.make_context(self.make_xcom_ti(self.REAL_FAILURE_XCOMS))
 
@@ -2411,6 +2420,63 @@ class TestDbtConsumerWatcherSensor:
 
         sensor._fallback_to_non_watcher_run.assert_called_once_with(1, context)
 
+    @pytest.mark.parametrize("producer_state_at_resume", ["scheduled", "queued", "running"])
+    def test_execute_complete_falls_back_when_producer_retry_starts_before_resume(self, producer_state_at_resume):
+        """The trigger saw the producer awaiting retry, so its retry starting before the consumer resumes changes nothing."""
+        sensor = self.make_sensor(retries=0)
+        sensor._get_producer_task_status.return_value = producer_state_at_resume
+        sensor._fallback_to_non_watcher_run = MagicMock(return_value=True)
+        context = self.make_context(self.make_xcom_ti(self.UPSTREAM_SKIP_XCOMS))
+
+        sensor.execute_complete(
+            context=context,
+            event={
+                "status": "failed",
+                "reason": WatcherEventReason.NODE_FAILED,
+                "upstream_failure_skip": True,
+                "producer_state": "up_for_retry",
+            },
+        )
+
+        sensor._fallback_to_non_watcher_run.assert_called_once_with(1, context)
+
+    @pytest.mark.parametrize("producer_state", ["failed", "success", "skipped", "up_for_retry"])
+    def test_execute_complete_runs_dbt_on_a_retry_when_the_node_failed(self, producer_state):
+        """A retry that deferred while the producer was running runs dbt once the producer stops, as poke does."""
+        sensor = self.make_sensor(retries=1)
+        sensor._fallback_to_non_watcher_run = MagicMock(return_value=True)
+        context = self.make_context(self.make_xcom_ti(self.REAL_FAILURE_XCOMS, try_number=2))
+
+        sensor.execute_complete(
+            context=context,
+            event={"status": "failed", "reason": WatcherEventReason.NODE_FAILED, "producer_state": producer_state},
+        )
+
+        sensor._fallback_to_non_watcher_run.assert_called_once_with(2, context)
+
+    def test_execute_complete_raises_on_a_retry_when_the_producer_is_still_running(self):
+        sensor = self.make_sensor(retries=1)
+        sensor._get_producer_task_status.return_value = "running"
+        sensor._fallback_to_non_watcher_run = MagicMock()
+        context = self.make_context(self.make_xcom_ti(self.REAL_FAILURE_XCOMS, try_number=2))
+
+        with pytest.raises(AirflowException, match="failed. Review the producer task"):
+            sensor.execute_complete(
+                context=context, event={"status": "failed", "reason": WatcherEventReason.NODE_FAILED}
+            )
+        sensor._fallback_to_non_watcher_run.assert_not_called()
+
+    @pytest.mark.parametrize("producer_state", ["failed", "up_for_retry"])
+    def test_execute_complete_runs_dbt_on_a_retry_when_the_event_has_no_producer_state(self, producer_state):
+        sensor = self.make_sensor(retries=1)
+        sensor._get_producer_task_status.return_value = producer_state
+        sensor._fallback_to_non_watcher_run = MagicMock(return_value=True)
+        context = self.make_context(self.make_xcom_ti(self.REAL_FAILURE_XCOMS, try_number=2))
+
+        sensor.execute_complete(context=context, event={"status": "failed", "reason": WatcherEventReason.NODE_FAILED})
+
+        sensor._fallback_to_non_watcher_run.assert_called_once_with(2, context)
+
     @pytest.mark.parametrize(
         "retries, event",
         [
@@ -2428,6 +2494,18 @@ class TestDbtConsumerWatcherSensor:
             sensor.execute_complete(context=context, event=event)
         sensor._fallback_to_non_watcher_run.assert_not_called()
         sensor._get_producer_task_status.assert_not_called()
+
+    def test_execute_complete_upstream_skip_respects_retries_and_queue(self):
+        sensor = self.make_sensor(retries=1, queue="dbt_consumer")
+        sensor._get_producer_task_status.return_value = "up_for_retry"
+        sensor._fallback_to_non_watcher_run = MagicMock()
+        context = self.make_context(self.make_xcom_ti(self.UPSTREAM_SKIP_XCOMS))
+        event = {"status": "failed", "reason": WatcherEventReason.NODE_FAILED, "upstream_failure_skip": True}
+
+        with patch("cosmos.settings.watcher_dbt_retry_queue", "dbt_retry"):
+            with pytest.raises(AirflowException, match="failed. Review the producer task"):
+                sensor.execute_complete(context=context, event=event)
+        sensor._fallback_to_non_watcher_run.assert_not_called()
 
     @patch("cosmos.operators.local.AbstractDbtLocalBase._override_rtif")
     def test_execute_complete_extracts_compiled_sql(self, mock_override_rtif):
@@ -3731,6 +3809,87 @@ def test_dbt_task_group_watcher_clear_with_downstream_builds_skipped_nodes_witho
     producer = tis[f"{group}.dbt_producer_watcher"]
     assert (producer.state, producer.try_number) == ("failed", 1)
     assert producer.end_date == producer_end_date_before_clear
+
+
+@pytest.mark.skipif(
+    Version("3.0.0") <= AIRFLOW_VERSION < Version("3.2.0"),
+    reason="dag.test() cannot run watcher retries on Airflow 3.0 and 3.1, as explained above.",
+)
+@pytest.mark.skipif(
+    Version(AIRFLOW_VERSION.base_version) >= Version("3.4.0"),
+    reason="Airflow 3.4 hides the XComs of the failed producer attempt, so consumers wait for the producer's retry.",
+)
+@pytest.mark.integration
+def test_dbt_task_group_watcher_builds_nodes_while_producer_awaits_retry(fresh_fail_once_state):
+    """While the producer waits for its own retry, the consumers build what it left failed or skipped (#3001)."""
+    from airflow import DAG
+
+    from cosmos import DbtTaskGroup
+
+    try:
+        from airflow.providers.standard.sensors.python import PythonSensor
+    except ImportError:
+        from airflow.sensors.python import PythonSensor
+
+    group = "watcher_upstream_failure_recovery"
+    producer_task_id = f"{group}.dbt_producer_watcher"
+    consumer_task_ids_dbt_skipped = (f"{group}.model_downstream_run", f"{group}.model_downstream_2_run")
+
+    def is_producer_awaiting_retry(**context):
+        fetch_producer_state = build_producer_state_fetcher(
+            airflow_version=AIRFLOW_VERSION,
+            dag_id=context["ti"].dag_id,
+            run_id=context["run_id"],
+            producer_task_id=producer_task_id,
+            logger=logging.getLogger(__name__),
+        )
+        return fetch_producer_state() == "up_for_retry"
+
+    with DAG(
+        dag_id="watcher_producer_awaiting_retry_test",
+        start_date=datetime(2023, 1, 1),
+        default_args={"retries": 2, "retry_delay": timedelta(seconds=0)},
+        dagrun_timeout=timedelta(seconds=180),
+    ) as dag:
+        dbt_group = DbtTaskGroup(
+            group_id=group,
+            execution_config=ExecutionConfig(
+                execution_mode=ExecutionMode.WATCHER,
+                setup_operator_args={"retries": 1, "retry_delay": timedelta(seconds=60)},
+            ),
+            project_config=ProjectConfig(dbt_project_path=DBT_WATCHER_UPSTREAM_FAILURE_RECOVERY_PATH),
+            profile_config=profile_config,
+            render_config=RenderConfig(emit_datasets=False, test_behavior=TestBehavior.NONE),
+            # A waiting consumer would block dag.test(), so let it time out.
+            operator_args={"deferrable": False, "poke_interval": 1, "timeout": 30},
+        )
+
+        # dag.test() has no task order (apache/airflow#56723), so hold the consumers until the producer has failed.
+        producer_awaiting_retry = PythonSensor(
+            task_id="producer_awaiting_retry",
+            python_callable=is_producer_awaiting_retry,
+            mode="reschedule",
+            poke_interval=1,
+        )
+        for root_task in dbt_group.get_roots():
+            if root_task.task_id.endswith("_done") or root_task.task_id.endswith("dbt_producer_watcher"):
+                continue
+            producer_awaiting_retry >> root_task
+
+    dag_run = new_test_dag(dag, expected_dag_state=DagRunState.SUCCESS)
+
+    tis = {ti.task_id: ti for ti in dag_run.get_task_instances()}
+    producer = tis[producer_task_id]
+    assert (producer.state, producer.try_number) == ("skipped", 2)
+
+    # model_flaky really failed, so it recovers on its own retry.
+    assert (tis[f"{group}.model_flaky_run"].state, tis[f"{group}.model_flaky_run"].try_number) == ("success", 2)
+    for task_id in consumer_task_ids_dbt_skipped:
+        assert (tis[task_id].state, tis[task_id].try_number) == ("success", 1), task_id
+
+    # On Airflow 2, dag.test() sets no start_date on the producer's retry.
+    for task_id in (f"{group}.model_flaky_run", *consumer_task_ids_dbt_skipped):
+        assert tis[task_id].end_date < producer.end_date, f"{task_id} waited for the producer's retry"
 
 
 @pytest.mark.skipif(

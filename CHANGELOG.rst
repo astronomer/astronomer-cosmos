@@ -4,6 +4,10 @@ Changelog
 1.17.0 (Unreleased)
 -------------------
 
+Behaviour Changes
+
+* In deferrable ``ExecutionMode.WATCHER_KUBERNETES``, the producer now fails when the pod succeeded but its log cannot be read after retries, instead of finishing green with incomplete per-model watcher state. Transient log-read errors (HTTP 429, 5xx and connection errors) are retried; permanent errors such as 403 or 404 are not. When the pod itself failed, the original pod error still surfaces and the pod callbacks still run. See #3271.
+
 Breaking Changes
 
 * ``DbtSourceAzureContainerInstanceOperator`` has been removed from ``cosmos.operators.aws_eks``, where it was a misnamed copy of the AWS EKS source freshness operator, so importing it from there now raises ``ImportError``. Use ``DbtSourceAwsEksOperator`` instead, which is now also available as ``cosmos.DbtSourceAwsEksOperator`` and fixes ``ExecutionMode.AWS_EKS`` failing to render dbt ``source`` nodes. The real ``DbtSourceAzureContainerInstanceOperator`` in ``cosmos.operators.azure_container_instance`` is unchanged. See #3163.

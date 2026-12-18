@@ -26,6 +26,7 @@ from cosmos.constants import (
 from cosmos.converter import (
     DbtToAirflowConverter,
     _calculate_manifest_version_hash,
+    load_dbt_graph,
     validate_arguments,
     validate_initial_user_config,
 )
@@ -1765,6 +1766,64 @@ def test_validate_arguments_seed_when_seed_changes_execution_mode(execution_mode
             render_config=render_config,
             task_args={},
         )
+
+
+def test_load_dbt_graph_loads_manifest_project():
+    """With no render config, load_dbt_graph should load the whole manifest and return a DbtGraph whose
+    filtered_nodes cover every model/seed/test in it."""
+    project_config = ProjectConfig(manifest_path=SAMPLE_DBT_MANIFEST, project_name="jaffle_shop")
+    execution_config = ExecutionConfig(dbt_project_path=SAMPLE_DBT_PROJECT)
+
+    dbt_graph = load_dbt_graph(project_config=project_config, execution_config=execution_config)
+
+    assert isinstance(dbt_graph, DbtGraph)
+    assert dbt_graph.load_method == LoadMode.DBT_MANIFEST
+    filtered_ids = set(dbt_graph.filtered_nodes)
+    assert "model.jaffle_shop.customers" in filtered_ids
+    assert "seed.jaffle_shop.raw_customers" in filtered_ids
+
+
+def test_load_dbt_graph_applies_render_config_select():
+    """render_config.select is honored, the same as it is inside DbtToAirflowConverter."""
+    project_config = ProjectConfig(manifest_path=SAMPLE_DBT_MANIFEST, project_name="jaffle_shop")
+    execution_config = ExecutionConfig(dbt_project_path=SAMPLE_DBT_PROJECT)
+    render_config = RenderConfig(select=["tag:test_tag"])
+
+    dbt_graph = load_dbt_graph(
+        project_config=project_config, execution_config=execution_config, render_config=render_config
+    )
+
+    filtered_ids = set(dbt_graph.filtered_nodes)
+    # the two tag:test_tag models (plus their own tests) are kept; everything else is filtered out
+    assert {"model.jaffle_shop.customers", "model.jaffle_shop.orders"} <= filtered_ids
+    assert not any(uid.startswith("model.jaffle_shop.stg_") for uid in filtered_ids)
+    assert not any(uid.startswith("seed.") for uid in filtered_ids)
+
+
+def test_load_dbt_graph_applies_override_configuration():
+    """override_configuration's effects (e.g. RenderConfig.dbt_deps falling back to
+    ProjectConfig.install_dbt_deps) are applied to the copy load_dbt_graph passes to DbtGraph."""
+    project_config = ProjectConfig(manifest_path=SAMPLE_DBT_MANIFEST, project_name="jaffle_shop")
+    execution_config = ExecutionConfig(dbt_project_path=SAMPLE_DBT_PROJECT)
+    render_config = RenderConfig()
+
+    dbt_graph = load_dbt_graph(
+        project_config=project_config, execution_config=execution_config, render_config=render_config
+    )
+
+    assert dbt_graph.render_config.dbt_deps is True
+    # the caller's own RenderConfig is untouched -- load_dbt_graph works on a copy
+    assert render_config.dbt_deps is None
+
+
+def test_load_dbt_graph_rejects_conflicting_project_paths():
+    """ProjectConfig.dbt_project_path and RenderConfig.dbt_project_path are mutually exclusive, same as in
+    DbtToAirflowConverter."""
+    project_config = ProjectConfig(dbt_project_path=SAMPLE_DBT_PROJECT, manifest_path=SAMPLE_DBT_MANIFEST)
+    render_config = RenderConfig(dbt_project_path=SAMPLE_DBT_PROJECT)
+
+    with pytest.raises(CosmosValueError, match="mutually exclusive"):
+        load_dbt_graph(project_config=project_config, render_config=render_config)
 
 
 def _build_altered_jaffle_shop_dag(dag_id, ephemeral_models_as_empty_operator):

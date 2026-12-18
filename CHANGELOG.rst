@@ -14,6 +14,10 @@ Features
 * Accept a Jinja template as the profile mapping ``conn_id``, rendered when each task runs, so the connection can come from a DAG param or ``dag_run.conf``. Supported with ``ExecutionMode.LOCAL``, ``VIRTUALENV`` and ``WATCHER``, and with ``AIRFLOW_ASYNC`` on BigQuery, by @tatiana in #3198
 * Add the ``[cosmos] emit_assets`` Airflow setting (``AIRFLOW__COSMOS__EMIT_ASSETS``), the default for whether Cosmos operators emit Airflow Assets (Datasets in Airflow 2), so emission can be turned off across a whole deployment. Defaults to ``True``, so nothing changes unless it is set, by @vincentpwls in #3238
 
+Bug Fixes
+
+* Call ``on_warning_callback`` for ``TestBehavior.AFTER_EACH`` test warnings and source freshness warnings in ``ExecutionMode.WATCHER``, ``WATCHER_KUBERNETES`` and ``WATCHER_GCP_GKE``, including when a ``WATCHER`` test or source task reruns dbt on retry or clear. Previously the callback was never called in watcher mode. The task still succeeds on a warning. ``TestBehavior.BUILD`` is unchanged, because watcher mode has no build consumer, by @neo-bumblebee-ai in #3243
+
 1.16.1 (2026-12-17)
 -------------------
 

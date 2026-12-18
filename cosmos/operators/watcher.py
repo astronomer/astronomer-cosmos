@@ -9,7 +9,12 @@ from typing import TYPE_CHECKING, Any
 
 from airflow.exceptions import AirflowException
 
-from cosmos.operators._watcher.aggregation import ResultsTestsPerModel, TestsPerModel
+from cosmos.operators._watcher.aggregation import (
+    ResultsTestsPerModel,
+    TestsPerModel,
+    TestWarningsPerModel,
+    flush_pending_test_aggregates,
+)
 
 try:
     # Airflow 3.1 onwards
@@ -31,6 +36,11 @@ from cosmos.constants import (
 )
 from cosmos.dataset import get_dataset_namespace
 from cosmos.dbt.graph import DbtNode
+from cosmos.dbt.parser.output import (
+    extract_freshness_warn_msg,
+    extract_log_issues,
+    parse_number_of_warnings_subprocess,
+)
 from cosmos.dbt.runner import dbt_event_to_json
 from cosmos.exceptions import CosmosValueError
 from cosmos.log import get_logger
@@ -79,6 +89,54 @@ except ImportError:  # pragma: no cover
     from airflow.models.abstractoperator import DEFAULT_QUEUE  # type: ignore[no-redef]
 
 logger = get_logger(__name__)
+
+
+def _freshness_warning_payload(result: dict[str, Any]) -> dict[str, list[str]] | None:
+    """``test_names`` / ``test_results`` for a source freshness result whose status is ``warn``.
+
+    ``sources.json`` (dbt 1.9 ``SourceFreshnessOutput``) has no message. The text dbt prints is
+    ``WARN freshness of <source>``, which is what the callback receives. A ``message`` field is
+    used when a dbt version writes one. dbt 2 reports the status as ``Warn``.
+    """
+    if normalize_dbt_node_status(result.get("status")) != DbtNodeStatus.WARN:
+        return None
+    unique_id = result.get("unique_id")
+    name = ""
+    if isinstance(unique_id, str) and unique_id:
+        try:
+            name = DbtNode.get_resource_name_from_unique_id(unique_id)
+        except ValueError:
+            name = unique_id
+    raw_message = result.get("message")
+    if isinstance(raw_message, str) and raw_message.strip():
+        message = raw_message.strip()
+    elif name:
+        message = f"WARN freshness of {name}"
+    else:
+        message = "warn"
+    return {"test_names": [name or "source"], "test_results": [message]}
+
+
+def _test_warnings_from_result(invocation_mode: InvocationMode | None, result: Any) -> tuple[list[str], list[str]]:
+    """Warned test names and messages from a ``dbt test`` run, read the way ``DbtTestLocalOperator`` reads them."""
+    if result is None:
+        return [], []
+    if invocation_mode == InvocationMode.DBT_RUNNER:
+        if dbt_runner.parse_number_of_warnings(result) == 0:
+            return [], []
+        return dbt_runner.extract_message_by_status(result)
+    if parse_number_of_warnings_subprocess(result) == 0:
+        return [], []
+    return extract_log_issues(result.full_output)
+
+
+def _source_warnings_from_result(invocation_mode: InvocationMode | None, result: Any) -> tuple[list[str], list[str]]:
+    """Warned source names and messages from a ``dbt source freshness`` run, as ``DbtSourceLocalOperator`` reads them."""
+    if result is None:
+        return [], []
+    if invocation_mode == InvocationMode.DBT_RUNNER:
+        return dbt_runner.extract_message_by_status(result)
+    return extract_freshness_warn_msg(result)
 
 
 def _default_freshness_callback(
@@ -235,6 +293,9 @@ class DbtProducerWatcherOperator(DbtBuildMixin, DbtLocalBaseOperator):
         task_id = kwargs.pop("task_id", PRODUCER_WATCHER_TASK_ID)
         self.tests_per_model: TestsPerModel = kwargs.pop("tests_per_model", {})
         self.test_results_per_model: ResultsTestsPerModel = {}
+        self.test_warnings_per_model: TestWarningsPerModel = {}
+        # Models whose test aggregate waits for a warned test's ``run_result`` message (DBT_RUNNER only).
+        self._pending_run_result_models: set[str] = set()
         self._check_source_freshness: bool = kwargs.pop("_check_source_freshness", False)
         self._should_generate_model_uris: bool = kwargs.pop(
             "_should_generate_model_uris", kwargs.get("emit_datasets", settings.emit_assets)
@@ -275,12 +336,19 @@ class DbtProducerWatcherOperator(DbtBuildMixin, DbtLocalBaseOperator):
     def _handle_datasets(self, context: Context) -> None:
         """No-op override: consumer tasks handle their own dataset emission in WATCHER mode."""
 
-    def _make_parse_callable(self) -> Callable[[str, Any], None]:
-        """Returns store_dbt_resource_status_from_log with the operator's test maps pre-bound."""
+    def _make_parse_callable(self, defer_warned_test_aggregates: bool = False) -> Callable[[str, Any], None]:
+        """Returns store_dbt_resource_status_from_log with the operator's test maps pre-bound.
+
+        :param defer_warned_test_aggregates: Hold a test aggregate with a warned test until dbt reports the
+            warning's ``run_result`` message. Only the dbtRunner path receives that message (``NodeFinished``
+            is debug-level and not on stdout), so the subprocess path leaves this off.
+        """
         return functools.partial(
             store_dbt_resource_status_from_log,
             tests_per_model=self.tests_per_model,
             test_results_per_model=self.test_results_per_model,
+            test_warnings_per_model=self.test_warnings_per_model,
+            pending_run_result_models=self._pending_run_result_models if defer_warned_test_aggregates else None,
             model_outlet_uris=self._model_outlet_uris,
             dataset_namespace=self._dataset_namespace,
             should_generate_model_uris=self._should_generate_model_uris,
@@ -345,7 +413,7 @@ class DbtProducerWatcherOperator(DbtBuildMixin, DbtLocalBaseOperator):
                     "does not support. Use InvocationMode.SUBPROCESS, or leave invocation_mode unset."
                 )
             extra_kwargs: dict[str, Any] = {"project_dir": cwd, "context": context}
-            parse = self._make_parse_callable()
+            parse = self._make_parse_callable(defer_warned_test_aggregates=True)
             # Collect callback errors rather than raising inside the callback: dbt catches
             # exceptions raised by callbacks and wraps them as GenericExceptionOnRun, which
             # would cause the build to emit spurious failures but potentially still succeed.
@@ -363,8 +431,17 @@ class DbtProducerWatcherOperator(DbtBuildMixin, DbtLocalBaseOperator):
                         callback_error.append(e)
 
             self._dbt_runner_callbacks = [*(self._dbt_runner_callbacks or []), _event_callback]
-            with contextlib.redirect_stdout(_StdoutFilter()):
-                result = super().run_dbt_runner(command, env, cwd, **kwargs)
+            try:
+                with contextlib.redirect_stdout(_StdoutFilter()):
+                    result = super().run_dbt_runner(command, env, cwd, **kwargs)
+            finally:
+                flush_pending_test_aggregates(
+                    self._pending_run_result_models,
+                    self.tests_per_model,
+                    self.test_results_per_model,
+                    self.test_warnings_per_model,
+                    context["ti"],
+                )
             if callback_error:
                 raise callback_error[0]
             return result
@@ -447,10 +524,14 @@ class DbtProducerWatcherOperator(DbtBuildMixin, DbtLocalBaseOperator):
             status = result.get("status")
             if unique_id and status:
                 uid_key = unique_id.replace(".", "__")
+                value: dict[str, Any] = {"status": status, "outlet_uris": []}
+                warning = _freshness_warning_payload(result)
+                if warning is not None:
+                    value["warning"] = warning
                 safe_xcom_push(
                     task_instance=ti,
                     key=f"{uid_key}_status",
-                    value={"status": status, "outlet_uris": []},
+                    value=value,
                 )
 
     def _apply_source_freshness(self, context: Context) -> None:
@@ -611,7 +692,8 @@ class DbtSourceWatcherOperator(BaseConsumerSensor, DbtSourceLocalOperator):
     ``dbt source freshness`` and pushes per-source status to XCom.
     This sensor reads that status.  On retry (or when the producer did
     not provide a result) it falls back to running ``dbt source freshness``
-    locally for its specific source.
+    locally for its specific source, and calls ``on_warning_callback`` when
+    that run warns.
     """
 
     template_fields: tuple[str, ...] = BaseConsumerSensor.template_fields + DbtSourceLocalOperator.template_fields  # type: ignore[operator]
@@ -631,8 +713,10 @@ class DbtSourceWatcherOperator(BaseConsumerSensor, DbtSourceLocalOperator):
         )
         resource_name = DbtNode.get_resource_name_from_unique_id(self.model_unique_id)
         cmd_flags = ["--select", f"source:{resource_name}"]
-        self.build_and_run_cmd(context, cmd_flags=cmd_flags)
+        result = self.build_and_run_cmd(context, cmd_flags=cmd_flags)
         self.log.info("dbt source freshness completed successfully on retry for source '%s'", self.model_unique_id)
+        if self.on_warning_callback is not None:
+            self._call_on_warning_callback(context, *_source_warnings_from_result(self.invocation_mode, result))
         return True
 
 
@@ -669,14 +753,19 @@ class DbtTestWatcherOperator(DbtConsumerWatcherSensor):
     and up to ``MAX_FAILED_TESTS_IN_SUMMARY`` ``failed_tests`` unique_ids.
 
     This sensor polls that key, logs the summary and:
-    * returns success when ``status`` is ``"pass"``,
+    * returns success when ``status`` is ``"pass"`` (a ``warn`` test counts as a pass),
     * raises ``AirflowException`` when ``status`` is ``"fail"``.
+
+    When the aggregate includes warned tests and ``on_warning_callback`` is set, the callback is
+    invoked with ``test_names`` and ``test_results`` before the sensor succeeds. The same happens
+    on the deferred ``execute_complete`` path.
 
     Deferral is fully supported: the ``WatcherTrigger`` receives
     ``is_test_sensor=True`` and polls the correct aggregated key.
 
     On manual clear from the Airflow UI or Airflow-level retry, the sensor falls
-    back to running ``dbt test --select <model>`` locally for this specific model.
+    back to running ``dbt test --select <model>`` locally for this specific model,
+    and calls ``on_warning_callback`` for the tests of that run that warned.
     """
 
     template_fields: tuple[str, ...] = DbtConsumerWatcherSensor.template_fields
@@ -711,6 +800,8 @@ class DbtTestWatcherOperator(DbtConsumerWatcherSensor):
 
         model_selector = DbtNode.get_resource_name_from_unique_id(self.model_unique_id)
         cmd_flags = ["--select", model_selector]
-        self.build_and_run_cmd(context, cmd_flags=cmd_flags)
+        result = self.build_and_run_cmd(context, cmd_flags=cmd_flags)
         self.log.info("dbt test completed successfully for model '%s'", self.model_unique_id)
+        if self.on_warning_callback is not None:
+            self._call_on_warning_callback(context, *_test_warnings_from_result(self.invocation_mode, result))
         return True

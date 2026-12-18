@@ -1864,6 +1864,40 @@ def test_dbt_dag_honors_on_warning_callback_from_operator_args(test_behavior, ex
         assert task.on_warning_callback is on_warning_callback, task.task_id
 
 
+def test_dbt_dag_watcher_stores_on_warning_callback_on_test_and_source_tasks():
+    """Watcher consumers keep the callback that local, virtualenv and kubernetes operators already honor."""
+    from cosmos.operators.watcher import DbtRunWatcherOperator, DbtSourceWatcherOperator, DbtTestWatcherOperator
+
+    on_warning_callback = MagicMock()
+    dag = DbtDag(
+        dag_id="watcher_on_warning_callback",
+        start_date=datetime(2024, 4, 16),
+        project_config=ProjectConfig(
+            dbt_project_path=ALTERED_JAFFLE_SHOP_DBT_PROJECT,
+            manifest_path=ALTERED_JAFFLE_SHOP_DBT_PROJECT / "target" / "manifest.json",
+        ),
+        execution_config=ExecutionConfig(execution_mode=ExecutionMode.WATCHER),
+        render_config=RenderConfig(
+            load_method=LoadMode.DBT_MANIFEST,
+            test_behavior=TestBehavior.AFTER_EACH,
+            source_rendering_behavior=SourceRenderingBehavior.ALL,
+            emit_datasets=False,
+        ),
+        profile_config=sample_profile_config,
+        on_warning_callback=on_warning_callback,
+    )
+    test_tasks = [task for task in dag.tasks if isinstance(task, DbtTestWatcherOperator)]
+    source_tasks = [task for task in dag.tasks if isinstance(task, DbtSourceWatcherOperator)]
+    run_tasks = [task for task in dag.tasks if isinstance(task, DbtRunWatcherOperator)]
+    assert test_tasks
+    assert source_tasks
+    assert run_tasks
+    for task in [*test_tasks, *source_tasks]:
+        assert task.on_warning_callback is on_warning_callback, task.task_id
+    for task in run_tasks:
+        assert task.on_warning_callback is None, task.task_id
+
+
 @pytest.mark.parametrize(
     "operator_args, expected_emit_datasets",
     [

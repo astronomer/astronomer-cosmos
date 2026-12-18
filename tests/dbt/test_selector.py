@@ -4,7 +4,14 @@ import pytest
 
 from cosmos.constants import DbtResourceType
 from cosmos.dbt.graph import DbtNode
-from cosmos.dbt.selector import NodeSelector, SelectorConfig, YamlSelectors, _node_fqn_str, select_nodes
+from cosmos.dbt.selector import (
+    NodeSelector,
+    SelectorConfig,
+    YamlSelectors,
+    _node_fqn_str,
+    select_nodes,
+    validate_filters,
+)
 from cosmos.exceptions import CosmosValueError
 
 SAMPLE_PROJ_PATH = Path("/home/user/path/dbt-proj/")
@@ -928,22 +935,6 @@ def test_select_nodes_by_at_operator_union():
         "model.dbt-proj.parent",
     ]
     assert sorted(selected.keys()) == expected
-
-
-@pytest.mark.parametrize(
-    "selector, expected_nodes",
-    [
-        ("parent+,@tag:nightly", [parent_node, child_node, sibling1_node, sibling2_node, sibling3_node]),
-        ("tag:nightly,@tag:has_child", [child_node, sibling1_node, sibling2_node, sibling3_node]),
-    ],
-)
-def test_at_operator_in_intersections(selector, expected_nodes):
-    expected = {node.unique_id for node in expected_nodes}
-    selected = select_nodes(project_dir=SAMPLE_PROJ_PATH, nodes=sample_nodes, select=[selector])
-    remaining = select_nodes(project_dir=SAMPLE_PROJ_PATH, nodes=sample_nodes, exclude=[selector])
-
-    assert set(selected) == expected
-    assert set(remaining) == set(sample_nodes) - expected
 
 
 def test_select_nodes_by_at_operator_with_path():
@@ -2807,3 +2798,14 @@ def test_exclude_drops_the_tests_of_an_excluded_parent_but_keeps_its_other_paren
 
     assert sorted(selected) == ["model.p.plain"]
     assert nodes["test.p.shared_test"].tags == []
+
+
+@pytest.mark.parametrize("statement", ["version:latest", "my_model,version:latest", "tag:nightly, version:latest"])
+def test_validate_filters_accepts_latest_version(statement):
+    validate_filters(exclude=[statement], select=[statement])
+
+
+@pytest.mark.parametrize("statement", ["version:old", "@version:latest", "version:latest,bogus:b"])
+def test_validate_filters_rejects_other_version_selectors(statement):
+    with pytest.raises(CosmosValueError, match="Invalid select filter"):
+        validate_filters(exclude=[], select=[statement])

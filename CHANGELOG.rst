@@ -15,6 +15,7 @@ Behaviour Changes
 
 Features
 
+* Support the ``version:latest`` selector in ``RenderConfig.select`` and ``RenderConfig.exclude`` under ``LoadMode.DBT_MANIFEST``, alone or in an intersection such as ``dim_customers,version:latest``. It matches the model versions whose ``version`` equals the model's ``latest_version``, as dbt does. Previously such a filter raised ``Invalid select filter``. ``LoadMode.CUSTOM`` raises an error for it, because it does not read model versions. See #2474.
 * Accept a Jinja template as the profile mapping ``conn_id``, rendered when each task runs, so the connection can come from a DAG param or ``dag_run.conf``. Supported with ``ExecutionMode.LOCAL``, ``VIRTUALENV`` and ``WATCHER``, and with ``AIRFLOW_ASYNC`` on BigQuery, by @tatiana in #3198
 
 Bug Fixes

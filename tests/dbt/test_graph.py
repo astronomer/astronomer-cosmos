@@ -2246,21 +2246,7 @@ def test_tag_selected_node_test_exist():
             assert node.has_non_detached_test is True
 
 
-@pytest.mark.parametrize(
-    "selector, expected",
-    [
-        ("customers,version:latest", {"model.model_version.customers.v1"}),
-        (
-            "version:latest",
-            {
-                "model.model_version.customers.v1",
-                "model.model_version.stg_customers.v2",
-                "model.model_version.stg_orders.v1",
-            },
-        ),
-    ],
-)
-def test_manifest_selects_declared_latest_versions(tmp_path, selector, expected):
+def _load_model_version_manifest(tmp_path, select=None, exclude=None):
     # dbt treats version 1 as latest when latest_version is 1.0, even if v2 exists.
     manifest = json.loads(SAMPLE_MANIFEST_MODEL_VERSION.read_text())
     for version in (1, 2):
@@ -2270,13 +2256,74 @@ def test_manifest_selects_declared_latest_versions(tmp_path, selector, expected)
     project_path = DBT_PROJECTS_ROOT_DIR / "model_version"
     dbt_graph = DbtGraph(
         project=ProjectConfig(dbt_project_path=project_path, manifest_path=manifest_path),
-        render_config=RenderConfig(select=[selector]),
+        render_config=RenderConfig(select=select or [], exclude=exclude or []),
         execution_config=ExecutionConfig(dbt_project_path=project_path),
     )
-
     dbt_graph.load_from_dbt_manifest()
+    return dbt_graph
+
+
+LATEST_VERSION_MODELS = {
+    "model.model_version.customers.v1",
+    "model.model_version.stg_customers.v2",
+    "model.model_version.stg_orders.v1",
+}
+
+
+@pytest.mark.parametrize(
+    "selector, expected",
+    [
+        ("customers,version:latest", {"model.model_version.customers.v1"}),
+        ("customers, version:latest", {"model.model_version.customers.v1"}),
+        ("version:latest", LATEST_VERSION_MODELS),
+        # Unversioned models (orders, stg_payments) never match.
+        ("orders,version:latest", set()),
+    ],
+)
+def test_manifest_selects_declared_latest_versions(tmp_path, selector, expected):
+    dbt_graph = _load_model_version_manifest(tmp_path, select=[selector])
 
     assert set(dbt_graph.filtered_nodes) == expected
+
+
+def test_manifest_excludes_declared_latest_versions(tmp_path):
+    dbt_graph = _load_model_version_manifest(tmp_path, exclude=["version:latest"])
+
+    remaining = set(dbt_graph.filtered_nodes)
+    assert remaining.isdisjoint(LATEST_VERSION_MODELS)
+    # Older versions and unversioned models stay.
+    assert {
+        "model.model_version.customers.v2",
+        "model.model_version.stg_customers.v1",
+        "model.model_version.orders",
+        "model.model_version.stg_payments",
+    } <= remaining
+    # Tests of an excluded model go with it; tests of the models that stay are kept.
+    excluded_parent_tests = {
+        node_id
+        for node_id, node in dbt_graph.nodes.items()
+        if node.resource_type == DbtResourceType.TEST and set(node.depends_on) & LATEST_VERSION_MODELS
+    }
+    assert excluded_parent_tests
+    assert remaining.isdisjoint(excluded_parent_tests)
+    assert "test.model_version.not_null_orders_order_id.cf6c17daed" in remaining
+
+
+@pytest.mark.parametrize(
+    "render_config_kwargs", [{"select": ["customers,version:latest"]}, {"exclude": ["version:latest"]}]
+)
+def test_load_via_custom_parser_rejects_latest_version_selector(render_config_kwargs):
+    """LoadMode.CUSTOM does not read model versions, so version:latest would silently match nothing."""
+    dbt_graph = DbtGraph(
+        render_config=RenderConfig(
+            load_method=LoadMode.CUSTOM,
+            source_rendering_behavior=SOURCE_RENDERING_BEHAVIOR,
+            **render_config_kwargs,
+        ),
+        project=MagicMock(),
+    )
+    with pytest.raises(CosmosLoadDbtException, match="version:latest selector is not supported"):
+        dbt_graph.load(method=LoadMode.CUSTOM)
 
 
 @pytest.mark.integration

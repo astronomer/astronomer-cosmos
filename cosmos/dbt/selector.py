@@ -358,7 +358,7 @@ class GraphSelector:
                     {node_id for node_id, node in nodes.items() if node.config.get("group") == group_selection}
                 )
 
-        elif self.node_name == LATEST_VERSION_SELECTOR:
+        elif self.node_name.strip() == LATEST_VERSION_SELECTOR:
             root_nodes.update(
                 node_id
                 for node_id, node in nodes.items()
@@ -1582,27 +1582,32 @@ def validate_filters(exclude: list[str], select: list[str]) -> None:
     """
     Validate select and exclude filters.
     """
-    supported_prefixes = (
-        PATH_SELECTOR,
-        TAG_SELECTOR,
-        FQN_SELECTOR,
-        RESOURCE_TYPE_SELECTOR,
-        EXCLUDE_RESOURCE_TYPE_SELECTOR,
-        SOURCE_SELECTOR,
-        EXPOSURE_SELECTOR,
-        PACKAGE_SELECTOR,
-        GROUP_SELECTOR,
-    )
-    for filter_type, statements in (("select", select), ("exclude", exclude)):
-        for statement in statements:
-            for selector in statement.split(","):
-                item = selector.removeprefix(AT_SELECTOR)
-                if (
-                    ":" not in item
-                    or item.startswith(supported_prefixes)
-                    or item == LATEST_VERSION_SELECTOR
-                    or PLUS_SELECTOR in item
-                    or _is_supported_config_selector(item)
-                ):
-                    continue
+    filters = [["select", select], ["exclude", exclude]]
+    for filter_type, filter in filters:
+        for statement in filter:
+            # ``version:latest`` items are accepted on their own, so ``my_model,version:latest`` passes. The rest of
+            # the statement goes through the checks below unchanged.
+            filter_parameter = ",".join(
+                item for item in statement.split(",") if item.strip() != LATEST_VERSION_SELECTOR
+            )
+            if (
+                filter_parameter.startswith(PATH_SELECTOR)
+                or filter_parameter.startswith(TAG_SELECTOR)
+                or filter_parameter.startswith(FQN_SELECTOR)
+                or filter_parameter.startswith(RESOURCE_TYPE_SELECTOR)
+                or filter_parameter.startswith(EXCLUDE_RESOURCE_TYPE_SELECTOR)
+                or filter_parameter.startswith(SOURCE_SELECTOR)
+                or filter_parameter.startswith(EXPOSURE_SELECTOR)
+                or filter_parameter.startswith(PACKAGE_SELECTOR)
+                or filter_parameter.startswith(GROUP_SELECTOR)
+                or PLUS_SELECTOR in filter_parameter
+                or _is_supported_config_selector(filter_parameter)
+            ):
+                continue
+            elif ":" in filter_parameter:
                 raise CosmosValueError(f"Invalid {filter_type} filter: {statement}")
+
+
+def uses_latest_version_selector(statements: list[str]) -> bool:
+    """True if any comma-separated item of ``statements`` is ``version:latest``."""
+    return any(item.strip() == LATEST_VERSION_SELECTOR for statement in statements for item in statement.split(","))

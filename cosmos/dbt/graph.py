@@ -68,7 +68,13 @@ from cosmos.dbt.project import (
     has_non_empty_dependencies_file,
     remove_dags_folder_from_pythonpath,
 )
-from cosmos.dbt.selector import YamlSelectors, get_nodes_from_subset, select_node_ids, select_nodes
+from cosmos.dbt.selector import (
+    YamlSelectors,
+    get_nodes_from_subset,
+    select_node_ids,
+    select_nodes,
+    uses_latest_version_selector,
+)
 from cosmos.fs import _calculate_file_checksum
 from cosmos.log import get_logger
 
@@ -1161,6 +1167,12 @@ class DbtGraph:
         if self.render_config.selector:
             raise CosmosLoadDbtException(
                 "RenderConfig.selector is not yet supported when loading dbt projects using the LoadMode.CUSTOM parser."
+            )
+
+        if uses_latest_version_selector(self.render_config.select + self.render_config.exclude):
+            raise CosmosLoadDbtException(
+                "The version:latest selector is not supported when loading dbt projects using the LoadMode.CUSTOM"
+                " parser, which does not read model versions. Use LoadMode.DBT_MANIFEST or LoadMode.DBT_LS instead."
             )
 
         if not self.render_config.project_path or not self.execution_config.project_path:

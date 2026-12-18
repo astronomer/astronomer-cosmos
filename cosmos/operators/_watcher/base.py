@@ -20,6 +20,7 @@ from cosmos.constants import (
     PRODUCER_WATCHER_TASK_ID,
     WATCHER_TASK_WEIGHT_RULE,
 )
+from cosmos.dataset import get_asset_event_extra_from_dbt_event
 from cosmos.dbt.graph import DbtNode
 from cosmos.listeners.dag_run_listener import EventStatus
 from cosmos.log import get_logger
@@ -369,13 +370,27 @@ def _track_node_skipped_by_dbt_v2(log_line: dict[str, Any], upstream_failure_ski
         upstream_failure_skipped_ids.add(data["unique_id"])
 
 
+def _asset_extra_from_log_line(log_line: dict[str, Any]) -> dict[str, Any]:
+    """Asset event ``extra`` of a node, or none: metadata must never fail the producer or hide a dbt error."""
+    try:
+        return get_asset_event_extra_from_dbt_event(log_line)
+    except Exception:
+        logger.warning("Unable to read dbt metadata for the asset event; emitting it without it.", exc_info=True)
+        return {}
+
+
 def _node_status_xcom_value(
-    dbt_node_status: Any, outlet_uris: list[str], is_upstream_failure_skip: bool
+    dbt_node_status: Any,
+    outlet_uris: list[str],
+    is_upstream_failure_skip: bool,
+    asset_extra: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """The ``<unique_id>_status`` XCom value. An upstream-failure skip is marked, since dbt never ran the node (#3023)."""
     status_value: dict[str, Any] = {"status": dbt_node_status, "outlet_uris": outlet_uris}
     if is_upstream_failure_skip:
         status_value["upstream_failure_skip"] = True
+    if asset_extra:
+        status_value["asset_extra"] = asset_extra
     return status_value
 
 
@@ -482,11 +497,14 @@ def store_dbt_resource_status_from_log(
                     outlet_uris = _resolve_outlet_uris(
                         unique_id, node_info, model_outlet_uris, dataset_namespace, extra_kwargs.get("project_dir")
                     )
+                asset_extra = (
+                    _asset_extra_from_log_line(log_line) if outlet_uris and AIRFLOW_VERSION.major >= 3 else None
+                )
 
                 safe_xcom_push(
                     task_instance=context["ti"],
                     key=get_status_xcom_key(unique_id),
-                    value=_node_status_xcom_value(dbt_node_status, outlet_uris, is_upstream_failure_skip),
+                    value=_node_status_xcom_value(dbt_node_status, outlet_uris, is_upstream_failure_skip, asset_extra),
                 )
 
             # Extract and push compiled_sql for models (centralised for both subprocess and node-event)
@@ -621,6 +639,8 @@ class BaseConsumerSensor(BaseSensorOperator):
         model_selector = DbtNode.get_resource_name_from_unique_id(self.model_unique_id)
         cmd_flags = extra_flags + ["--select", model_selector]
 
+        # The producer's metadata describes its own run of the node, not the build below.
+        self._asset_extra: dict[str, Any] = {}
         self.build_and_run_cmd(context, cmd_flags=cmd_flags)  # type: ignore[attr-defined]
 
         logger.info("dbt run completed successfully on retry for model '%s'", self.model_unique_id)
@@ -722,9 +742,15 @@ class BaseConsumerSensor(BaseSensorOperator):
         else:
             from airflow.datasets import Dataset as Asset  # type: ignore[no-redef]
 
-        outlets = [Asset(uri=uri) for uri in outlet_uris]
-        logger.info("Emitting %d dataset(s) for model '%s': %s", len(outlets), self.model_unique_id, outlet_uris)
-        register_dataset_on_task(self, [], outlets, context)
+        # A fallback build in a local consumer already emitted its outlets, with the metadata of that build.
+        emitted_uris: set[str] = getattr(self, "_emitted_outlet_uris", set())
+        outlets = [outlet for outlet in (Asset(uri=uri) for uri in outlet_uris) if outlet.uri not in emitted_uris]
+        if not outlets:
+            return
+        emitted = [outlet.uri for outlet in outlets]
+        logger.info("Emitting %d dataset(s) for model '%s': %s", len(outlets), self.model_unique_id, emitted)
+        asset_extra = getattr(self, "_asset_extra", {})
+        register_dataset_on_task(self, [], outlets, context, {outlet.uri: asset_extra for outlet in outlets})
 
         if settings.enable_uri_xcom:
             context["ti"].xcom_push(key="uri", value=outlet_uris)
@@ -732,6 +758,7 @@ class BaseConsumerSensor(BaseSensorOperator):
     def execute_complete(self, context: Context, event: dict[str, Any]) -> None:
         # Extract outlet URIs from the trigger event before handling status.
         self._outlet_uris = event.get("outlet_uris", [])
+        self._asset_extra = event.get("asset_extra", {})
         self._process_completion_event(context, event)
         # Reaching here without raising means the model succeeded, so emit its datasets.
         self._emit_datasets(context)
@@ -875,6 +902,7 @@ class BaseConsumerSensor(BaseSensorOperator):
         if xcom_val is None:
             return None
         self._outlet_uris = xcom_val.get("outlet_uris", [])
+        self._asset_extra = xcom_val.get("asset_extra", {})
         self._upstream_failure_skip = bool(xcom_val.get("upstream_failure_skip"))
         return xcom_val.get("status")
 

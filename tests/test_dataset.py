@@ -16,10 +16,14 @@ except ImportError:
 from cosmos.dataset import (
     compute_model_outlet_uris,
     construct_dataset_uri,
+    get_asset_event_extra_from_dbt_event,
+    get_asset_event_extras_from_run_results,
     get_dataset_alias_name,
     get_dataset_namespace,
     make_dataset_uri_builder,
+    register_dataset_on_task,
 )
+from tests.utils import AIRFLOW_VERSION
 
 START_DATE = datetime(2024, 4, 16)
 example_dag = DAG("dag", start_date=START_DATE)
@@ -631,3 +635,273 @@ class TestComputeModelOutletUris:
 
         result = compute_model_outlet_uris(str(manifest_path), "postgres://host:5432")
         assert result == {}
+
+
+def _run_result(unique_id: str, relation_name: str | None, adapter_response: dict) -> dict:
+    return {
+        "status": "success",
+        "execution_time": 0.25,
+        "adapter_response": adapter_response,
+        "unique_id": unique_id,
+        "relation_name": relation_name,
+        "timing": [{"name": "execute", "started_at": "2026-01-01T00:00:00Z", "completed_at": "2026-01-01T00:00:01Z"}],
+        "compiled_code": "select 1",
+    }
+
+
+class TestGetAssetEventExtrasFromRunResults:
+    @staticmethod
+    def _write(tmp_path, results: list[dict]):
+        path = tmp_path / "run_results.json"
+        path.write_text(json.dumps({"metadata": {"invocation_id": "inv-1"}, "results": results}))
+        return path
+
+    @pytest.mark.parametrize(
+        "relation_name, adapter_response, expected_relation, expected_adapter_extra",
+        [
+            pytest.param(
+                '"postgres"."public"."customers"',
+                {"_message": "SELECT 100", "code": "SELECT", "rows_affected": 100},
+                "postgres.public.customers",
+                {"dbt_adapter_message": "SELECT 100", "dbt_adapter_code": "SELECT", "dbt_rows_affected": 100},
+                id="postgres-table",
+            ),
+            pytest.param(
+                '"postgres"."public"."stg_customers"',
+                {"_message": "CREATE VIEW", "code": "CREATE VIEW", "rows_affected": -1},
+                "postgres.public.stg_customers",
+                {"dbt_adapter_message": "CREATE VIEW", "dbt_adapter_code": "CREATE VIEW"},
+                id="unknown-rows-affected-left-out",
+            ),
+            pytest.param(
+                "`my-project`.`analytics`.`orders`",
+                {
+                    "_message": "CREATE TABLE (99.0 rows, 2.1 KiB processed)",
+                    "code": "CREATE TABLE",
+                    "rows_affected": 99,
+                    "bytes_processed": 2150,
+                    "bytes_billed": 10485760,
+                    "slot_ms": 120,
+                    "job_id": "job-1",
+                    "location": "US",
+                },
+                "my-project.analytics.orders",
+                {
+                    "dbt_adapter_message": "CREATE TABLE (99.0 rows, 2.1 KiB processed)",
+                    "dbt_adapter_code": "CREATE TABLE",
+                    "dbt_rows_affected": 99,
+                    "dbt_bytes_processed": 2150,
+                    "dbt_bytes_billed": 10485760,
+                    "dbt_slot_ms": 120,
+                    "dbt_job_id": "job-1",
+                },
+                id="bigquery",
+            ),
+            pytest.param(
+                "[DB].[dbo].[Orders]",
+                {"_message": "SUCCESS 1", "code": "SUCCESS", "rows_affected": 1, "query_id": "01b2"},
+                "db.dbo.orders",
+                {
+                    "dbt_adapter_message": "SUCCESS 1",
+                    "dbt_adapter_code": "SUCCESS",
+                    "dbt_rows_affected": 1,
+                    "dbt_query_id": "01b2",
+                },
+                id="bracket-quoting-and-query-id",
+            ),
+        ],
+    )
+    def test_extra_by_relation(
+        self, tmp_path, relation_name, adapter_response, expected_relation, expected_adapter_extra
+    ):
+        path = self._write(tmp_path, [_run_result("model.pkg.orders", relation_name, adapter_response)])
+
+        result = get_asset_event_extras_from_run_results(path, {"model.pkg.orders": "table"})
+
+        assert result == {
+            expected_relation: {
+                "dbt_unique_id": "model.pkg.orders",
+                "dbt_resource_type": "model",
+                "dbt_materialization": "table",
+                "dbt_relation_name": relation_name,
+                "dbt_execution_time_seconds": 0.25,
+                "dbt_invocation_id": "inv-1",
+                **expected_adapter_extra,
+            }
+        }
+
+    @pytest.mark.parametrize(
+        "unique_id, relation_name",
+        [
+            pytest.param("test.pkg.not_null_orders_id", '"db"."public"."not_null_orders_id"', id="test"),
+            pytest.param("model.pkg.ephemeral", None, id="no-relation"),
+        ],
+    )
+    def test_skips_nodes_without_asset(self, tmp_path, unique_id, relation_name):
+        path = self._write(tmp_path, [_run_result(unique_id, relation_name, {})])
+
+        assert get_asset_event_extras_from_run_results(path) == {}
+
+    def test_materialization_left_out_when_unknown(self, tmp_path):
+        path = self._write(tmp_path, [_run_result("seed.pkg.raw", '"db"."public"."raw"', {})])
+
+        extra = get_asset_event_extras_from_run_results(path)["db.public.raw"]
+
+        assert "dbt_materialization" not in extra
+        assert extra["dbt_resource_type"] == "seed"
+
+    @pytest.mark.parametrize("content", [None, "not json"], ids=["missing", "invalid"])
+    def test_unreadable_run_results(self, tmp_path, content):
+        path = tmp_path / "run_results.json"
+        if content is not None:
+            path.write_text(content)
+
+        assert get_asset_event_extras_from_run_results(path) == {}
+
+    @pytest.mark.parametrize("status", ["error", "skipped", "partial success", None])
+    def test_skips_nodes_that_did_not_succeed(self, tmp_path, status):
+        result = {**_run_result("model.pkg.orders", '"db"."public"."orders"', {}), "status": status}
+        path = self._write(tmp_path, [result])
+
+        assert get_asset_event_extras_from_run_results(path) == {}
+
+    def test_leaves_out_relations_that_differ_only_by_case(self, tmp_path):
+        path = self._write(
+            tmp_path,
+            [
+                _run_result("model.pkg.customers_upper", '"db"."public"."Customers"', {"rows_affected": 1}),
+                _run_result("model.pkg.customers_lower", '"db"."public"."customers"', {"rows_affected": 2}),
+                _run_result("model.pkg.customers_caps", '"db"."public"."CUSTOMERS"', {"rows_affected": 3}),
+                _run_result("model.pkg.orders", '"db"."public"."orders"', {"rows_affected": 4}),
+            ],
+        )
+
+        result = get_asset_event_extras_from_run_results(path)
+
+        assert list(result) == ["db.public.orders"]
+        assert result["db.public.orders"]["dbt_unique_id"] == "model.pkg.orders"
+
+    @pytest.mark.parametrize(
+        "run_results, expected",
+        [
+            pytest.param({"metadata": None, "results": None}, {}, id="null-metadata-and-results"),
+            pytest.param([1, 2], {}, id="not-an-object"),
+            pytest.param({"results": ["text", None]}, {}, id="results-not-objects"),
+            pytest.param(
+                {"results": [{**_run_result(None, '"db"."public"."orders"', {}), "unique_id": None}]},
+                {},
+                id="null-unique-id",
+            ),
+            pytest.param({"results": [_run_result("model.pkg.orders", 7, {})]}, {}, id="relation-not-a-string"),
+            pytest.param(
+                {"metadata": None, "results": [_run_result("model.pkg.orders", '"db"."public"."orders"', ["SELECT"])]},
+                {
+                    "db.public.orders": {
+                        "dbt_unique_id": "model.pkg.orders",
+                        "dbt_resource_type": "model",
+                        "dbt_relation_name": '"db"."public"."orders"',
+                        "dbt_execution_time_seconds": 0.25,
+                    }
+                },
+                id="adapter-response-not-an-object",
+            ),
+        ],
+    )
+    def test_unexpected_shapes(self, tmp_path, run_results, expected):
+        path = tmp_path / "run_results.json"
+        path.write_text(json.dumps(run_results))
+
+        assert get_asset_event_extras_from_run_results(path) == expected
+
+
+class TestGetAssetEventExtraFromDbtEvent:
+    _NODE_INFO = {
+        "unique_id": "model.pkg.customers",
+        "resource_type": "model",
+        "materialized": "table",
+        "node_status": "success",
+        "node_relation": {"relation_name": '"db"."public"."customers"', "database": "db"},
+        "meta": {"owner": "data"},
+    }
+    _EXPECTED = {
+        "dbt_unique_id": "model.pkg.customers",
+        "dbt_resource_type": "model",
+        "dbt_materialization": "table",
+        "dbt_relation_name": '"db"."public"."customers"',
+        "dbt_execution_time_seconds": 0.5,
+        "dbt_invocation_id": "inv-1",
+    }
+
+    @pytest.mark.parametrize(
+        "data",
+        [
+            pytest.param({"status": "SELECT 100", "execution_time": 0.5}, id="LogModelResult"),
+            pytest.param(
+                {
+                    "run_result": {
+                        "execution_time": 0.5,
+                        "adapter_response": {"rows_affected": 100.0},
+                        "timing_info": [{"name": "execute"}],
+                    }
+                },
+                id="NodeFinished",
+            ),
+        ],
+    )
+    def test_same_extra_from_info_and_debug_events(self, data):
+        log_line = {"data": {"node_info": self._NODE_INFO, **data}, "info": {"invocation_id": "inv-1"}}
+
+        assert get_asset_event_extra_from_dbt_event(log_line) == self._EXPECTED
+
+    def test_missing_fields_left_out(self):
+        log_line = {"data": {"node_info": {"unique_id": "seed.pkg.raw", "node_status": "success"}}}
+
+        assert get_asset_event_extra_from_dbt_event(log_line) == {
+            "dbt_unique_id": "seed.pkg.raw",
+        }
+
+    @pytest.mark.parametrize("node_status", ["skipped", "error", "failed", None])
+    def test_no_extra_for_a_node_that_did_not_succeed(self, node_status):
+        log_line = {"data": {"node_info": {**self._NODE_INFO, "node_status": node_status}, "execution_time": 0.5}}
+
+        assert get_asset_event_extra_from_dbt_event(log_line) == {}
+
+    @pytest.mark.parametrize(
+        "log_line",
+        [
+            pytest.param({"data": None, "info": None}, id="null-data"),
+            pytest.param({"data": {"node_info": ["x"]}}, id="node-info-not-an-object"),
+            pytest.param(
+                {"data": {"node_info": {"node_status": "success", "node_relation": "x"}, "run_result": 3}, "info": 1},
+                id="nested-values-not-objects",
+            ),
+        ],
+    )
+    def test_unexpected_shapes(self, log_line):
+        assert get_asset_event_extra_from_dbt_event(log_line) == {}
+
+
+@pytest.mark.skipif(AIRFLOW_VERSION.major < 3, reason="Asset event extra is only emitted on Airflow 3")
+@patch("cosmos.settings.enable_dataset_alias", True)
+def test_register_dataset_on_task_adds_outlet_extras():
+    from airflow.sdk.definitions.asset import Asset, AssetAlias
+    from airflow.sdk.execution_time.context import OutletEventAccessors
+
+    task = MagicMock(spec=["dag", "task_group", "task_id", "outlets"])
+    task.dag = example_dag
+    task.task_group = None
+    task.task_id = "run"
+    task.outlets = []
+    context = {"outlet_events": OutletEventAccessors()}
+    with_extra = Asset("postgres://host:5432/db/public/customers")
+    without_extra = Asset("postgres://host:5432/db/public/orders")
+
+    register_dataset_on_task(
+        task, [], [with_extra, without_extra], context, {with_extra.uri: {"dbt_rows_affected": 100}}
+    )
+
+    events = context["outlet_events"][AssetAlias("dag__run")].asset_alias_events
+    assert [(event.dest_asset_key.uri, event.extra) for event in events] == [
+        (with_extra.uri, {"dbt_rows_affected": 100}),
+        (without_extra.uri, {}),
+    ]

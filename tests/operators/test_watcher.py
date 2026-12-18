@@ -1089,6 +1089,18 @@ class TestStoreDbtStatusFromLog:
         "relation_name": "catalog.analytics.orders",
     }
 
+    @staticmethod
+    def _success_status(outlet_uris: list[str]) -> dict[str, Any]:
+        """The status XCom value of ``_model_log_line_with_relation(_RELATION)``; Airflow 3 adds the asset event extra."""
+        status: dict[str, Any] = {"status": "success", "outlet_uris": outlet_uris}
+        if AIRFLOW_VERSION.major >= 3:
+            status["asset_extra"] = {
+                "dbt_unique_id": "model.pkg.my_model",
+                "dbt_resource_type": "model",
+                "dbt_relation_name": "catalog.analytics.orders",
+            }
+        return status
+
     def _store_with_empty_manifest(self, line: str, dataset_namespace: str | None, **kwargs: Any) -> dict[str, Any]:
         """Run the parser as the watcher producer does when the manifest holds no URIs, and return the stored status."""
         ti = _MockTI()
@@ -1111,7 +1123,38 @@ class TestStoreDbtStatusFromLog:
         )
 
         expected = construct_dataset_uri("databricks://host", "catalog.analytics.orders", warn_uri_migration=False)
-        assert status == {"status": "success", "outlet_uris": [expected]}
+        assert status == self._success_status([expected])
+
+    @pytest.mark.skipif(AIRFLOW_VERSION.major < 3, reason="Asset event extra is only emitted on Airflow 3")
+    def test_store_dbt_resource_status_from_log_has_no_asset_extra_for_a_skipped_node(self):
+        line = json.loads(self._model_log_line_with_relation(self._RELATION))
+        line["data"]["node_info"]["node_status"] = "skipped"
+
+        status = self._store_with_empty_manifest(json.dumps(line), "databricks://host", should_generate_model_uris=True)
+
+        assert status["status"] == "skipped"
+        assert "asset_extra" not in status
+
+    @pytest.mark.skipif(AIRFLOW_VERSION.major < 3, reason="Asset event extra is only emitted on Airflow 3")
+    def test_store_dbt_resource_status_from_log_survives_an_error_in_the_asset_extra(self, caplog):
+        with patch(
+            "cosmos.operators._watcher.base.get_asset_event_extra_from_dbt_event", side_effect=TypeError("bad event")
+        ):
+            status = self._store_with_empty_manifest(
+                self._model_log_line_with_relation(self._RELATION), "databricks://host", should_generate_model_uris=True
+            )
+
+        assert status["status"] == "success"
+        assert "asset_extra" not in status
+        assert "Unable to read dbt metadata for the asset event" in caplog.text
+
+    @patch("cosmos.operators._watcher.base.AIRFLOW_VERSION", Version("2.11.0"))
+    def test_store_dbt_resource_status_from_log_has_no_asset_extra_on_airflow_2(self):
+        status = self._store_with_empty_manifest(
+            self._model_log_line_with_relation(self._RELATION), "databricks://host", should_generate_model_uris=True
+        )
+
+        assert "asset_extra" not in status
 
     def test_store_dbt_resource_status_from_log_prefers_the_uris_of_the_manifest(self):
         status = self._store_with_empty_manifest(
@@ -1121,7 +1164,7 @@ class TestStoreDbtStatusFromLog:
             should_generate_model_uris=True,
         )
 
-        assert status == {"status": "success", "outlet_uris": ["databricks://host/from/manifest"]}
+        assert status == self._success_status(["databricks://host/from/manifest"])
 
     def test_store_dbt_resource_status_from_log_builds_uris_from_the_relation_when_the_project_has_no_manifest(
         self, tmp_path
@@ -1139,7 +1182,7 @@ class TestStoreDbtStatusFromLog:
         )
 
         expected = construct_dataset_uri("databricks://host", "catalog.analytics.orders", warn_uri_migration=False)
-        assert ti.store["model__pkg__my_model_status"] == {"status": "success", "outlet_uris": [expected]}
+        assert ti.store["model__pkg__my_model_status"] == self._success_status([expected])
 
     def test_store_dbt_resource_status_from_log_prefers_the_uris_of_the_manifest_of_the_project(self, tmp_path):
         """With a ``target/manifest.json`` that names the node, its database, schema and alias win over the event."""
@@ -1170,7 +1213,7 @@ class TestStoreDbtStatusFromLog:
         expected = construct_dataset_uri(
             "databricks://host", "manifest_db.manifest_schema.manifest_alias", warn_uri_migration=False
         )
-        assert ti.store["model__pkg__my_model_status"] == {"status": "success", "outlet_uris": [expected]}
+        assert ti.store["model__pkg__my_model_status"] == self._success_status([expected])
 
     @pytest.mark.parametrize(
         "relation, dataset_namespace, should_generate_model_uris",

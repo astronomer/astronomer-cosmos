@@ -257,6 +257,84 @@ How Dataset Emission Differs by Execution Mode
    emitted URIs by enabling the ``enable_uri_xcom`` setting (see `Emitting Dataset URIs as XCom`_).
 
 
+Asset event metadata
+++++++++++++++++++++
+
+On Airflow 3, each asset event that Cosmos emits carries what the dbt run did to that relation in the event ``extra``. The Airflow UI shows it on the asset page, under each event, and the REST API returns it from ``GET /api/v2/assets/events``. A Dag scheduled on the asset reads it from ``triggering_asset_events``:
+
+.. code-block:: python
+
+    from airflow.sdk import Asset, dag, task
+
+
+    @dag(schedule=[Asset("postgres://myhost:5432/analytics/public/customers")])
+    def customers_report():
+        @task
+        def report(triggering_asset_events=None):
+            for events in triggering_asset_events.values():
+                for event in events:
+                    print(
+                        event.extra.get("dbt_rows_affected"),
+                        event.extra.get("dbt_execution_time_seconds"),
+                    )
+
+        report()
+
+
+    customers_report()
+
+Every key starts with ``dbt_`` and every value is a string, a number or a boolean, so a UI can plot a numeric key over time. A key is left out when dbt does not report a value for it. Only a node that dbt reports as ``success`` gets metadata. When Cosmos cannot read the metadata, it emits the asset without it, and the task is not affected. An unexpected error is logged as a warning. A missing ``run_results.json``, or an asset with no successful run result, is logged at debug level. In local and virtualenv mode, relations of one dbt run whose names differ only by case or quoting, such as ``Customers`` and ``customers``, get no metadata, since Cosmos cannot tell their run results apart.
+
++--------------------------------+------------------------------------------------------------------------------------+---------------------+
+| Key                            | Value                                                                              | Execution modes     |
++================================+====================================================================================+=====================+
+| ``dbt_unique_id``              | The ``unique_id`` of the dbt node, such as ``model.jaffle_shop.customers``.        | All                 |
++--------------------------------+------------------------------------------------------------------------------------+---------------------+
+| ``dbt_resource_type``          | ``model``, ``seed`` or ``snapshot``.                                               | All                 |
++--------------------------------+------------------------------------------------------------------------------------+---------------------+
+| ``dbt_materialization``        | The materialization of the node, such as ``table``, ``view`` or ``incremental``.   | All (see below)     |
++--------------------------------+------------------------------------------------------------------------------------+---------------------+
+| ``dbt_relation_name``          | The relation, as dbt writes it, such as ``"analytics"."public"."customers"``.      | All                 |
++--------------------------------+------------------------------------------------------------------------------------+---------------------+
+| ``dbt_execution_time_seconds`` | How long dbt took to run the node, in seconds.                                     | All                 |
++--------------------------------+------------------------------------------------------------------------------------+---------------------+
+| ``dbt_invocation_id``          | The ``invocation_id`` of the dbt command that ran the node.                        | All                 |
++--------------------------------+------------------------------------------------------------------------------------+---------------------+
+| ``dbt_adapter_message``        | The message of the adapter response, such as ``SELECT 100``.                       | Local (see below)   |
++--------------------------------+------------------------------------------------------------------------------------+---------------------+
+| ``dbt_adapter_code``           | The code of the adapter response, such as ``SELECT`` or ``CREATE VIEW``.           | Local (see below)   |
++--------------------------------+------------------------------------------------------------------------------------+---------------------+
+| ``dbt_rows_affected``          | The rows the adapter says the statement changed. Left out when it reports ``-1``.  | Local (see below)   |
++--------------------------------+------------------------------------------------------------------------------------+---------------------+
+| ``dbt_bytes_processed``,       | The bytes the query processed and billed, and its slot milliseconds (BigQuery).    | Local (see below)   |
+| ``dbt_bytes_billed``,          |                                                                                    |                     |
+| ``dbt_slot_ms``                |                                                                                    |                     |
++--------------------------------+------------------------------------------------------------------------------------+---------------------+
+| ``dbt_query_id``,              | The id of the query (for example Snowflake) or of the job (BigQuery).              | Local (see below)   |
+| ``dbt_job_id``                 |                                                                                    |                     |
++--------------------------------+------------------------------------------------------------------------------------+---------------------+
+
+.. important::
+
+   ``dbt_rows_affected`` is the number the adapter returns for the statement dbt ran, not the number of rows in the table. It depends on the adapter and the materialization. For example, Postgres reports the rows that a ``create table as`` inserted, a view reports ``-1``, which Cosmos leaves out, and some warehouses report ``1`` for a ``create table as``.
+
+Execution modes:
+
+- ``LOCAL`` and ``VIRTUALENV`` read every key from ``target/run_results.json`` in the project directory, and the materialization from the node that ``DbtDag`` or ``DbtTaskGroup`` rendered. An operator used on its own has no rendered node, so its events have no ``dbt_materialization``. Like the other Cosmos features that read dbt artifacts, this reads ``target/``. A ``target-path`` in ``dbt_project.yml`` or ``DBT_TARGET_PATH`` moves the file, so the assets are emitted without metadata. A ``--target-path`` in ``dbt_cmd_flags`` also moves it away from where OpenLineage looks, so that task emits no assets at all, as before this change.
+- ``WATCHER``, ``WATCHER_KUBERNETES`` and ``WATCHER_GCP_GKE`` read the keys from the dbt event that reports the node as finished, and the producer passes them to the consumer with the node status. The adapter response is only in a debug-level dbt event, so these events do not have the adapter keys.
+- When a ``WATCHER`` consumer builds its node itself, for example on a retry or after dbt skipped the node for an upstream failure, the build runs like ``LOCAL`` and its event has every key of that build, the adapter keys included. A ``WATCHER_KUBERNETES`` or ``WATCHER_GCP_GKE`` consumer builds it in a pod, so that event has no metadata. A try never emits the same asset twice. Some fallback tries emit no event, as before this change: for example a seed consumer whose build OpenLineage reports no outputs for, or a ``WATCHER_KUBERNETES`` or ``WATCHER_GCP_GKE`` consumer whose retry starts after the producer ended, because it then does not read the node status that holds the asset URIs.
+- ``AIRFLOW_ASYNC`` emits its assets without metadata, because the SQL runs as a BigQuery job and not through dbt.
+- ``KUBERNETES``, ``DOCKER`` and the other container modes do not emit assets.
+
+Airflow versions:
+
+- Airflow 3.0 and later store the metadata on the asset event. Airflow 3.0 shows it on the asset page as a JSON string, and Airflow 3.1 and later as a collapsible JSON object.
+- Airflow 3.0 to 3.1.2 group the events of an ``AssetAlias`` by their ``extra`` with a ``frozenset``, which accepts only values like strings and numbers. This is why every value is a scalar. Airflow 3.1.3 and later use JSON instead.
+- Airflow 2 emits the datasets without metadata, as before.
+
+The metadata is on the asset event, not on the asset. Several dbt nodes or Dags can emit the same asset, and Airflow does not merge the ``extra`` of an asset that two of them define differently.
+
+
 Known limitations
 +++++++++++++++++
 

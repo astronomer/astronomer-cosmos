@@ -1,9 +1,11 @@
 import json
+from datetime import datetime
 from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 from airflow.exceptions import AirflowException, AirflowSkipException
 
+from cosmos.listeners.dag_run_listener import EventStatus
 from cosmos.operators._watcher.base import (
     BaseConsumerSensor,
     _process_dbt_log_event,
@@ -12,6 +14,13 @@ from cosmos.operators._watcher.base import (
 from cosmos.operators._watcher.state import get_unfinished_dbt_events, push_unfinished_dbt_events
 from cosmos.operators._watcher.triggerer import WatcherEventReason
 from cosmos.operators.local import DbtRunLocalOperator
+from tests.utils import AIRFLOW_VERSION
+
+try:
+    from airflow.sdk import DAG
+    from airflow.sdk.definitions.asset import Asset, AssetAlias
+except ImportError:  # Airflow 2, where the tests that use them are skipped
+    from airflow import DAG
 
 
 def make_consumer_sensor():
@@ -512,11 +521,45 @@ class TestBaseConsumerSensorEmitDatasets:
         sensor._emit_datasets(context)
 
         mock_register.assert_called_once()
-        task_arg, inlets, outlets, ctx = mock_register.call_args[0]
+        task_arg, inlets, outlets, ctx, outlet_extras = mock_register.call_args[0]
         assert task_arg is sensor
         assert inlets == []
         assert [o.uri for o in outlets] == ["postgres://host:5432/db/schema/table"]
         assert ctx is context
+        assert outlet_extras == {"postgres://host:5432/db/schema/table": {}}
+
+    @patch("cosmos.dataset.register_dataset_on_task")
+    def test_emit_datasets_passes_asset_extra_of_each_outlet(self, mock_register):
+        sensor = self._make_sensor()
+        sensor._outlet_uris = ["postgres://host:5432/db/schema/table", "postgres://host:5432/db/other/table"]
+        sensor._asset_extra = {"dbt_unique_id": "model.pkg.my_model"}
+
+        sensor._emit_datasets({"ti": MagicMock()})
+
+        assert mock_register.call_args[0][4] == {
+            "postgres://host:5432/db/schema/table": {"dbt_unique_id": "model.pkg.my_model"},
+            "postgres://host:5432/db/other/table": {"dbt_unique_id": "model.pkg.my_model"},
+        }
+
+    @pytest.mark.parametrize(
+        "xcom_val, expected_asset_extra",
+        [
+            pytest.param(
+                {"status": "success", "outlet_uris": [], "asset_extra": {"dbt_unique_id": "model.pkg.my_model"}},
+                {"dbt_unique_id": "model.pkg.my_model"},
+                id="with-extra",
+            ),
+            pytest.param({"status": "success", "outlet_uris": []}, {}, id="without-extra"),
+        ],
+    )
+    def test_get_node_status_stores_asset_extra(self, xcom_val, expected_asset_extra):
+        sensor = self._make_sensor()
+
+        with patch("cosmos.operators._watcher.base.get_xcom_val", autospec=True, return_value=xcom_val):
+            status = sensor._get_node_status(MagicMock(), {})
+
+        assert status == "success"
+        assert sensor._asset_extra == expected_asset_extra
 
     @patch("cosmos.settings.enable_uri_xcom", True)
     @patch("cosmos.dataset.register_dataset_on_task")
@@ -554,11 +597,16 @@ class TestBaseConsumerSensorEmitDatasets:
     def test_execute_complete_extracts_outlets_and_emits(self, mock_process, mock_emit):
         sensor = self._make_sensor()
         context = {"ti": MagicMock()}
-        event = {"status": "success", "outlet_uris": ["postgres://host:5432/db/schema/table"]}
+        event = {
+            "status": "success",
+            "outlet_uris": ["postgres://host:5432/db/schema/table"],
+            "asset_extra": {"dbt_unique_id": "model.pkg.my_model"},
+        }
 
         sensor.execute_complete(context, event)
 
         assert sensor._outlet_uris == ["postgres://host:5432/db/schema/table"]
+        assert sensor._asset_extra == {"dbt_unique_id": "model.pkg.my_model"}
         mock_process.assert_called_once_with(context, event)
         mock_emit.assert_called_once_with(context)
 
@@ -571,6 +619,105 @@ class TestBaseConsumerSensorEmitDatasets:
         with pytest.raises(AirflowException):
             sensor.execute_complete({"ti": MagicMock()}, {"status": "failed", "outlet_uris": ["x"]})
         mock_emit.assert_not_called()
+
+
+_URI = "postgres://host:5432/db/schema/stg_orders"
+_PRODUCER_EXTRA = {"dbt_unique_id": "model.jaffle_shop.stg_orders", "dbt_invocation_id": "producer-run"}
+_FALLBACK_EXTRA = {"dbt_unique_id": "model.jaffle_shop.stg_orders", "dbt_invocation_id": "fallback-run"}
+
+
+@pytest.mark.skipif(AIRFLOW_VERSION.major < 3, reason="Asset event extra is only emitted on Airflow 3")
+class TestConsumerFallbackEmitsOneAssetEvent:
+    """A consumer that builds its node itself emits one event per asset, with the metadata of its own build."""
+
+    @pytest.fixture
+    def context(self):
+        outlet_events = pytest.importorskip("airflow.sdk.execution_time.context").OutletEventAccessors()
+        ti = MagicMock(try_number=1)
+        return {"ti": ti, "task_instance": ti, "outlet_events": outlet_events, "run_id": "run"}
+
+    @staticmethod
+    def _make_sensor():
+        with DAG("watcher_dag", start_date=datetime(2026, 1, 1)):
+            sensor = make_consumer_sensor()
+        sensor.emit_datasets = True
+        return sensor
+
+    @staticmethod
+    def _alias_events(context):
+        return context["outlet_events"][AssetAlias("watcher_dag__test_sensor")].asset_alias_events
+
+    @staticmethod
+    def _local_build(sensor, context, tmp_path):
+        """Make ``build_and_run_cmd`` emit like the local ``run_command`` does after dbt built the node."""
+
+        def build(context, cmd_flags):
+            with (
+                patch.object(sensor, "get_datasets", side_effect=[[], [Asset(_URI)]]),
+                patch.object(sensor, "_get_outlet_extras", return_value={_URI: _FALLBACK_EXTRA}),
+            ):
+                sensor._dbt_run_project_dir = tmp_path
+                sensor._handle_datasets(context)
+
+        return build
+
+    def test_deferred_upstream_failure_skip(self, context, tmp_path):
+        sensor = self._make_sensor()
+        event = {
+            "status": EventStatus.FAILED,
+            "reason": WatcherEventReason.NODE_FAILED,
+            "upstream_failure_skip": True,
+            "producer_state": "failed",
+            "outlet_uris": [_URI],
+            "asset_extra": _PRODUCER_EXTRA,
+        }
+
+        with (
+            patch("cosmos.operators._watcher.base.get_xcom_val", return_value=None),
+            patch.object(sensor, "_log_last_dbt_event"),
+            patch.object(sensor, "build_and_run_cmd", side_effect=self._local_build(sensor, context, tmp_path)),
+        ):
+            sensor.execute_complete(context, event)
+
+        assert [event.extra for event in self._alias_events(context)] == [_FALLBACK_EXTRA]
+
+    def test_poke_upstream_failure_skip(self, context, tmp_path):
+        sensor = self._make_sensor()
+        status = {
+            "status": "failed",
+            "outlet_uris": [_URI],
+            "asset_extra": _PRODUCER_EXTRA,
+            "upstream_failure_skip": True,
+        }
+
+        def get_xcom_val(task_instance, task_ids, key):
+            return status if key.endswith("_status") else None
+
+        with (
+            patch("cosmos.operators._watcher.base.get_xcom_val", side_effect=get_xcom_val),
+            patch.object(sensor, "_get_producer_task_status", return_value="failed"),
+            patch.object(sensor, "_log_last_dbt_event"),
+            patch.object(sensor, "_execute_core", side_effect=sensor.poke),
+            patch.object(sensor, "build_and_run_cmd", side_effect=self._local_build(sensor, context, tmp_path)),
+        ):
+            sensor.execute(context)
+
+        assert [event.extra for event in self._alias_events(context)] == [_FALLBACK_EXTRA]
+
+    def test_fallback_without_local_emission_drops_producer_metadata(self, context):
+        """A Kubernetes or GKE consumer builds the node in a pod, which emits nothing, so the sensor emits it."""
+        sensor = self._make_sensor()
+        sensor._outlet_uris = [_URI]
+        sensor._asset_extra = _PRODUCER_EXTRA
+
+        with (
+            patch("cosmos.operators._watcher.base.get_xcom_val", return_value=None),
+            patch.object(sensor, "build_and_run_cmd"),
+        ):
+            sensor._fallback_to_non_watcher_run(2, context)
+        sensor._emit_datasets(context)
+
+        assert [event.extra for event in self._alias_events(context)] == [{}]
 
 
 def test_store_dbt_resource_status_from_log_buffers_started_node_until_it_finishes():

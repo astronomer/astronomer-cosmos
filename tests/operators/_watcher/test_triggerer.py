@@ -87,11 +87,16 @@ class TestWatcherTrigger:
     @pytest.mark.asyncio
     async def test_get_node_status_with_dict_xcom(self):
         """When XCom value is a dict, extract status and outlet_uris."""
-        xcom_dict = {"status": "success", "outlet_uris": ["postgres://host:5432/db/schema/table"]}
+        xcom_dict = {
+            "status": "success",
+            "outlet_uris": ["postgres://host:5432/db/schema/table"],
+            "asset_extra": {"dbt_unique_id": "model.pkg.my_model"},
+        }
         with patch.object(self.trigger, "get_xcom_val", AsyncMock(return_value=xcom_dict)):
             status = await self.trigger._get_node_status()
         assert status == "success"
         assert self.trigger._outlet_uris == ["postgres://host:5432/db/schema/table"]
+        assert self.trigger._asset_extra == {"dbt_unique_id": "model.pkg.my_model"}
 
     @pytest.mark.asyncio
     async def test_get_node_status_with_none_xcom(self):
@@ -248,7 +253,11 @@ class TestWatcherTrigger:
     async def test_run_success_with_outlet_uris(self, mock_startup_events):
         """When model succeeds and outlet URIs are present, TriggerEvent includes them."""
         outlet_uris = ["postgres://host:5432/db/schema/table"]
-        xcom_dict = {"status": "success", "outlet_uris": outlet_uris}
+        xcom_dict = {
+            "status": "success",
+            "outlet_uris": outlet_uris,
+            "asset_extra": {"dbt_unique_id": "model.pkg.my_model"},
+        }
 
         async def fake_get_xcom_val(key):
             if key == _DBT_STARTUP_EVENTS_XCOM_KEY:
@@ -267,6 +276,7 @@ class TestWatcherTrigger:
         assert len(events) == 1
         assert events[0].payload["status"] == "success"
         assert events[0].payload["outlet_uris"] == outlet_uris
+        assert events[0].payload["asset_extra"] == {"dbt_unique_id": "model.pkg.my_model"}
 
     @pytest.mark.asyncio
     async def test_get_producer_task_status_airflow2(self):

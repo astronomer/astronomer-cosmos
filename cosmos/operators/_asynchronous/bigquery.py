@@ -5,9 +5,10 @@ import time
 import zlib
 from collections.abc import Iterable, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import jinja2
+import yaml
 
 from cosmos.operators.base import _sanitize_xcom_key, resolve_templated_bool
 
@@ -31,13 +32,51 @@ except ImportError:
 
 from cosmos import settings
 from cosmos.config import ProfileConfig
-from cosmos.constants import AIRFLOW_VERSION
+from cosmos.constants import AIRFLOW_VERSION, DBT_PROJECT_FILENAME
 from cosmos.dataset import get_dataset_alias_name
 from cosmos.exceptions import CosmosValueError
 from cosmos.operators.local import AbstractDbtLocalBase, render_templated_conn_id
 from cosmos.settings import remote_target_path, remote_target_path_conn_id
 
 DEFAULT_PRODUCER_ASYNC_TASK_ID = "dbt_setup_async"
+
+
+def _dbt_project_name(project_dir: str | None) -> str | None:
+    """Return the ``name`` from ``dbt_project.yml``, or None when it cannot be read."""
+    if not project_dir:
+        return None
+    project_file = Path(project_dir) / DBT_PROJECT_FILENAME
+    try:
+        loaded = yaml.safe_load(project_file.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        return None
+    if not isinstance(loaded, dict):
+        return None
+    name = loaded.get("name")
+    if isinstance(name, str) and name:
+        return name
+    return None
+
+
+def _async_run_sql_relative_path(project_dir: str | None, node_config: dict[str, Any], package_name: object) -> str:
+    """Path of this model's SQL under ``target/run``, as dbt writes it and the setup task uploads it.
+
+    dbt writes ``<package>/<original file path>``. For a model in the root project, ``<package>`` is
+    the ``name`` in ``dbt_project.yml``, which can differ from the project directory.
+    """
+    original_file_path = node_config.get("original_file_path")
+    resolved_package = package_name if isinstance(package_name, str) and package_name else None
+    if resolved_package is None:
+        resolved_package = _dbt_project_name(project_dir)
+    if original_file_path and resolved_package:
+        relative_model_path = Path(str(original_file_path).replace("\\", "/")).as_posix().lstrip("/")
+        return f"{resolved_package}/{relative_model_path}"
+
+    file_path = str(node_config["file_path"])
+    if not project_dir:
+        return file_path.lstrip("/")
+    project_dir_parent = str(Path(project_dir).parent)
+    return file_path.replace(project_dir_parent, "").lstrip("/")
 
 
 def _mock_bigquery_adapter() -> None:
@@ -173,9 +212,11 @@ class DbtRunAirflowAsyncBigqueryOperator(BigQueryInsertJobOperator, AbstractDbtL
 
     def get_sql_from_xcom(self, context: Context) -> str:
         start_time = time.time()
-        file_path = self.async_context["dbt_node_config"]["file_path"]
-        project_dir_parent = str(Path(self.project_dir).parent)
-        sql_model_path = str(file_path).replace(project_dir_parent, "").lstrip("/")
+        sql_model_path = _async_run_sql_relative_path(
+            self.project_dir,
+            self.async_context["dbt_node_config"],
+            self.async_context.get("package_name"),
+        )
         compressed_b64_sql = context["ti"].xcom_pull(
             task_ids=self.producer_task_id, key=_sanitize_xcom_key(sql_model_path)
         )
@@ -194,17 +235,16 @@ class DbtRunAirflowAsyncBigqueryOperator(BigQueryInsertJobOperator, AbstractDbtL
         except ImportError:
             from airflow.io.path import ObjectStoragePath
 
-        file_path = self.async_context["dbt_node_config"]["file_path"]
         dbt_dag_task_group_identifier = self.async_context["dbt_dag_task_group_identifier"]
         run_id = self.async_context["run_id"]
 
         remote_target_path_str = str(remote_target_path).rstrip("/")
 
-        if TYPE_CHECKING:  # pragma: no cover
-            assert self.project_dir is not None
-
-        project_dir_parent = str(Path(self.project_dir).parent)
-        relative_file_path = str(file_path).replace(project_dir_parent, "").lstrip("/")
+        relative_file_path = _async_run_sql_relative_path(
+            self.project_dir,
+            self.async_context["dbt_node_config"],
+            self.async_context.get("package_name"),
+        )
         remote_model_path = (
             f"{remote_target_path_str}/{dbt_dag_task_group_identifier}/{run_id}/run/{relative_file_path}"
         )

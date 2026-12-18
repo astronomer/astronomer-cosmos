@@ -441,8 +441,10 @@ def test_integration_virtualenv_operator(caplog):
     """
     from tests.utils import make_dag_bag
 
-    dag_bag = make_dag_bag(dag_folder=DAGS_FOLDER, include_examples=False)
+    dag_bag = make_dag_bag(dag_folder=DAGS_FOLDER / "example_virtualenv_mini.py", include_examples=False)
+    assert not dag_bag.import_errors, dag_bag.import_errors
     dag = dag_bag.get_dag("example_virtualenv_mini")
+    assert dag is not None, dag_bag.dag_ids
 
     dag_run = run_test_dag(dag)
     if dag_run is not None:

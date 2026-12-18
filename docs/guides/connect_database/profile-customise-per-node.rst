@@ -50,6 +50,11 @@ They could apply this different configuration to all the project seeds by doing:
 This same mechanism works per individual dbt nodes, as discussed in :ref:`operator-args-per-node`,
 to subsets of nodes selected based on path or other criteria that dbt supports.
 
+Under ``ExecutionMode.WATCHER`` (and ``WATCHER_KUBERNETES`` / ``WATCHER_GCP_GKE``), the producer runs one
+``dbt build`` and cannot apply this override itself. Cosmos excludes the overridden node and everything
+downstream of it from that build, and runs those tasks with the concrete operator for the watcher mode.
+Downstream nodes that do not set an override keep the task group's profile. See :ref:`watcher-profile-overrides`.
+
 
 Dbt profile config variables
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~

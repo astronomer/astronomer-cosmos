@@ -135,6 +135,189 @@ def test_get_sql_from_xcom(profile_config_mock):
     assert result == fake_sql
 
 
+def _operator_with_async_node(
+    profile_config_mock: MagicMock,
+    project_dir: str,
+    file_path: str,
+    original_file_path: str,
+    package_name: str | None,
+) -> DbtRunAirflowAsyncBigqueryOperator:
+    operator = DbtRunAirflowAsyncBigqueryOperator(
+        task_id="example_model_run",
+        project_dir=project_dir,
+        profile_config=profile_config_mock,
+        dbt_kwargs={"task_id": "example_model_run"},
+    )
+    operator.project_dir = project_dir
+    async_context: dict[str, object] = {
+        "dbt_node_config": {"file_path": file_path, "original_file_path": original_file_path},
+        "dbt_dag_task_group_identifier": "async_project_name_mismatch",
+        "run_id": "manual__2025-01-01",
+    }
+    if package_name is not None:
+        async_context["package_name"] = package_name
+    operator.async_context = async_context
+    return operator
+
+
+def test_get_sql_from_xcom_uses_dbt_project_name_when_directory_differs(profile_config_mock):
+    """The setup task uploads SQL under the dbt project name, not the directory name.
+
+    ``dev/dags/dbt/simple`` is directory ``simple`` and ``name: my_dbt_project``. dbt writes
+    ``target/run/my_dbt_project/models/example_model.sql``, so the XCom key is
+    ``my_dbt_project_models_example_model.sql``.
+    """
+    fake_sql = "SELECT 1 AS id;"
+    compressed_b64_sql = base64.b64encode(zlib.compress(fake_sql.encode("utf-8"))).decode("utf-8")
+    mock_context = {"ti": MagicMock()}
+    mock_context["ti"].xcom_pull.return_value = compressed_b64_sql
+
+    operator = _operator_with_async_node(
+        profile_config_mock,
+        project_dir="/tmp/dbt/simple",
+        file_path="/tmp/dbt/simple/models/example_model.sql",
+        original_file_path="models/example_model.sql",
+        package_name="my_dbt_project",
+    )
+
+    result = operator.get_sql_from_xcom(mock_context)
+
+    mock_context["ti"].xcom_pull.assert_called_once_with(
+        task_ids="dbt_setup_async",
+        key="my_dbt_project_models_example_model.sql",
+    )
+    assert result == fake_sql
+
+
+def test_get_sql_from_xcom_reads_project_name_from_dbt_project_yml(profile_config_mock, tmp_path):
+    """When the node has no package name, the lookup still uses ``name`` from ``dbt_project.yml``."""
+    project_dir = tmp_path / "simple"
+    project_dir.mkdir()
+    (project_dir / "dbt_project.yml").write_text("name: my_dbt_project\n")
+    fake_sql = "SELECT 1 AS id;"
+    compressed_b64_sql = base64.b64encode(zlib.compress(fake_sql.encode("utf-8"))).decode("utf-8")
+    mock_context = {"ti": MagicMock()}
+    mock_context["ti"].xcom_pull.return_value = compressed_b64_sql
+
+    operator = _operator_with_async_node(
+        profile_config_mock,
+        project_dir=str(project_dir),
+        file_path=str(project_dir / "models" / "example_model.sql"),
+        original_file_path="models/example_model.sql",
+        package_name=None,
+    )
+
+    result = operator.get_sql_from_xcom(mock_context)
+
+    mock_context["ti"].xcom_pull.assert_called_once_with(
+        task_ids="dbt_setup_async",
+        key="my_dbt_project_models_example_model.sql",
+    )
+    assert result == fake_sql
+
+
+def test_get_sql_from_xcom_falls_back_to_directory_when_project_yml_is_unreadable(profile_config_mock, tmp_path):
+    """A project file that cannot be parsed keeps the directory-based lookup instead of failing the task."""
+    project_dir = tmp_path / "simple"
+    project_dir.mkdir()
+    (project_dir / "dbt_project.yml").write_text("name: [broken\n")
+    fake_sql = "SELECT 1 AS id;"
+    compressed_b64_sql = base64.b64encode(zlib.compress(fake_sql.encode("utf-8"))).decode("utf-8")
+    mock_context = {"ti": MagicMock()}
+    mock_context["ti"].xcom_pull.return_value = compressed_b64_sql
+
+    operator = _operator_with_async_node(
+        profile_config_mock,
+        project_dir=str(project_dir),
+        file_path=str(project_dir / "models" / "example_model.sql"),
+        original_file_path="models/example_model.sql",
+        package_name=None,
+    )
+
+    operator.get_sql_from_xcom(mock_context)
+
+    directory_name = project_dir.name
+    mock_context["ti"].xcom_pull.assert_called_once_with(
+        task_ids="dbt_setup_async",
+        key=f"{directory_name}_models_example_model.sql",
+    )
+
+
+def test_get_sql_from_xcom_unchanged_when_directory_matches_project_name(profile_config_mock):
+    """A project whose directory matches its dbt name keeps the same XCom key."""
+    fake_sql = "SELECT 1 AS id;"
+    compressed_b64_sql = base64.b64encode(zlib.compress(fake_sql.encode("utf-8"))).decode("utf-8")
+    mock_context = {"ti": MagicMock()}
+    mock_context["ti"].xcom_pull.return_value = compressed_b64_sql
+
+    operator = _operator_with_async_node(
+        profile_config_mock,
+        project_dir="/tmp/dbt/jaffle_shop",
+        file_path="/tmp/dbt/jaffle_shop/models/example_model.sql",
+        original_file_path="models/example_model.sql",
+        package_name="jaffle_shop",
+    )
+
+    operator.get_sql_from_xcom(mock_context)
+
+    mock_context["ti"].xcom_pull.assert_called_once_with(
+        task_ids="dbt_setup_async",
+        key="jaffle_shop_models_example_model.sql",
+    )
+
+
+def test_get_sql_from_xcom_uses_node_package_for_installed_package(profile_config_mock):
+    """Installed-package models are stored under that package, not the root project directory."""
+    fake_sql = "SELECT 1 AS id;"
+    compressed_b64_sql = base64.b64encode(zlib.compress(fake_sql.encode("utf-8"))).decode("utf-8")
+    mock_context = {"ti": MagicMock()}
+    mock_context["ti"].xcom_pull.return_value = compressed_b64_sql
+
+    operator = _operator_with_async_node(
+        profile_config_mock,
+        project_dir="/tmp/dbt/simple",
+        file_path="/tmp/dbt/simple/dbt_packages/dbt_utils/models/dates.sql",
+        original_file_path="models/dates.sql",
+        package_name="dbt_utils",
+    )
+
+    operator.get_sql_from_xcom(mock_context)
+
+    mock_context["ti"].xcom_pull.assert_called_once_with(
+        task_ids="dbt_setup_async",
+        key="dbt_utils_models_dates.sql",
+    )
+
+
+def test_get_remote_sql_uses_dbt_project_name_when_directory_differs(profile_config_mock):
+    """Remote SQL is read from ``run/<dbt project name>/...``, the path the setup task uploaded."""
+    operator = _operator_with_async_node(
+        profile_config_mock,
+        project_dir="/tmp/dbt/simple",
+        file_path="/tmp/dbt/simple/models/example_model.sql",
+        original_file_path="models/example_model.sql",
+        package_name="my_dbt_project",
+    )
+
+    fake_file = MagicMock()
+    fake_file.read.return_value = "SELECT 1 AS id;"
+    fake_path = MagicMock()
+    fake_path.open.return_value.__enter__.return_value = fake_file
+
+    with (
+        patch("cosmos.operators._asynchronous.bigquery.remote_target_path", "file:///tmp/remote_target"),
+        patch("cosmos.operators._asynchronous.bigquery.remote_target_path_conn_id", "fs_conn"),
+        patch(_object_storage_path_target(), return_value=fake_path) as mock_storage_path,
+    ):
+        result = operator.get_remote_sql()
+
+    assert result == "SELECT 1 AS id;"
+    mock_storage_path.assert_called_once_with(
+        "file:///tmp/remote_target/async_project_name_mismatch/manual__2025-01-01/run/my_dbt_project/models/example_model.sql",
+        conn_id="fs_conn",
+    )
+
+
 @patch.object(DbtRunAirflowAsyncBigqueryOperator, "build_and_run_cmd")
 @patch("cosmos.operators._asynchronous.bigquery.settings.enable_setup_async_task", False)
 def test_dbt_run_airflow_async_bigquery_operator_execute(mock_build_and_run_cmd, profile_config_mock):

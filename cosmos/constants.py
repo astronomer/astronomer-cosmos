@@ -114,6 +114,7 @@ class ExecutionMode(Enum):
     AIRFLOW_ASYNC = "airflow_async"
     DOCKER = "docker"
     KUBERNETES = "kubernetes"
+    KUBERNETES_EXEC = "kubernetes_exec"
     AWS_EKS = "aws_eks"
     AWS_ECS = "aws_ecs"
     VIRTUALENV = "virtualenv"
@@ -122,6 +123,7 @@ class ExecutionMode(Enum):
     GCP_GKE = "gcp_gke"
     WATCHER_GCP_GKE = "watcher_gcp_gke"
     WATCHER_KUBERNETES = "watcher_kubernetes"
+    WATCHER_KUBERNETES_EXEC = "watcher_kubernetes_exec"
 
 
 # Execution modes whose operators consume ``AIConfig``: they run dbt on the worker, so the dbt artifacts of a failed

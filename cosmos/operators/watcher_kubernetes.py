@@ -9,6 +9,8 @@ if TYPE_CHECKING:  # pragma: no cover
     except ImportError:
         from airflow.utils.context import Context  # type: ignore[attr-defined]
 
+from airflow.exceptions import AirflowException
+
 import cosmos.operators._k8s_common as _k8s_common
 from cosmos.airflow._override import CosmosKubernetesPodManager
 from cosmos.dbt.graph import DbtNode
@@ -32,6 +34,9 @@ logger = get_logger(__name__)
 class DbtProducerWatcherKubernetesOperator(DbtBuildKubernetesOperator):
     template_fields: tuple[str, ...] = tuple(DbtBuildKubernetesOperator.template_fields) + ("deferrable",)
 
+    # Set by _write_logs during trigger_reentry; see replay_pod_logs_through_callbacks.
+    _log_replay_failure: Exception | None = None
+
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         task_id = _k8s_common.init_watcher_producer(self, kwargs)
         super().__init__(task_id=task_id, *args, **kwargs)
@@ -47,17 +52,31 @@ class DbtProducerWatcherKubernetesOperator(DbtBuildKubernetesOperator):
         ``execute()`` is what normally publishes the context and per-model outlet URIs that the log-parsing
         callback relies on, so restore them here before the provider replays the pod log.
         """
+        self._log_replay_failure = None
         _k8s_common.prepare_producer_for_reentry(self, context)
         result = super().trigger_reentry(context, event)
+        # _write_logs stashes a log-read failure instead of raising it, so the provider can finish
+        # its own handling first: on a failed/error/timeout event it raises the real pod error after
+        # running on_pod_completion / on_pod_teardown, and that error must win. Only when the provider
+        # returns normally (the pod succeeded, including an error event whose container succeeded)
+        # does the stashed failure fail the task, before the XCom backup is deleted.
+        if self._log_replay_failure is not None:
+            event_status = event.get("status") if isinstance(event, dict) else None
+            event_message = event.get("message") if isinstance(event, dict) else None
+            detail = f" Pod event status: {event_status!r}."
+            if event_message:
+                detail += f" Pod event message: {event_message}"
+            raise AirflowException(f"{self._log_replay_failure}{detail}") from self._log_replay_failure.__cause__
         _k8s_common.finalize_producer_reentry(context)
         return result
 
     def _write_logs(self, pod: Any, follow: bool = False, since_time: Any = None) -> None:  # noqa: ARG002
         """Replace the provider's INFO-only replay (used by ``trigger_reentry`` in deferrable mode).
 
-        See ``_k8s_common.replay_pod_logs_through_callbacks``.
+        See ``_k8s_common.replay_pod_logs_through_callbacks``. A log-read failure is stashed on
+        ``self._log_replay_failure`` and raised by ``trigger_reentry`` only if the pod succeeded.
         """
-        _k8s_common.replay_pod_logs_through_callbacks(self, pod, follow=follow)
+        _k8s_common.replay_pod_logs_through_callbacks(self, pod, follow=follow, raise_on_failure=False)
 
     def execute(self, context: Context, **kwargs: Any) -> Any:
         # Bind before passing, because bare super() doesn't work inside lambdas or when called outside this method.

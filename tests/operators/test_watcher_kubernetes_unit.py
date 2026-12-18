@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -768,7 +769,7 @@ _READ_ERRORS = [ApiException(status=500, reason="Internal Server Error"), HTTPEr
 
 
 @pytest.mark.parametrize("error", _READ_ERRORS)
-@patch("cosmos.operators._k8s_common.time.sleep")
+@patch("tenacity.nap.time.sleep")
 def test_replay_pod_logs_retries_transient_read_error_and_recovers(mock_sleep, error):
     op, callback = _replay_operator(read_side_effect=[error, [b"first\n", b"second\n"]])
 
@@ -783,12 +784,12 @@ def test_replay_pod_logs_retries_transient_read_error_and_recovers(mock_sleep, e
 
 
 @pytest.mark.parametrize("error", _READ_ERRORS)
-@patch("cosmos.operators._k8s_common.time.sleep")
+@patch("tenacity.nap.time.sleep")
 def test_replay_pod_logs_raises_after_exhausting_retries(mock_sleep, error):
     op, callback = _replay_operator(read_side_effect=error)
 
     # Not the original error type: the provider's ``trigger_reentry`` swallows HTTPError / ApiException.
-    with pytest.raises(AirflowException, match="failed after 3 attempts") as exc_info:
+    with pytest.raises(AirflowException, match=r"failed after 3 attempt\(s\)") as exc_info:
         _k8s_common.replay_pod_logs_through_callbacks(op, MagicMock())
 
     assert exc_info.value.__cause__ is error
@@ -801,7 +802,34 @@ def test_replay_pod_logs_raises_after_exhausting_retries(mock_sleep, error):
     op.log.error.assert_called_once()
 
 
-@patch("cosmos.operators._k8s_common.time.sleep")
+@pytest.mark.parametrize("status", [403, 404])
+@patch("tenacity.nap.time.sleep")
+def test_replay_pod_logs_does_not_retry_permanent_api_error(mock_sleep, status):
+    """A permanent error such as 403 on pods/log or a gone pod (404) fails after one attempt, no backoff."""
+    error = ApiException(status=status, reason="Forbidden" if status == 403 else "Not Found")
+    op, callback = _replay_operator(read_side_effect=error)
+
+    with pytest.raises(AirflowException, match=r"failed after 1 attempt\(s\)") as exc_info:
+        _k8s_common.replay_pod_logs_through_callbacks(op, MagicMock())
+
+    assert exc_info.value.__cause__ is error
+    assert op.client.read_namespaced_pod_log.call_count == 1
+    mock_sleep.assert_not_called()
+    callback.progress_callback.assert_not_called()
+
+
+@patch("tenacity.nap.time.sleep")
+def test_replay_pod_logs_stashes_failure_when_not_raising(mock_sleep):
+    """The deferrable path stashes the failure for trigger_reentry instead of raising inside _write_logs."""
+    op, _callback = _replay_operator(read_side_effect=ApiException(status=403, reason="Forbidden"))
+
+    _k8s_common.replay_pod_logs_through_callbacks(op, MagicMock(), raise_on_failure=False)
+
+    assert isinstance(op._log_replay_failure, AirflowException)
+    assert "failed after 1 attempt(s)" in str(op._log_replay_failure)
+
+
+@patch("tenacity.nap.time.sleep")
 def test_replay_pod_logs_rereads_full_log_after_mid_stream_failure(mock_sleep):
     """A failure while iterating the stream re-reads from the start; repeated status pushes are idempotent."""
 
@@ -815,6 +843,54 @@ def test_replay_pod_logs_rereads_full_log_after_mid_stream_failure(mock_sleep):
 
     assert [c.kwargs["line"] for c in callback.progress_callback.call_args_list] == ["first", "first", "second"]
     mock_sleep.assert_called_once()
+
+
+@patch("tenacity.nap.time.sleep")
+def test_replay_pod_logs_double_replay_test_result_aggregates_once(mock_sleep):
+    """A test-result line replayed after a mid-stream failure is counted once in the aggregated status."""
+    from cosmos.operators._watcher.base import store_dbt_resource_status_from_log
+
+    test_line = json.dumps(
+        {
+            "info": {"name": "LogTestResult"},
+            "data": {
+                "node_info": {
+                    "unique_id": "test.pkg.not_null_orders_id",
+                    "node_status": "pass",
+                    "resource_type": "test",
+                }
+            },
+        }
+    )
+    ti = MagicMock()
+    tests_per_model = {"model.pkg.orders": ["test.pkg.not_null_orders_id"]}
+    test_results_per_model: dict = {}
+
+    def progress_callback(line, **_kwargs):
+        store_dbt_resource_status_from_log(
+            line,
+            {"context": {"ti": ti}},
+            tests_per_model=tests_per_model,
+            test_results_per_model=test_results_per_model,
+        )
+
+    def interrupted_stream():
+        yield (test_line + "\n").encode()
+        raise HTTPError("connection reset")
+
+    op, callback = _replay_operator(read_side_effect=[interrupted_stream(), [(test_line + "\n").encode()]])
+    callback.progress_callback.side_effect = progress_callback
+
+    _k8s_common.replay_pod_logs_through_callbacks(op, MagicMock())
+
+    assert test_results_per_model == {"model.pkg.orders": {"test.pkg.not_null_orders_id": "pass"}}
+    pushed = [
+        call.kwargs["value"]
+        for call in ti.xcom_push.call_args_list
+        if call.kwargs.get("key", "").endswith("_tests_status")
+    ]
+    assert pushed
+    assert all(value["total_count"] == 1 and value["passed_count"] == 1 for value in pushed)
 
 
 @patch("cosmos.settings.enable_watcher_reliable_retry", True)
@@ -842,7 +918,7 @@ def test_deferrable_producer_keeps_xcom_backup_on_failed_reentry(mock_delete, va
 
 @patch("cosmos.settings.enable_watcher_reliable_retry", True)
 @patch("cosmos.operators._k8s_common._delete_xcom_backup")
-@patch("cosmos.operators._k8s_common.time.sleep")
+@patch("tenacity.nap.time.sleep")
 def test_deferrable_producer_fails_when_log_replay_keeps_failing(mock_sleep, mock_delete, variable_store):
     """Through the provider's real ``trigger_reentry``: a pod that succeeded but whose log can't be read must not
     finish green with missing statuses, and its XCom backup must be kept."""
@@ -864,12 +940,57 @@ def test_deferrable_producer_fails_when_log_replay_keeps_failing(mock_sleep, moc
         patch.object(DbtProducerWatcherKubernetesOperator, "_clean") as clean,
     ):
         client.read_namespaced_pod_log.side_effect = HTTPError("connection reset")
-        event = {"status": "success", "name": "dbt-pod", "namespace": "default", "message": ""}
-        with pytest.raises(AirflowException, match="failed after 3 attempts"):
+        event = {"status": "success", "name": "dbt-pod", "namespace": "default", "message": "Pod completed"}
+        with pytest.raises(AirflowException, match=r"failed after 3 attempt\(s\)") as exc_info:
             op.trigger_reentry(context, event)
+
+    # The raised error carries the pod event status and message for context.
+    assert "Pod event status: 'success'" in str(exc_info.value)
+    assert "Pod event message: Pod completed" in str(exc_info.value)
 
     assert client.read_namespaced_pod_log.call_count == _k8s_common._LOG_REPLAY_MAX_ATTEMPTS
     clean.assert_called_once()  # the provider still cleans up the pod
+    mock_delete.assert_not_called()
+
+
+@pytest.mark.parametrize("status", ["failed", "error", "timeout"])
+@patch("cosmos.settings.enable_watcher_reliable_retry", True)
+@patch("cosmos.operators._k8s_common._delete_xcom_backup")
+@patch("tenacity.nap.time.sleep")
+def test_deferrable_producer_failed_pod_error_wins_over_log_replay_failure(
+    mock_sleep, mock_delete, status, variable_store
+):
+    """On a failed/error/timeout event, an unreadable log must not hide the real pod error or skip callbacks."""
+    op = DbtProducerWatcherKubernetesOperator(
+        project_dir=".", profile_config=None, image="dbt-image:latest", deferrable=True, get_logs=True
+    )
+    pod_callback = MagicMock()
+    op.callbacks = [pod_callback]
+    ti = MagicMock()
+    ti.xcom_pull.return_value = None
+    ti.dag_id = "dbt_dag"
+    ti.task.task_group.group_id = None
+    context = {"ti": ti, "run_id": "manual__1"}
+    pod = MagicMock()
+    pod.metadata.name = "dbt-pod"
+    pod.metadata.namespace = "default"
+
+    with (
+        patch.object(DbtProducerWatcherKubernetesOperator, "hook", MagicMock(get_pod=MagicMock(return_value=pod))),
+        patch.object(DbtProducerWatcherKubernetesOperator, "client", MagicMock()) as client,
+        patch.object(DbtProducerWatcherKubernetesOperator, "_clean") as clean,
+    ):
+        client.read_namespaced_pod_log.side_effect = HTTPError("connection reset")
+        event = {"status": status, "name": "dbt-pod", "namespace": "default", "message": "Container state failed"}
+        with pytest.raises(AirflowException) as exc_info:
+            op.trigger_reentry(context, event)
+
+    # The real pod error surfaces, not the log-read failure.
+    assert "Container state failed" in str(exc_info.value)
+    assert "Reading the producer pod's log failed" not in str(exc_info.value)
+    pod_callback.on_pod_completion.assert_called()
+    pod_callback.on_pod_teardown.assert_called()
+    clean.assert_called_once()
     mock_delete.assert_not_called()
 
 

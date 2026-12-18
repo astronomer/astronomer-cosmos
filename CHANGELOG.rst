@@ -12,6 +12,7 @@ Breaking Changes
 Behaviour Changes
 
 * A failed ``dbt deps`` at task execution time now fails the task. Previously Cosmos only logged the failure and ran the dbt command with whatever packages were already in the project, so the task could succeed with outdated packages. This applies to every ``dbt deps`` failure and ignores ``skip_exit_code``, which only applies to the dbt command. **If your workers cannot reach the package sources and you ship pre-installed packages, set** ``install_dbt_deps=False`` **on** ``ProjectConfig`` **or** ``ExecutionConfig`` **so Cosmos uses them instead of running** ``dbt deps``. See #3172.
+* In deferrable ``ExecutionMode.WATCHER_KUBERNETES``, the producer now fails when the pod succeeded but its log cannot be read after retries, instead of finishing green with incomplete per-model watcher state. Transient log-read errors (HTTP 429, 5xx and connection errors) are retried; permanent errors such as 403 or 404 are not. When the pod itself failed, the original pod error still surfaces and the pod callbacks still run. See #3271.
 
 Features
 

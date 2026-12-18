@@ -140,6 +140,10 @@ class DbtNode:
     has_freshness: bool = False
     has_test: bool = False
     has_non_detached_test: bool = False
+    # True when dbt build will not execute this node because its SQL body is empty
+    # (``CompiledNode.empty``). Seeds are never empty. Ephemeral models are separate:
+    # they have SQL, and ``config.materialized`` records that dbt inlines them.
+    has_empty_sql: bool = False
     downstream: list[str] = field(default_factory=lambda: [])
     fqn: list[str] | None = None
 
@@ -288,6 +292,7 @@ class DbtNode:
             "config": self.config,
             "has_test": self.has_test,
             "has_non_detached_test": self.has_non_detached_test,
+            "has_empty_sql": self.has_empty_sql,
             "resource_name": self.resource_name,
             "name": self.name,
             "checksum": self.checksum,
@@ -326,6 +331,74 @@ def _classify_resource_type(resource_type: DbtResourceType, config: dict[str, An
     if resource_type == DbtResourceType.MODEL and materialization in DBT_SEMANTIC_METRIC_VIEW_MATERIALIZATIONS:
         return DbtResourceType.SEMANTIC_METRIC_VIEW  # type: ignore[return-value]
     return resource_type
+
+
+# dbt's ``CompiledNode.empty`` is ``not raw_code.strip()``. Seeds override ``empty`` to False.
+# Semantic metric views are models in dbt, reclassified by Cosmos after parsing.
+_EMPTY_SQL_RESOURCE_TYPES = frozenset(
+    {
+        DbtResourceType.MODEL,
+        DbtResourceType.SNAPSHOT,
+        DbtResourceType.SEMANTIC_METRIC_VIEW,
+    }
+)
+
+# A file larger than this is not an empty SQL body. ``dbt ls`` does not return ``raw_code``,
+# so parsing stats the source file and only reads bodies small enough to be empty.
+_EMPTY_SQL_FILE_READ_LIMIT = 4096
+
+
+def _dbt_ls_source_path(project_path: Path, base_path: Path, node_file_path: str | None) -> Path | None:
+    """Return the on-disk SQL file for a ``dbt ls`` node, if it exists.
+
+    ``path_base`` is ``project_path.parent / package_name`` when ``dbt ls`` reports a
+    package. That matches a project whose directory is the package name, and misses a
+    project checked out under a different folder name. Try both.
+    """
+    if not node_file_path:
+        return None
+    relative = Path(_normalize_path(node_file_path))
+    for candidate in (base_path / relative, project_path / relative):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def sql_body_is_empty(
+    resource_type: DbtResourceType, node_dict: dict[str, Any] | None, source_path: Path | None
+) -> bool:
+    """Whether ``dbt build`` skips this node because its SQL body is empty.
+
+    Manifest nodes carry ``raw_code`` (``raw_sql`` before dbt 1.3). ``dbt ls`` does not
+    request that key, so the source file is read when it is on disk. An unknown body is
+    not treated as empty: a missing status should then fail the watcher sensor (#3251).
+    """
+    if resource_type not in _EMPTY_SQL_RESOURCE_TYPES:
+        return False
+    body = _node_sql_body(node_dict, source_path)
+    if body is None:
+        return False
+    return not body.strip()
+
+
+def _node_sql_body(node_dict: dict[str, Any] | None, source_path: Path | None) -> str | None:
+    if node_dict is not None and ("raw_code" in node_dict or "raw_sql" in node_dict):
+        raw = node_dict["raw_code"] if "raw_code" in node_dict else node_dict["raw_sql"]
+        return "" if raw is None else str(raw)
+    if source_path is None:
+        return None
+    try:
+        size = source_path.stat().st_size
+    except OSError:
+        return None
+    if size == 0:
+        return ""
+    if size > _EMPTY_SQL_FILE_READ_LIMIT:
+        return "x"
+    try:
+        return source_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return None
 
 
 def run_command_with_subprocess(command: list[str], tmp_dir: Path, env_vars: dict[str, str]) -> str:
@@ -463,6 +536,7 @@ def parse_dbt_ls_output(project_path: Path | None, ls_stdout: str) -> dict[str, 
             try:
                 node_config = node_dict.get("config") or {}
                 node_resource_type = _classify_resource_type(DbtResourceType(node_dict["resource_type"]), node_config)
+                source_path = _dbt_ls_source_path(project_path, base_path, node_file_path)
                 node = DbtNode(
                     unique_id=node_dict["unique_id"],
                     package_name=node_dict.get("package_name"),
@@ -472,6 +546,7 @@ def parse_dbt_ls_output(project_path: Path | None, ls_stdout: str) -> dict[str, 
                     original_file_path=Path(_normalize_path(node_file_path)),
                     tags=node_dict.get("tags") or [],
                     config=node_config,
+                    has_empty_sql=sql_body_is_empty(node_resource_type, node_dict, source_path),
                     has_freshness=(
                         is_freshness_effective(node_dict.get("freshness"))
                         if node_resource_type == DbtResourceType.SOURCE
@@ -515,15 +590,18 @@ def _build_dbt_node_from_manifest_resource(
 
     resource_type = DbtResourceType(node_dict["resource_type"])
     config = node_dict.get("config") or {}
+    classified_resource_type = _classify_resource_type(resource_type, config)
+    source_path = path_base / Path(_normalize_path(original_file_path))
     return DbtNode(
         unique_id=unique_id,
         package_name=package_name,
-        resource_type=_classify_resource_type(resource_type, config),
+        resource_type=classified_resource_type,
         depends_on=node_dict.get("depends_on", {}).get("nodes", []),
         path_base=path_base,
         original_file_path=Path(_normalize_path(original_file_path)),
         tags=node_dict.get("tags") or [],
         config=config,
+        has_empty_sql=sql_body_is_empty(classified_resource_type, node_dict, source_path),
         has_freshness=(
             is_freshness_effective(node_dict.get("freshness")) if resource_type == DbtResourceType.SOURCE else False
         ),
@@ -1185,14 +1263,16 @@ class DbtGraph:
         for model_name, model in models:
             config = {item.split(":")[0]: item.split(":")[-1] for item in model.config.config_selectors}
             tags = [selector for selector in model.config.config_selectors if selector.startswith("tags:")]
+            resource_type = _classify_resource_type(DbtResourceType(model.type.value), config)
             node = DbtNode(
                 unique_id=f"{model.type.value}.{self.project.project_name}.{model_name}",
-                resource_type=_classify_resource_type(DbtResourceType(model.type.value), config),
+                resource_type=resource_type,
                 depends_on=list(model.config.upstream_models),
                 path_base=self.execution_config.project_path,
                 original_file_path=model.path.relative_to(self.render_config.project_path),
                 tags=tags or [],
                 config=config,
+                has_empty_sql=sql_body_is_empty(resource_type, None, model.path),
             )
             nodes[model_name] = node
 

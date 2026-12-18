@@ -10,8 +10,8 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-# Example DAG files (under dev/dags) that run in the dbt-oss job. A DAG that does not parse under dbt-oss would make the
-# example DAG tests fail at collection time, so the files that are not listed are added to .airflowignore.
+# Example DAG files (under dev/dags) that run in the dbt-oss job. A DAG that does not parse under dbt-oss would fail its
+# example DAG test, so the files that are not listed are left out of the example DAG tests.
 # simple_dag_async.py (async) is left out too. The DAGs that read an example project's own profiles.yml
 # (user_defined_profile.py, example_cosmos_sources.py) run here because the workflow rewrites those Postgres profiles to
 # BigQuery (scripts/test/bigquery_ci_profiles.py). cosmos_profile_mapping.py runs here because tests/dbt_oss_plugin.py
@@ -87,7 +87,7 @@ def is_bigquery_test_adapter() -> bool:
 
 
 def dag_files_to_ignore(dags_dir: Path) -> list[str]:
-    """Names of the example DAG files to add to ``.airflowignore``; empty outside the dbt-oss job."""
+    """Names of the example DAG files the example DAG tests skip; empty outside the dbt-oss job."""
     if not is_bigquery_test_adapter():
         return []
     return sorted(path.name for path in dags_dir.glob("*.py") if path.name not in ENABLED_DAG_FILES)

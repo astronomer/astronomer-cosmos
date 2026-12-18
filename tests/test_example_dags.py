@@ -8,7 +8,6 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from airflow.models.dagbag import DagBag
 from airflow.utils.db import create_default_connections
 from airflow.utils.session import provide_session
 from packaging.version import Version
@@ -19,7 +18,6 @@ from . import utils as test_utils
 from .dbt_oss_enabled import dag_files_to_ignore
 
 EXAMPLE_DAGS_DIR = Path(__file__).parent.parent / "dev/dags"
-AIRFLOW_IGNORE_FILE = EXAMPLE_DAGS_DIR / ".airflowignore"
 KUBERNETES_DAGS = ["jaffle_shop_kubernetes", "jaffle_shop_watcher_kubernetes"]
 # DAGs whose source tables must be seeded first; run via the dedicated tests below.
 DAGS_WITH_SEED_DEPENDENCY = ["watcher_source_rendering_dag", "source_pruning_dag"]
@@ -42,6 +40,11 @@ if importlib.util.find_spec("dbt_loom") is None:
     IGNORED_DAG_FILES.append("cross_project_dbt_ls_dag.py")
     IGNORED_DAG_FILES.append("cross_project_bidirectional_dag.py")
 
+# A test may parse its DAG file, so its limit covers every parse attempt plus the DAG run. The thread method ends the
+# whole pytest process on overrun, which is why the limit must not be too tight. Signal would not work: the DagBag
+# import timeout uses SIGALRM too and cancels pytest-timeout's alarm.
+pytestmark = pytest.mark.timeout(test_utils.example_dag_test_timeout(), method="thread")
+
 
 @provide_session
 def get_session(session=None):
@@ -54,78 +57,34 @@ def session():
     return get_session()
 
 
+def get_ignored_dag_files() -> list[str]:
+    """Example DAG files these tests skip on this Airflow version and job, unless ``TEST_SINGLE_DAG`` is set."""
+    ignored = [*IGNORED_DAG_FILES, *dag_files_to_ignore(EXAMPLE_DAGS_DIR)]
+    # Compare release tuples, so a pre-release counts as its final release (PEP 440 sorts 3.1.0rc1 below 3.1.0).
+    if AIRFLOW_VERSION.release[:2] >= (3, 0):
+        ignored.append("example_cosmos_cleanup_dag.py")
+    if (3, 0) <= AIRFLOW_VERSION.release[:2] < (3, 1):
+        # dag.test() runs the WatcherTrigger inline, and its XCom fetch needs SUPERVISOR_COMMS, which dag.test() on
+        # Airflow 3.0 does not set, so the deferred task re-queues forever. Drop once the floor is Airflow 3.1.
+        ignored.append("watcher_with_freshness_check.py")
+    return ignored
+
+
 @cache
-def get_dag_bag() -> DagBag:  # noqa: C901
-    """Create a DagBag by adding the files that are not supported to .airflowignore"""
-
-    with open(AIRFLOW_IGNORE_FILE, "w+") as file:
-        for dagfile in IGNORED_DAG_FILES:
-            print(f"Adding {dagfile} to .airflowignore")
-            file.writelines([f"{dagfile}\n"])
-
-        # The dbt-oss job only runs the DAGs that are enabled for it (tests/dbt_oss_enabled.py); no-op elsewhere.
-        for dagfile in dag_files_to_ignore(EXAMPLE_DAGS_DIR):
-            file.writelines([f"{dagfile}\n"])
-
-        if AIRFLOW_VERSION >= Version("3.0.0"):
-            file.writelines("example_cosmos_cleanup_dag.py\n")
-
-        if Version("3.0.0") <= AIRFLOW_VERSION < Version("3.1.0"):
-            # `dag.test()` on Airflow 3.0 runs the WatcherTrigger inline. The trigger calls
-            # `airflow.sdk.execution_time.xcom.XCom.get_one`, which imports `SUPERVISOR_COMMS`
-            # from `airflow.sdk.execution_time.task_runner`. That symbol does not exist until
-            # Airflow 3.1, so the import fails, `dag.test()` re-queues the deferred task
-            # forever, and the integration job hangs until GH Actions kills it. The watcher
-            # path works on AF 3.0 in a real triggerer process; this skip only excludes the
-            # `dag.test()` exerciser. Drop once we either depend on AF >= 3.1 or rework the
-            # trigger's XCom fetch to not need `SUPERVISOR_COMMS`.
-            file.writelines("watcher_with_freshness_check.py\n")
-
-    print(".airflowignore contents: ")
-    print(AIRFLOW_IGNORE_FILE.read_text())
-    db = test_utils.make_dag_bag(EXAMPLE_DAGS_DIR, include_examples=False)
-    assert db.dags
-    assert not db.import_errors
-    return db
-
-
-def get_dag_bag_single_dag(single_dag: str) -> DagBag:
-    """Create a DagBag by adding the files that are not supported to .airflowignore"""
-    # add everything to airflow ignore that isn't performance_dag.py
-    with open(AIRFLOW_IGNORE_FILE, "w+") as f:
-        for file in EXAMPLE_DAGS_DIR.iterdir():
-            if file.is_file() and file.suffix == ".py":
-                if file.name != single_dag:
-                    print(f"Adding {file.name} to .airflowignore")
-                    f.write(f"{file.name}\n")
-    print(".airflowignore contents: ")
-    print(AIRFLOW_IGNORE_FILE.read_text())
-    db = test_utils.make_dag_bag(EXAMPLE_DAGS_DIR, include_examples=False)
-    assert db.dags
-    assert not db.import_errors
-    return db
-
-
-def get_dagbag_depending_on_single_dag() -> DagBag:
-    """Return DagBag for a single DAG or for all DAGs, depending on environment variable TEST_SINGLE_DAG"""
+def get_dag_files() -> dict[str, str]:
+    """Map each dag id under test to its file: only ``TEST_SINGLE_DAG``'s file when set, else all not ignored."""
     single_dag = os.getenv("TEST_SINGLE_DAG")
     if single_dag:
-        dag_bag = get_dag_bag_single_dag(single_dag)
+        ignored = [path.name for path in EXAMPLE_DAGS_DIR.glob("*.py") if path.name != single_dag]
     else:
-        dag_bag = get_dag_bag()
-    return dag_bag
-
-
-def get_dag_ids() -> list[str]:
-    dag_bag = get_dagbag_depending_on_single_dag()
-    return dag_bag.dag_ids
+        ignored = get_ignored_dag_files()
+    dag_files = test_utils.example_dag_files(EXAMPLE_DAGS_DIR, ignored)
+    assert dag_files, f"No example DAGs selected (TEST_SINGLE_DAG={single_dag!r})"
+    return dag_files
 
 
 def run_dag(dag_id: str):
-    dag_bag = get_dagbag_depending_on_single_dag()
-    dag = dag_bag.get_dag(dag_id)
-    assert dag
-    test_utils.run_dag(dag)
+    test_utils.run_dag(test_utils.get_example_dag(EXAMPLE_DAGS_DIR, get_dag_files(), dag_id))
 
 
 @pytest.fixture()
@@ -142,7 +101,7 @@ def seeded_altered_jaffle_shop():
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("dag_id", get_dag_ids())
+@pytest.mark.parametrize("dag_id", list(get_dag_files()))
 def test_example_dag(session, request, dag_id: str):
     if dag_id in KUBERNETES_DAGS or dag_id in DAGS_WITH_SEED_DEPENDENCY:
         return

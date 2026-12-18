@@ -1,12 +1,18 @@
 from __future__ import annotations
 
+import ast
 import importlib.metadata
 import logging
+import os
 import time
 import warnings
+from collections.abc import Callable, Iterable
+from functools import cache
+from pathlib import Path
 from typing import Any
 
 import sqlalchemy
+from airflow.configuration import conf
 from airflow.models.dag import DAG
 from airflow.models.dagrun import DagRun
 from airflow.utils import timezone
@@ -18,6 +24,11 @@ from cosmos.constants import AIRFLOW_VERSION, DBT_DISTRIBUTION_NAMES
 log = logging.getLogger(__name__)
 
 MAX_SECONDS_WITHOUT_SCHEDULABLE_TASKS = 30
+
+DAGBAG_IMPORT_TIMEOUT_RETRIES_ENV = "COSMOS_TEST_DAGBAG_IMPORT_TIMEOUT_RETRIES"
+DAG_RUN_TIMEOUT_SECONDS = 300  # matches --timeout in scripts/test/integration.sh
+_DAGBAG_IMPORT_TIMEOUT_ERROR = "DagBag import timeout for"
+_DAG_CONSTRUCTORS = frozenset({"DAG", "DbtDag"})
 
 
 def make_dag_bag(*args: Any, **kwargs: Any) -> Any:
@@ -41,6 +52,130 @@ def make_dag_bag(*args: Any, **kwargs: Any) -> Any:
     if AIRFLOW_VERSION.release[:2] >= (3, 3):
         kwargs.pop("include_examples", None)
     return DagBag(*args, **kwargs)
+
+
+def get_dagbag_import_timeout_retries() -> int:
+    """How many times to parse a DAG file again after a DagBag import timeout (default 1)."""
+    value = os.getenv(DAGBAG_IMPORT_TIMEOUT_RETRIES_ENV) or "1"
+    try:
+        retries = int(value)
+    except ValueError:
+        raise ValueError(f"{DAGBAG_IMPORT_TIMEOUT_RETRIES_ENV} must be an integer, got {value!r}") from None
+    if retries < 0:
+        raise ValueError(f"{DAGBAG_IMPORT_TIMEOUT_RETRIES_ENV} must be >= 0, got {retries}")
+    return retries
+
+
+def example_dag_test_timeout() -> float:
+    """Seconds an example DAG test may take: every parse attempt of its file plus the DAG run.
+
+    Airflow's DagBag import timeout uses SIGALRM, so pair this with pytest-timeout's thread method, not signal.
+    """
+    parse_attempts = 1 + get_dagbag_import_timeout_retries()
+    return parse_attempts * conf.getfloat("core", "dagbag_import_timeout") + DAG_RUN_TIMEOUT_SECONDS
+
+
+def _call_name(func: ast.expr) -> str | None:
+    if isinstance(func, ast.Name):
+        return func.id
+    if isinstance(func, ast.Attribute):
+        return func.attr
+    return None
+
+
+def _literal_dag_id(call: ast.Call) -> str | None:
+    arg = next((kw.value for kw in call.keywords if kw.arg == "dag_id"), call.args[0] if call.args else None)
+    return arg.value if isinstance(arg, ast.Constant) and isinstance(arg.value, str) else None
+
+
+def _read_dag_ids(path: Path) -> list[str] | None:
+    """Return the dag ids ``path`` defines without importing it.
+
+    None when the file cannot be parsed, defines no DAG, or has a dag id that is not a string literal.
+    """
+    try:
+        tree = ast.parse(path.read_bytes(), filename=str(path))
+    except (SyntaxError, ValueError):
+        return None
+    dag_ids = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and _call_name(node.func) in _DAG_CONSTRUCTORS:
+            dag_id = _literal_dag_id(node)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            decorators = [
+                d for d in node.decorator_list if _call_name(d.func if isinstance(d, ast.Call) else d) == "dag"
+            ]
+            if not decorators:
+                continue
+            decorator = decorators[0]
+            has_dag_id = isinstance(decorator, ast.Call) and (
+                decorator.args or any(kw.arg == "dag_id" for kw in decorator.keywords)
+            )
+            dag_id = _literal_dag_id(decorator) if has_dag_id else node.name
+        else:
+            continue
+        if dag_id is None:
+            return None
+        dag_ids.append(dag_id)
+    return list(dict.fromkeys(dag_ids)) or None
+
+
+def example_dag_files(dags_dir: Path, ignored_files: Iterable[str] = ()) -> dict[str, str]:
+    """Map each dag id in the top level of ``dags_dir`` to its file, reading the source so collection imports nothing.
+
+    A file whose dag ids cannot be read is keyed by its file name, and an id found in several files maps to all of
+    them, so in both cases its own test fails instead of the whole collection.
+    """
+    ignored = set(ignored_files)
+    dag_files: dict[str, str] = {}
+    for path in sorted(dags_dir.glob("*.py")):
+        if path.name in ignored:
+            continue
+        for dag_id in _read_dag_ids(path) or [path.name]:
+            dag_files[dag_id] = f"{dag_files[dag_id]}, {path.name}" if dag_id in dag_files else path.name
+    return dag_files
+
+
+def _is_dagbag_import_timeout(error: Any) -> bool:
+    # Match Airflow's own message line, not any traceback line that happens to quote it.
+    return any(
+        line.startswith(_DAGBAG_IMPORT_TIMEOUT_ERROR) or f"AirflowTaskTimeout: {_DAGBAG_IMPORT_TIMEOUT_ERROR}" in line
+        for line in str(error).splitlines()
+    )
+
+
+def parse_example_dag_file(dag_file: Path) -> Any:
+    """Parse one DAG file, again when every import error is a DagBag import timeout (e.g. a stalled remote manifest)."""
+    retries = get_dagbag_import_timeout_retries()
+    for attempt in range(retries + 1):
+        dag_bag = make_dag_bag(dag_file, include_examples=False)
+        errors = dag_bag.import_errors.values()
+        if not errors or not all(_is_dagbag_import_timeout(error) for error in errors):
+            break
+        if attempt < retries:
+            warnings.warn(
+                f"DagBag import of {dag_file.name} timed out, retrying ({attempt + 1}/{retries})", stacklevel=2
+            )
+    return dag_bag
+
+
+# Cached with its import errors, so the other DAGs of a failing file fail without parsing it again.
+get_example_dag_bag = cache(parse_example_dag_file)
+
+
+def get_example_dag(
+    dags_dir: Path, dag_files: dict[str, str], dag_id: str, parse_dag_file: Callable[[Path], Any] = get_example_dag_bag
+) -> DAG:
+    """Parse only the file that defines ``dag_id`` and return the DAG, failing on any import error."""
+    dag_file = dag_files[dag_id]
+    assert ", " not in dag_file, f"dag id {dag_id} is defined in more than one file: {dag_file}"
+    dag_bag = parse_dag_file(dags_dir / dag_file)
+    assert not dag_bag.import_errors, dag_bag.import_errors
+    unexpected = set(dag_bag.dag_ids) - {known for known, file in dag_files.items() if file == dag_file}
+    assert not unexpected, f"{dag_file} defines {sorted(unexpected)}, which the tests cannot find without importing it"
+    dag = dag_bag.get_dag(dag_id)
+    assert dag is not None, f"{dag_file} did not define {dag_id}"
+    return dag
 
 
 def run_dag(dag: DAG, expected_dag_state: DagRunState = DagRunState.SUCCESS) -> DagRun:

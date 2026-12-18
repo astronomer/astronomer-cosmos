@@ -35,6 +35,7 @@ from cosmos.dbt.graph import (
     LoadMode,
     _normalize_path,
     _relative_dirs,
+    _transitive_downstream,
     parse_dbt_ls_output,
     run_command,
     run_command_with_subprocess,
@@ -3974,6 +3975,15 @@ def test_add_downstream_nodes():
     target_node = "model.jaffle_shop.stg_payments"
     downstream_nodes = ["model.jaffle_shop.customers", "model.jaffle_shop.orders"]
     assert dbt_graph.nodes.get(target_node).downstream == downstream_nodes
+    assert set(downstream_nodes) <= set(dbt_graph.nodes.get(target_node).all_downstream)
+
+
+def test_transitive_downstream_includes_nodes_past_an_intermediate():
+    closure = _transitive_downstream({"A": ["B"], "B": ["C"], "C": []})
+
+    assert closure["A"] == ["B", "C"]
+    assert closure["B"] == ["C"]
+    assert closure["C"] == []
 
 
 @pytest.mark.parametrize("copy_dbt_packages", [True, False])

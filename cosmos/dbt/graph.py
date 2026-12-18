@@ -141,6 +141,8 @@ class DbtNode:
     has_test: bool = False
     has_non_detached_test: bool = False
     downstream: list[str] = field(default_factory=lambda: [])
+    # Transitive closure of ``downstream``, computed from the full manifest (not only rendered nodes).
+    all_downstream: list[str] = field(default_factory=lambda: [])
     fqn: list[str] | None = None
 
     @property
@@ -1524,4 +1526,36 @@ class DbtGraph:
                     parent_node = self.nodes.get(parent_node_id)
                     if parent_node is not None:
                         parent_node.downstream.append(node.unique_id)
+        children = {node_id: list(node.downstream) for node_id, node in self.nodes.items()}
+        closure = _transitive_downstream(children)
+        for node_id, node in self.nodes.items():
+            node.all_downstream = closure.get(node_id, [])
         self.tests_per_model = tests_per_model
+
+
+def _transitive_downstream(children: dict[str, list[str]]) -> dict[str, list[str]]:
+    """Return every node reachable downstream of each node, including through nodes that are not rendered."""
+    memo: dict[str, list[str]] = {}
+    visiting: set[str] = set()
+
+    def walk(node_id: str) -> list[str]:
+        if node_id in memo:
+            return memo[node_id]
+        if node_id in visiting:
+            return []
+        visiting.add(node_id)
+        ordered: list[str] = []
+        seen: set[str] = set()
+        for child_id in children.get(node_id, []):
+            if child_id != node_id and child_id not in seen:
+                ordered.append(child_id)
+                seen.add(child_id)
+            for grandchild_id in walk(child_id):
+                if grandchild_id != node_id and grandchild_id not in seen:
+                    ordered.append(grandchild_id)
+                    seen.add(grandchild_id)
+        visiting.remove(node_id)
+        memo[node_id] = ordered
+        return ordered
+
+    return {node_id: walk(node_id) for node_id in children}

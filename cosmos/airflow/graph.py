@@ -690,6 +690,7 @@ def generate_task_or_group(
     detached_from_parent: dict[str, list[DbtNode]] | None = None,
     filtered_nodes: dict[str, DbtNode] | None = None,
     test_operator_kwargs: dict[str, dict[str, Any]] | None = None,
+    models_with_producer_tests: set[str] | None = None,
     **kwargs: Any,
 ) -> BaseOperator | TaskGroup | None:
     task_or_group: BaseOperator | TaskGroup | None = None
@@ -699,6 +700,15 @@ def generate_task_or_group(
         and _should_render_tests_in_task_group(node, render_config)
         and node.has_non_detached_test is True
     )
+    # A watcher test sensor whose tests were all excluded with a parent waits forever: the producer
+    # never pushes their status. Those tests are rendered as their own concrete tasks instead.
+    if (
+        use_task_group
+        and models_with_producer_tests is not None
+        and execution_mode in _WATCHER_TO_FALLBACK_EXECUTION_MODE
+        and node.unique_id not in models_with_producer_tests
+    ):
+        use_task_group = False
     convert_entire_task_group = render_config.node_conversion_by_task_group and node.resource_type in node_converters
 
     task_meta = create_task_metadata(
@@ -890,9 +900,122 @@ def _is_own_profile_override_applied(node: DbtNode, render_config: RenderConfig)
 _MAX_LISTED_PROFILE_OVERRIDES = 10
 
 
-def _warn_about_profile_overrides_ignored_by_watcher_producer(
+def _fqn_prefix_matches(fqn: list[str], selector: str) -> bool:
+    """True when dbt's ``fqn`` method would match ``selector`` against ``fqn``.
+
+    ``fqn:`` is a prefix match: ``p.orders`` also matches ``p.orders.line_items``.
+    A selector with no dot matches the fqn leaf exactly, which does not.
+    """
+    if not fqn or not selector:
+        return False
+    if "." not in selector and fqn[-1] == selector:
+        return True
+    flat: list[str] = []
+    for part in fqn:
+        flat.extend(part.split("."))
+    parts = selector.split(".")
+    if len(parts) > len(flat):
+        return False
+    return flat[: len(parts)] == parts
+
+
+def _node_matches_exclude_selector(node: DbtNode, selector: str) -> bool:
+    """True when every comma-separated part of ``selector`` matches ``node`` the way dbt would."""
+    for part in selector.split(","):
+        if part.startswith("source:"):
+            if node.resource_type != DbtResourceType.SOURCE or node.resource_name != part.removeprefix("source:"):
+                return False
+            continue
+        if part.startswith("package:"):
+            if node.package_name != part.removeprefix("package:"):
+                return False
+            continue
+        value = part.removeprefix("fqn:")
+        if node.fqn:
+            if not _fqn_prefix_matches(node.fqn, value):
+                return False
+            continue
+        if node.resource_name.split(".")[0] != value and node.unique_id != value:
+            return False
+    return True
+
+
+def _anchored_exclude_selector(node: DbtNode, nodes: dict[str, DbtNode], excluded_ids: set[str]) -> str:
+    """A dbt ``--exclude`` token for ``node`` that does not also match a node the producer still runs.
+
+    ``fqn:`` is not used: it is a prefix match, so ``fqn:p.orders`` also excludes ``orders/line_items``.
+    The graph operator ``+`` is not used either: it follows the whole manifest, not only rendered nodes.
+    """
+    if node.resource_type == DbtResourceType.SOURCE:
+        candidates = [f"source:{node.resource_name}"]
+    elif node.resource_type == DbtResourceType.TEST:
+        # Hash-suffixed test unique_ids are not valid dbt selectors.
+        candidates = [node.resource_name.split(".")[0]]
+    else:
+        leaf = node.resource_name.split(".")[0]
+        candidates = [leaf]
+        if node.package_name:
+            candidates.append(f"{leaf},package:{node.package_name}")
+    for candidate in candidates:
+        matched = {node_id for node_id, other in nodes.items() if _node_matches_exclude_selector(other, candidate)}
+        if node.unique_id in matched and matched <= excluded_ids:
+            return candidate
+    return candidates[0]
+
+
+def _collect_descendants(nodes: dict[str, DbtNode], roots: set[str]) -> set[str]:
+    """Rendered nodes downstream of ``roots``.
+
+    ``all_downstream`` is the manifest closure, so a rendered node stays downstream when the only
+    path goes through a node Cosmos did not render. ``depends_on`` covers tests, which are not
+    stored in ``downstream``.
+    """
+    descendants: set[str] = set()
+    rendered = set(nodes)
+    for root_id in roots:
+        root = nodes.get(root_id)
+        if root is None:
+            continue
+        descendants.update(
+            child_id for child_id in root.all_downstream if child_id in rendered and child_id not in roots
+        )
+
+    children: dict[str, list[str]] = defaultdict(list)
+    for node_id, node in nodes.items():
+        for parent_id in node.depends_on:
+            children[parent_id].append(node_id)
+    stack = list(roots)
+    while stack:
+        current = stack.pop()
+        for child_id in children.get(current, []):
+            if child_id in descendants or child_id in roots:
+                continue
+            descendants.add(child_id)
+            stack.append(child_id)
+    return descendants
+
+
+def _list_node_ids(node_ids: list[str]) -> str:
+    listed = ", ".join(node_ids[:_MAX_LISTED_PROFILE_OVERRIDES])
+    unlisted_count = len(node_ids) - _MAX_LISTED_PROFILE_OVERRIDES
+    if unlisted_count > 0:
+        listed += f" and {unlisted_count} more"
+    return listed
+
+
+def _prepare_watcher_profile_overrides(
     nodes: dict[str, DbtNode], execution_mode: ExecutionMode, render_config: RenderConfig
-) -> None:
+) -> tuple[list[str], set[str]]:
+    """Exclude profile-overridden nodes, and everything downstream of them, from the producer.
+
+    The producer runs one ``dbt build`` with the task group's ``ProfileConfig``, so a per-node
+    ``meta.cosmos.profile_config`` never reaches that command. Those nodes (and their downstream,
+    which the producer would otherwise build first) are rendered as concrete operators instead.
+    Downstream nodes keep the task group's profile unless they declare an override of their own.
+
+    :returns: dbt ``--exclude`` selectors for the overridden nodes, and the rendered node ids that
+        must not be watcher consumers.
+    """
     overridden_node_ids = [
         node_id
         for node_id, node in nodes.items()
@@ -900,18 +1023,107 @@ def _warn_about_profile_overrides_ignored_by_watcher_producer(
         and _is_own_profile_override_applied(node, render_config)
         and _has_profile_override(node)
     ]
-    if overridden_node_ids:
-        listed_node_ids = ", ".join(overridden_node_ids[:_MAX_LISTED_PROFILE_OVERRIDES])
-        unlisted_count = len(overridden_node_ids) - _MAX_LISTED_PROFILE_OVERRIDES
-        if unlisted_count > 0:
-            listed_node_ids += f" and {unlisted_count} more"
+    if not overridden_node_ids:
+        return [], set()
+
+    # dbt ignores --exclude when --selector is set. Excluding here and also rendering concrete tasks
+    # would run the nodes twice, under two profiles. Keep the previous release's warning so a DAG
+    # that already parses does not start failing at import.
+    if render_config.selector:
         logger.warning(
-            "ExecutionMode.%s runs these nodes in the producer, which ignores their meta.cosmos.profile_config: %s. "
+            "ExecutionMode.%s runs these nodes in the producer, which ignores their meta.cosmos.profile_config "
+            "because RenderConfig.selector is set and dbt ignores --exclude when --selector is used: %s. "
             "See https://astronomer.github.io/astronomer-cosmos/guides/run_dbt/airflow-worker/watcher-execution-mode.html"
             "#per-node-profile-overrides",
             execution_mode.name,
-            listed_node_ids,
+            _list_node_ids(overridden_node_ids),
         )
+        return [], set()
+
+    outside_producer = set(overridden_node_ids)
+    outside_producer.update(_collect_descendants(nodes, outside_producer))
+    excluded_ids = {
+        node_id
+        for node_id in outside_producer
+        if node_id in nodes and _is_run_by_watcher_producer(nodes[node_id], execution_mode, render_config)
+    }
+    selectors: list[str] = []
+    seen: set[str] = set()
+    for node_id, node in nodes.items():
+        if node_id not in excluded_ids:
+            continue
+        selector = _anchored_exclude_selector(node, nodes, excluded_ids)
+        matched = {other_id for other_id, other in nodes.items() if _node_matches_exclude_selector(other, selector)}
+        extras = matched - excluded_ids
+        if extras:
+            # No exact token. Pull the extra matches out of the producer too, or their sensors wait forever.
+            logger.warning(
+                "ExecutionMode.%s exclude selector %s also matches %s. Those nodes run outside the producer.",
+                execution_mode.name,
+                selector,
+                _list_node_ids(sorted(extras)),
+            )
+            outside_producer.update(extras)
+            excluded_ids.update(
+                extra_id
+                for extra_id in extras
+                if _is_run_by_watcher_producer(nodes[extra_id], execution_mode, render_config)
+            )
+        if selector not in seen:
+            seen.add(selector)
+            selectors.append(selector)
+    logger.info(
+        "ExecutionMode.%s excludes these nodes and their downstream from the producer so "
+        "meta.cosmos.profile_config is honored: %s.",
+        execution_mode.name,
+        _list_node_ids(overridden_node_ids),
+    )
+    return selectors, outside_producer
+
+
+def _tests_run_by_producer(
+    tests_per_model: TestsPerModel | None,
+    nodes: dict[str, DbtNode],
+    nodes_outside_producer: set[str],
+) -> tuple[TestsPerModel | None, set[str] | None]:
+    """Drop tests dbt will not run once one of their parents is excluded from the producer.
+
+    Eager indirect selection excludes a test when any parent is excluded. Leaving that test in
+    ``tests_per_model`` makes the other parent's ``DbtTestWatcherOperator`` wait for a status
+    the producer never pushes.
+    """
+    if tests_per_model is None:
+        return None, None
+    excluded_tests = {
+        node_id
+        for node_id, node in nodes.items()
+        if node.resource_type == DbtResourceType.TEST
+        and any(parent_id in nodes_outside_producer for parent_id in node.depends_on)
+    }
+    filtered: TestsPerModel = {}
+    for model_id, test_ids in tests_per_model.items():
+        kept = [test_id for test_id in test_ids if test_id not in excluded_tests]
+        if kept:
+            filtered[model_id] = kept
+    return filtered, set(filtered)
+
+
+def _execution_mode_outside_producer(
+    execution_mode: ExecutionMode, node_id: str, nodes_outside_producer: set[str]
+) -> ExecutionMode:
+    """Use the concrete execution mode for nodes the watcher producer does not build."""
+    if node_id in nodes_outside_producer:
+        return _WATCHER_TO_FALLBACK_EXECUTION_MODE.get(execution_mode, execution_mode)
+    return execution_mode
+
+
+def _append_exclude(task_args: dict[str, Any], extra_exclude: list[str]) -> None:
+    """Append dbt exclude selectors to ``task_args``, preserving selectors already set."""
+    if not extra_exclude:
+        return
+    merged = _split_exclude(task_args.get("exclude"))
+    merged.extend(item for item in extra_exclude if item not in merged)
+    task_args["exclude"] = _convert_list_to_str(merged)
 
 
 def _add_watcher_producer_task(
@@ -922,6 +1134,7 @@ def _add_watcher_producer_task(
     render_config: RenderConfig | None = None,
     execution_mode: ExecutionMode = ExecutionMode.WATCHER,
     tests_per_model: TestsPerModel | None = None,
+    extra_exclude: list[str] | None = None,
 ) -> BaseOperator:
     """
     Create the producer task for the watcher execution mode and add it to the tasks_map.
@@ -953,6 +1166,10 @@ def _add_watcher_producer_task(
             for resource_type in SUPPORTED_BUILD_RESOURCES:
                 dbt_cmd_flags.extend(["--resource-type", resource_type.value])  # type: ignore[attr-defined]
             producer_task_args["dbt_cmd_flags"] = dbt_cmd_flags
+
+    # Profile-override excludes are applied even when render_config is absent: they are how WATCHER
+    # keeps overridden nodes out of the single producer build. See _prepare_watcher_profile_overrides.
+    _append_exclude(producer_task_args, extra_exclude or [])
 
     class_name = calculate_operator_class(execution_mode, "DbtProducer")
 
@@ -988,6 +1205,7 @@ def _add_watcher_dependencies(
     task_args: dict[str, Any],
     tasks_map: dict[str, Any],
     nodes: dict[str, DbtNode] | None = None,
+    nodes_outside_producer: set[str] | None = None,
 ) -> None:
     """
     Iterate through the watcher consumer tasks and:
@@ -999,6 +1217,7 @@ def _add_watcher_dependencies(
     """
     producer_watcher_done_task = tasks_map.get(PRODUCER_WATCHER_DONE_TASK_ID)
     needs_wait_for_downstream = producer_watcher_done_task is not None and producer_airflow_task.depends_on_past
+    nodes_outside_producer = nodes_outside_producer or set()
     if needs_wait_for_downstream:
         producer_airflow_task.wait_for_downstream = True
 
@@ -1029,6 +1248,7 @@ def _add_watcher_dependencies(
             "DbtDag" in dag.__class__.__name__
             and nodes
             and node_id in nodes
+            and node_id not in nodes_outside_producer
             and not set(nodes[node_id].depends_on).intersection(nodes)
         ):
             # Is this dbt node a root of the (subset of the) dbt project?
@@ -1223,6 +1443,7 @@ def _add_test_tasks(
     task_args: dict[str, Any],
     render_config: RenderConfig,
     on_warning_callback: Callable[..., Any] | None,
+    nodes_outside_producer: set[str] | None = None,
 ) -> None:
     """
     Add dbt test tasks to ``tasks_map`` according to ``render_config.test_behavior``.
@@ -1268,11 +1489,15 @@ def _add_test_tasks(
         tasks_map[f"{dbt_project_name}_test"] = test_task
     elif render_config.test_behavior in (TestBehavior.BUILD, TestBehavior.AFTER_EACH):
         # Handle detached test nodes
+        nodes_outside_producer = nodes_outside_producer or set()
         for node_id, node in detached_nodes.items():
             detached_node_name = calculate_detached_node_name(node)
+            # A detached test the producer does not run (its own profile override, or downstream of
+            # one) has to execute dbt itself.
+            detached_execution_mode = _execution_mode_outside_producer(execution_mode, node_id, nodes_outside_producer)
             test_meta = create_test_task_metadata(
                 detached_node_name,
-                execution_mode,
+                detached_execution_mode,
                 test_indirect_selection,
                 task_args=task_args,
                 on_warning_callback=on_warning_callback,
@@ -1284,9 +1509,71 @@ def _add_test_tasks(
                 **task_or_group_args,
                 "task_meta": test_meta,
                 "resource_type": node.resource_type,
+                "execution_mode": detached_execution_mode,
             }
             test_task = generate_or_convert_task(**test_task_args)
             tasks_map[node_id] = test_task
+        _add_concrete_profile_override_tests(
+            nodes=nodes,
+            tasks_map=tasks_map,
+            nodes_outside_producer=nodes_outside_producer,
+            task_or_group_args=task_or_group_args,
+            execution_mode=execution_mode,
+            test_indirect_selection=test_indirect_selection,
+            task_args=task_args,
+            render_config=render_config,
+            on_warning_callback=on_warning_callback,
+        )
+
+
+def _add_concrete_profile_override_tests(
+    nodes: dict[str, DbtNode],
+    tasks_map: dict[str, TaskGroup | BaseOperator],
+    nodes_outside_producer: set[str],
+    task_or_group_args: dict[str, Any],
+    execution_mode: ExecutionMode,
+    test_indirect_selection: TestIndirectSelection,
+    task_args: dict[str, Any],
+    render_config: RenderConfig,
+    on_warning_callback: Callable[..., Any] | None,
+) -> None:
+    """Run tests the producer will not, because excluding one parent drops the test under eager selection."""
+    if not task_or_group_args:
+        return
+    for node_id, node in nodes.items():
+        if node.resource_type != DbtResourceType.TEST or node_id not in nodes_outside_producer:
+            continue
+        if node_id in tasks_map or not any(parent_id in nodes_outside_producer for parent_id in node.depends_on):
+            continue
+        # An outside parent with its own test task already runs ``dbt test --select <parent>``, which
+        # includes this test. A second task would duplicate it.
+        if any(
+            parent_id in nodes_outside_producer and nodes[parent_id].has_non_detached_test
+            for parent_id in node.depends_on
+            if parent_id in nodes
+        ):
+            continue
+        concrete_mode = _execution_mode_outside_producer(execution_mode, node_id, nodes_outside_producer)
+        test_meta = create_test_task_metadata(
+            calculate_detached_node_name(node),
+            concrete_mode,
+            test_indirect_selection,
+            task_args=task_args,
+            on_warning_callback=on_warning_callback,
+            render_config=render_config,
+            node=node,
+            enable_owner_inheritance=render_config.enable_owner_inheritance,
+        )
+        test_task = generate_or_convert_task(
+            **{
+                **task_or_group_args,
+                "task_meta": test_meta,
+                "resource_type": node.resource_type,
+                "node": node,
+                "execution_mode": concrete_mode,
+            }
+        )
+        tasks_map[node_id] = test_task
 
 
 def build_airflow_graph(
@@ -1352,12 +1639,18 @@ def build_airflow_graph(
     )
 
     virtualenv_dir = None
+    nodes_outside_producer: set[str] = set()
+    producer_tests_per_model = tests_per_model
+    models_with_producer_tests: set[str] | None = None
 
     if execution_mode == ExecutionMode.AIRFLOW_ASYNC:
         # This property is only relevant for the setup task, not the other tasks:
         virtualenv_dir = task_args.pop("virtualenv_dir", None)
     elif execution_mode in (ExecutionMode.WATCHER, ExecutionMode.WATCHER_KUBERNETES, ExecutionMode.WATCHER_GCP_GKE):
-        _warn_about_profile_overrides_ignored_by_watcher_producer(nodes, execution_mode, render_config)
+        extra_exclude, nodes_outside_producer = _prepare_watcher_profile_overrides(nodes, execution_mode, render_config)
+        producer_tests_per_model, models_with_producer_tests = _tests_run_by_producer(
+            tests_per_model, nodes, nodes_outside_producer
+        )
         setup_operator_args = getattr(execution_config, "setup_operator_args", None) or {}
         # We are intentionally creating the producer task ahead of the consumer tasks
         # Airflow priority weight is not being respected in multiple versions of the library, including 3.1
@@ -1369,7 +1662,8 @@ def build_airflow_graph(
             task_group=task_group,
             render_config=render_config,
             execution_mode=execution_mode,
-            tests_per_model=tests_per_model,
+            tests_per_model=producer_tests_per_model,
+            extra_exclude=extra_exclude,
         )
 
     for node_id, node in nodes.items():
@@ -1386,8 +1680,9 @@ def build_airflow_graph(
             "task_args": task_args,
             "dbt_project_name": dbt_project_name,
             "render_config": render_config,
-            # Properties from ExecutionConfig:
-            "execution_mode": execution_mode,
+            # Properties from ExecutionConfig. Nodes kept out of the watcher producer use the
+            # concrete mode (local / kubernetes / GKE) so their profile override actually runs.
+            "execution_mode": _execution_mode_outside_producer(execution_mode, node_id, nodes_outside_producer),
             "test_indirect_selection": test_indirect_selection,
             # Argument to DbtDag or DbtTaskGroup:
             "on_warning_callback": on_warning_callback,
@@ -1395,12 +1690,18 @@ def build_airflow_graph(
             "detached_from_parent": detached_from_parent,
             "node_converters": render_config.node_converters or {},
             "test_operator_kwargs": test_operator_kwargs,
+            "models_with_producer_tests": models_with_producer_tests,
         }
 
         task_or_group = generate_task_or_group(**task_or_group_args, filtered_nodes=nodes)
         if task_or_group is not None:
             tasks_map[node_id] = task_or_group
         task_group = parent_task_group
+
+    # The per-node loop stores the concrete mode on nodes kept out of the producer. Test tasks added
+    # below start from the task group's execution mode; detached tests pick the concrete mode themselves.
+    if task_or_group_args:
+        task_or_group_args["execution_mode"] = execution_mode
 
     # Add dbt test tasks according to the configured test behavior
     _add_test_tasks(
@@ -1415,6 +1716,7 @@ def build_airflow_graph(
         task_args=task_args,
         render_config=render_config,
         on_warning_callback=on_warning_callback,
+        nodes_outside_producer=nodes_outside_producer,
     )
 
     create_airflow_task_dependencies(nodes, tasks_map)
@@ -1428,6 +1730,7 @@ def build_airflow_graph(
             task_args=task_args,
             tasks_map=tasks_map,
             nodes=nodes,
+            nodes_outside_producer=nodes_outside_producer,
         )
 
     if settings.enable_setup_async_task:

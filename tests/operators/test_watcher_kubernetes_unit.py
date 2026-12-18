@@ -335,6 +335,29 @@ def test_test_sensor_is_test_sensor_property():
     assert sensor.is_test_sensor is True
 
 
+def test_test_sensor_invokes_on_warning_callback_when_tests_warn():
+    callback = MagicMock()
+    sensor = make_test_sensor(on_warning_callback=callback)
+    summary = {
+        "status": "pass",
+        "passed_count": 1,
+        "failed_count": 0,
+        "total_count": 1,
+        "failed_tests": [],
+        "warned_tests": ["not_null_orders_id"],
+        "warned_results": ["Got 1 result, configured to warn if != 0"],
+    }
+    ti = MagicMock()
+    ti.try_number = 1
+    ti.xcom_pull.side_effect = lambda *_, key=None, **__: summary if key and key.endswith("_tests_status") else None
+    context = {"ti": ti, "run_id": "run", "task_instance": MagicMock(map_index=0)}
+
+    assert sensor.poke(context) is True
+    callback.assert_called_once()
+    assert callback.call_args.args[0]["test_names"] == ["not_null_orders_id"]
+    assert callback.call_args.args[0]["test_results"] == ["Got 1 result, configured to warn if != 0"]
+
+
 @pytest.mark.parametrize(
     "xcom_return, expected",
     [

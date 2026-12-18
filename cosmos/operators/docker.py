@@ -117,6 +117,10 @@ class DbtDockerBaseOperator(AbstractDbtBase, DockerOperator):  # type: ignore[mi
         # to add that in the future
         self.dbt_executable_path = "dbt"
         dbt_cmd, env_vars = self.build_cmd(context=context, cmd_flags=cmd_flags)
+        # ``add_global_flags`` skips project_dir so local mode can point dbt at a
+        # temporary copy. Docker runs in an image, so pass the path the user set.
+        if self.project_dir:
+            dbt_cmd.extend(["--project-dir", str(self.project_dir)])
         # set env vars
         self.environment: dict[str, Any] = {**env_vars, **self.environment}
         self.command: list[str] = dbt_cmd

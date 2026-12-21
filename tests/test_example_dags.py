@@ -40,7 +40,7 @@ if importlib.util.find_spec("dbt_loom") is None:
     IGNORED_DAG_FILES.append("cross_project_dbt_ls_dag.py")
     IGNORED_DAG_FILES.append("cross_project_bidirectional_dag.py")
 
-# A test may parse its DAG file, so its limit covers every parse attempt plus the DAG run. The thread method ends the
+# A test may parse its DAG files, so its limit covers every parse attempt plus the DAG run. The thread method ends the
 # whole pytest process on overrun, which is why the limit must not be too tight. Signal would not work: the DagBag
 # import timeout uses SIGALRM too and cancels pytest-timeout's alarm.
 pytestmark = pytest.mark.timeout(test_utils.example_dag_test_timeout(), method="thread")
@@ -71,14 +71,13 @@ def get_ignored_dag_files() -> list[str]:
 
 
 @cache
-def get_dag_files() -> dict[str, str]:
+def get_dag_files() -> dict[str, list[str]]:
     """Map each dag id under test to its file: only ``TEST_SINGLE_DAG``'s file when set, else all not ignored."""
     single_dag = os.getenv("TEST_SINGLE_DAG")
     if single_dag:
-        ignored = [path.name for path in EXAMPLE_DAGS_DIR.glob("*.py") if path.name != single_dag]
+        dag_files = test_utils.example_dag_files(EXAMPLE_DAGS_DIR, only_file=single_dag)
     else:
-        ignored = get_ignored_dag_files()
-    dag_files = test_utils.example_dag_files(EXAMPLE_DAGS_DIR, ignored)
+        dag_files = test_utils.example_dag_files(EXAMPLE_DAGS_DIR, get_ignored_dag_files())
     assert dag_files, f"No example DAGs selected (TEST_SINGLE_DAG={single_dag!r})"
     return dag_files
 

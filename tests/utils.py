@@ -95,7 +95,7 @@ def _read_dag_ids(path: Path) -> list[str] | None:
     """
     try:
         tree = ast.parse(path.read_bytes(), filename=str(path))
-    except (SyntaxError, ValueError):
+    except (SyntaxError, ValueError, RecursionError):
         return None
     dag_ids = []
     for node in ast.walk(tree):
@@ -120,19 +120,30 @@ def _read_dag_ids(path: Path) -> list[str] | None:
     return list(dict.fromkeys(dag_ids)) or None
 
 
-def example_dag_files(dags_dir: Path, ignored_files: Iterable[str] = ()) -> dict[str, str]:
-    """Map each dag id in the top level of ``dags_dir`` to its file, reading the source so collection imports nothing.
+def _might_contain_dag(path: Path) -> bool:
+    # Airflow's safe-mode heuristic (DagBag skips files without these words), so helpers and dbt models are left out.
+    content = path.read_bytes().lower()
+    return b"airflow" in content and (b"dag" in content or b"asset" in content)
 
-    A file whose dag ids cannot be read is keyed by its file name, and an id found in several files maps to all of
-    them, so in both cases its own test fails instead of the whole collection.
+
+def example_dag_files(
+    dags_dir: Path, ignored_files: Iterable[str] = (), only_file: str | None = None
+) -> dict[str, list[str]]:
+    """Map each dag id under ``dags_dir`` to the files (relative paths) defining it, reading source, not importing.
+
+    A file whose dag ids cannot be read is keyed by its path, and an id in several files lists them all, so either
+    case fails its own test instead of the whole collection.
     """
     ignored = set(ignored_files)
-    dag_files: dict[str, str] = {}
-    for path in sorted(dags_dir.glob("*.py")):
-        if path.name in ignored:
+    dag_files: dict[str, list[str]] = {}
+    for path in sorted(dags_dir.rglob("*.py")):
+        relative_path = path.relative_to(dags_dir).as_posix()
+        if (only_file is not None and relative_path != only_file) or relative_path in ignored:
             continue
-        for dag_id in _read_dag_ids(path) or [path.name]:
-            dag_files[dag_id] = f"{dag_files[dag_id]}, {path.name}" if dag_id in dag_files else path.name
+        if not path.is_file() or not _might_contain_dag(path):
+            continue
+        for dag_id in _read_dag_ids(path) or [relative_path]:
+            dag_files.setdefault(dag_id, []).append(relative_path)
     return dag_files
 
 
@@ -164,14 +175,19 @@ get_example_dag_bag = cache(parse_example_dag_file)
 
 
 def get_example_dag(
-    dags_dir: Path, dag_files: dict[str, str], dag_id: str, parse_dag_file: Callable[[Path], Any] = get_example_dag_bag
+    dags_dir: Path,
+    dag_files: dict[str, list[str]],
+    dag_id: str,
+    parse_dag_file: Callable[[Path], Any] = get_example_dag_bag,
 ) -> DAG:
     """Parse only the file that defines ``dag_id`` and return the DAG, failing on any import error."""
-    dag_file = dag_files[dag_id]
-    assert ", " not in dag_file, f"dag id {dag_id} is defined in more than one file: {dag_file}"
+    assert dag_id in dag_files, f"{dag_id} is not among the selected example DAGs (TEST_SINGLE_DAG or an ignore list)"
+    files = dag_files[dag_id]
+    assert len(files) == 1, f"dag id {dag_id} is defined in more than one file: {', '.join(files)}"
+    dag_file = files[0]
     dag_bag = parse_dag_file(dags_dir / dag_file)
     assert not dag_bag.import_errors, dag_bag.import_errors
-    unexpected = set(dag_bag.dag_ids) - {known for known, file in dag_files.items() if file == dag_file}
+    unexpected = set(dag_bag.dag_ids) - {known for known, known_files in dag_files.items() if dag_file in known_files}
     assert not unexpected, f"{dag_file} defines {sorted(unexpected)}, which the tests cannot find without importing it"
     dag = dag_bag.get_dag(dag_id)
     assert dag is not None, f"{dag_file} did not define {dag_id}"

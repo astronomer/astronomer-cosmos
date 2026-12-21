@@ -27,12 +27,13 @@ IGNORED_DAG_FILES = [
 pytestmark = pytest.mark.timeout(test_utils.example_dag_test_timeout(), method="thread")
 
 # Its own cache, so this module parses each file itself instead of reusing test_example_dags.py's DagBag. Parsing now
-# happens at test time, so connections that earlier tests created in the Airflow DB can still exist.
+# happens at test time, so on Airflow 2, which looks up connections in the DB while parsing, ones created by earlier
+# tests are visible.
 parse_dag_file = cache(test_utils.parse_example_dag_file)
 
 
 @cache
-def get_dag_files() -> dict[str, str]:
+def get_dag_files() -> dict[str, list[str]]:
     ignored = [*IGNORED_DAG_FILES, *dag_files_to_ignore(EXAMPLE_DAGS_DIR)]
     if AIRFLOW_VERSION.release[:2] >= (3, 0):
         ignored.append("example_cosmos_cleanup_dag.py")

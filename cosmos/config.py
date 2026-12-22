@@ -44,6 +44,13 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
+# Has no trailing period because ``dbt_project_path_bundle_hint``, which may follow it, starts with one.
+MISSING_MANIFEST_HINT = (
+    ". The deployed project must contain the dbt manifest (by default `target/manifest.json`). Run `dbt parse` or "
+    "`dbt compile` before deploying, and check that the generated file is part of the deployment. If only some "
+    "deployments include it, this error can appear and disappear between them"
+)
+
 
 class CosmosConfigException(Exception):
     """
@@ -447,8 +454,11 @@ class ProjectConfig:
 
         for name, path in mandatory_paths.items():
             if path is None or not path.exists():
+                manifest_hint = MISSING_MANIFEST_HINT if name == "manifest" else ""
                 raise CosmosValueError(
-                    f"Could not find {name} at {path}" + dbt_project_path_bundle_hint(self.dbt_project_path)
+                    f"Could not find {name} at {path}"
+                    + manifest_hint
+                    + dbt_project_path_bundle_hint(self.dbt_project_path)
                 )
 
     def is_manifest_available(self) -> bool:

@@ -81,6 +81,8 @@ class BaseProfileMapping(ABC):
 
     required_fields: list[str] = []
     secret_fields: list[str] = []
+    # secret fields the dbt adapter can do without
+    optional_secret_fields: list[str] = []
     airflow_param_mapping: dict[str, str | list[str]] = {}
 
     _conn: Connection | None = None
@@ -242,6 +244,9 @@ class BaseProfileMapping(ABC):
         for field in self.secret_fields:
             env_var_name = self.get_env_var_name(field)
             value = self.get_dbt_value(field)
+
+            if value is None and field in self.optional_secret_fields:
+                continue
 
             if value is None:
                 airflow_fields = self.airflow_param_mapping.get(field, [])

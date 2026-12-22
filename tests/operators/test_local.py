@@ -3963,7 +3963,7 @@ class _OldSignatureHandleDatasets(ConcreteDbtLocalBaseOperator):
         self.registered = "handled"
 
 
-def _run_command_emitting(operator, tmp_path):
+def _run_command_emitting(operator, tmp_path, **run_command_kwargs):
     """Run ``run_command`` with dbt and OpenLineage replaced, so that only the asset emission runs for real."""
     outlet = Asset("postgres://host:5432/db/public/customers")
     with (
@@ -3978,7 +3978,12 @@ def _run_command_emitting(operator, tmp_path):
     ):
         mock_tmp_dir.return_value.__enter__.return_value = str(tmp_path)
         mock_ensure_profile.return_value.__enter__.return_value = (tmp_path / "profiles.yml", {})
-        operator.run_command(cmd=["dbt", "run"], env={}, context={"run_id": "run", "task_instance": MagicMock()})
+        operator.run_command(
+            cmd=["dbt", "run"],
+            env={},
+            context={"run_id": "run", "task_instance": MagicMock()},
+            **run_command_kwargs,
+        )
     return outlet
 
 
@@ -4016,6 +4021,32 @@ def test_run_command_does_not_swallow_a_type_error_from_register_dataset(tmp_pat
     with pytest.raises(TypeError, match="a bug in the subclass"):
         _run_command_emitting(operator, tmp_path)
     assert operator._dbt_run_project_dir is None
+
+
+class _RecordingRegisterDataset(ConcreteDbtLocalBaseOperator):
+    def register_dataset(self, new_inlets, new_outlets, context):
+        self.project_dir_when_registering = self._dbt_run_project_dir
+
+
+@pytest.mark.parametrize("run_as_async", [False, True])
+def test_run_command_reads_no_run_results_of_an_async_run(tmp_path, run_as_async):
+    """An async run mocks the adapter, so its ``run_results.json`` must not become asset event metadata."""
+    operator = _RecordingRegisterDataset(
+        profile_config=profile_config,
+        task_id="my-task",
+        project_dir="my/dir",
+        install_deps=False,
+        invocation_mode=InvocationMode.SUBPROCESS,
+    )
+
+    with (
+        patch("cosmos.operators.local.settings.enable_setup_async_task", False),
+        patch("cosmos.operators.local.DbtLocalBaseOperator._mock_dbt_adapter"),
+        patch("cosmos.operators.local.DbtLocalBaseOperator._handle_async_execution"),
+    ):
+        _run_command_emitting(operator, tmp_path, run_as_async=run_as_async, async_context={"profile_type": "bigquery"})
+
+    assert operator.project_dir_when_registering == (None if run_as_async else tmp_path)
 
 
 class TestReadTargetSourcesJson:

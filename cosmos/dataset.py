@@ -554,6 +554,9 @@ def register_dataset_on_task(
         raise AirflowCompatibilityError(
             "To emit datasets with Airflow 3, the setting `enable_dataset_alias` must be True (default)."
         )
+    # A watcher consumer that builds its node itself emits here first, and must not emit these assets again.
+    task._emitted_outlet_uris = {*getattr(task, "_emitted_outlet_uris", ()), *(outlet.uri for outlet in new_outlets)}
+
     if not settings.enable_dataset_alias:
         from airflow.utils.session import create_session
 

@@ -704,6 +704,22 @@ class TestConsumerFallbackEmitsOneAssetEvent:
 
         assert [event.extra for event in self._alias_events(context)] == [_FALLBACK_EXTRA]
 
+    def test_fallback_whose_register_dataset_emits_nothing_leaves_the_asset_to_the_sensor(self, context, tmp_path):
+        """A subclass can override ``register_dataset``; an asset it did not register is still emitted."""
+        sensor = self._make_sensor()
+        sensor._outlet_uris = [_URI]
+        sensor._asset_extra = _PRODUCER_EXTRA
+
+        with (
+            patch("cosmos.operators._watcher.base.get_xcom_val", return_value=None),
+            patch.object(sensor, "register_dataset"),
+            patch.object(sensor, "build_and_run_cmd", side_effect=self._local_build(sensor, context, tmp_path)),
+        ):
+            sensor._fallback_to_non_watcher_run(2, context)
+        sensor._emit_datasets(context)
+
+        assert [event.extra for event in self._alias_events(context)] == [{}]
+
     def test_fallback_without_local_emission_drops_producer_metadata(self, context):
         """A Kubernetes or GKE consumer builds the node in a pod, which emits nothing, so the sensor emits it."""
         sensor = self._make_sensor()

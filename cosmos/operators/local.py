@@ -657,8 +657,6 @@ class AbstractDbtLocalBase(AbstractDbtBase):
         self.log.info("Inlets: %s", inlets)
         self.log.info("Outlets: %s", outlets)
         self.register_dataset(inlets, outlets, context)
-        # A watcher consumer that builds its node itself emits from here first; it must not add these assets again.
-        self._emitted_outlet_uris = {outlet.uri for outlet in outlets}
 
         if settings.enable_uri_xcom and (uris := [outlet.uri for outlet in outlets]):
             context["ti"].xcom_push(key="uri", value=uris)
@@ -877,7 +875,8 @@ class AbstractDbtLocalBase(AbstractDbtBase):
                     context["task_instance"].openlineage_events_completes = self.openlineage_events_completes  # type: ignore[attr-defined]
 
                 if resolve_templated_bool(self.emit_datasets):
-                    self._dbt_run_project_dir = tmp_dir_path
+                    # An async run mocks the adapter, so its run results do not describe what the warehouse did.
+                    self._dbt_run_project_dir = None if run_as_async else tmp_dir_path
                     try:
                         self._handle_datasets(context)
                     finally:

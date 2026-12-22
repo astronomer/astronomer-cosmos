@@ -874,6 +874,10 @@ def _get_latest_cached_package_lockfile(project_dir: Path) -> Path | None:
         project_sha1_hash = _get_sha1_hash(package_lockfile)
         cached_sha1_hash = _get_sha1_hash(cached_package_lockfile)
         if project_sha1_hash == cached_sha1_hash:
+            # Record the use, so the disk cleanup (delete_unused_dbt_cache_dirs) does not remove a cache in use
+            with contextlib.suppress(OSError):
+                os.utime(cached_package_lockfile.parent)
+                os.utime(cached_package_lockfile)
             return cached_package_lockfile
     cached_lockfile_dir = cache_dir / cache_identifier
     cached_lockfile_dir.mkdir(parents=True, exist_ok=True)

@@ -831,3 +831,21 @@ def test_delete_unused_dbt_cache_dirs_dag_named_like_profile_dir_keeps_cache_whi
         # Once the DAG is idle, its cache is deleted like any other
         assert delete_unused_dbt_cache_dirs(timedelta(days=5), session=_mock_session_with_runs([])) == 1
     assert not cache.exists()
+
+
+def test_get_latest_cached_package_lockfile_refreshes_modification_time(tmp_path):
+    project_dir = tmp_path / "my_project"
+    project_dir.mkdir()
+    (project_dir / "package-lock.yml").write_text("packages: []")
+    cache = tmp_path / "cache"
+
+    with patch("cosmos.cache.cache_dir", cache):
+        cached = _get_latest_cached_package_lockfile(project_dir)  # miss: creates the cache
+        old = (datetime.now(timezone.utc) - timedelta(days=10)).timestamp()
+        os.utime(cached, (old, old))
+        os.utime(cached.parent, (old, old))
+
+        assert _get_latest_cached_package_lockfile(project_dir) == cached  # hit
+
+    assert cached.stat().st_mtime > old + 86400
+    assert cached.parent.stat().st_mtime > old + 86400

@@ -1158,6 +1158,14 @@ def test_select_nodes_by_source_name():
     assert selected == expected
 
 
+@pytest.mark.parametrize("statement", ["exposure:+my_exposure", "tag:+nightly", "a+b", "tag:nightly,exposure:+x"])
+@pytest.mark.parametrize("argument", ["select", "exclude"])
+def test_select_nodes_rejects_unparseable_item(statement, argument):
+    """An item with a ``+`` in the middle used to be dropped, so the statement matched every node."""
+    with pytest.raises(CosmosValueError, match="Invalid selector"):
+        select_nodes(project_dir=SAMPLE_PROJ_PATH, nodes=sample_nodes, **{argument: [statement]})
+
+
 def test_select_nodes_by_exposure_name():
     """
     Test selecting a single exposure node by exact name 'exposure:exposure_name'.

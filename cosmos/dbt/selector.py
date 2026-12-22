@@ -35,7 +35,7 @@ RESOURCE_TYPE_SELECTOR = "resource_type:"
 EXCLUDE_RESOURCE_TYPE_SELECTOR = "exclude_resource_type:"
 PLUS_SELECTOR = "+"
 AT_SELECTOR = "@"
-GRAPH_SELECTOR_REGEX = r"^(@|[0-9]*\+)?([^\+]+)(\+[0-9]*)?$|"
+GRAPH_SELECTOR_REGEX = r"^(@|[0-9]*\+)?([^\+]+)(\+[0-9]*)?$"
 
 logger = get_logger(__name__)
 
@@ -536,15 +536,18 @@ class SelectorConfig:
         items = statement.split(",")
 
         for item in items:
+            if not item:
+                continue
             regex_match = re.search(GRAPH_SELECTOR_REGEX, item)
-            if regex_match:
-                precursors, node_name, descendants = regex_match.groups()
-                if node_name is None:
-                    ...
-                elif precursors or descendants:
-                    self._parse_unknown_selector(item)
-                else:
-                    self._handle_no_precursors_or_descendants(item, node_name)
+            if regex_match is None:
+                # Without this, an item such as ``exposure:+name`` was dropped and the
+                # statement selected (or excluded) every node.
+                raise CosmosValueError(f"Invalid selector: {item}")
+            precursors, node_name, descendants = regex_match.groups()
+            if precursors or descendants:
+                self._parse_unknown_selector(item)
+            else:
+                self._handle_no_precursors_or_descendants(item, node_name)
 
     def _handle_no_precursors_or_descendants(self, item: str, node_name: str) -> None:
         prefix_handlers = {

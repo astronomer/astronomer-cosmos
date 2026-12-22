@@ -12,6 +12,7 @@ if version.parse(airflow_version).major >= _AIRFLOW3_MAJOR_VERSION:
 
 import errno
 import logging
+import os
 import shutil
 import tempfile
 import time
@@ -39,6 +40,7 @@ from cosmos.cache import (
     _update_partial_parse_cache,
     create_cache_profile,
     delete_unused_dbt_cache,
+    delete_unused_dbt_cache_dirs,
     get_cache_seed_checksum,
     get_cached_profile,
     is_cache_package_lockfile_enabled,
@@ -656,3 +658,93 @@ def test_store_cache_seed_checksum_swallows_backend_errors(mock_variable, caplog
     caplog.set_level(logging.WARNING)
     store_cache_seed_checksum("my_dag", "seed.pkg.my_seed", "new-checksum")  # must not raise
     assert "Failed to persist seed checksum" in caplog.text
+
+
+def _make_cache_dir(base: Path, name: str, age: timedelta) -> Path:
+    directory = base / name / "target"
+    directory.mkdir(parents=True)
+    (directory / "partial_parse.msgpack").write_text("x")
+    old = (datetime.now(timezone.utc) - age).timestamp()
+    for path in (directory / "partial_parse.msgpack", directory, directory.parent):
+        os.utime(path, (old, old))
+    return directory.parent
+
+
+def _mock_session_with_runs(runs):
+    session = MagicMock()
+    session.execute.return_value.all.return_value = runs
+    return session
+
+
+def test_delete_unused_dbt_cache_dirs_deletes_only_old_entries(tmp_path):
+    old = _make_cache_dir(tmp_path, "old_dag", timedelta(days=10))
+    fresh = _make_cache_dir(tmp_path, "fresh_dag", timedelta(hours=1))
+
+    with patch("cosmos.cache.cache_dir", tmp_path):
+        assert delete_unused_dbt_cache_dirs(timedelta(days=5), session=_mock_session_with_runs([])) == 1
+
+    assert not old.exists()
+    assert fresh.exists()
+
+
+def test_delete_unused_dbt_cache_dirs_keeps_entry_with_recent_dag_run(tmp_path):
+    task_group = _make_cache_dir(tmp_path, "my___dag__tg", timedelta(days=10))
+    unrelated = _make_cache_dir(tmp_path, "other", timedelta(days=10))
+    recent = datetime.now(timezone.utc) - timedelta(hours=1)
+
+    with patch("cosmos.cache.cache_dir", tmp_path):
+        deleted = delete_unused_dbt_cache_dirs(timedelta(days=5), session=_mock_session_with_runs([("my.dag", recent)]))
+
+    assert deleted == 1
+    assert task_group.exists()
+    assert not unrelated.exists()
+
+
+def test_delete_unused_dbt_cache_dirs_deletes_old_profile_versions_but_not_profile_dir(tmp_path):
+    profile_dir = tmp_path / dbt_profile_cache_dir_name
+    old_version = _make_cache_dir(profile_dir, "abc", timedelta(days=10))
+    new_version = _make_cache_dir(profile_dir, "def", timedelta(hours=1))
+    # Even a recent DAG run does not apply to profile versions
+    with patch("cosmos.cache.cache_dir", tmp_path):
+        assert delete_unused_dbt_cache_dirs(timedelta(days=5), session=_mock_session_with_runs([])) == 1
+
+    assert profile_dir.exists()
+    assert not old_version.exists()
+    assert new_version.exists()
+
+
+def test_delete_unused_dbt_cache_dirs_dry_run_keeps_everything(tmp_path):
+    old = _make_cache_dir(tmp_path, "old_dag", timedelta(days=10))
+
+    with patch("cosmos.cache.cache_dir", tmp_path):
+        assert delete_unused_dbt_cache_dirs(timedelta(days=5), session=_mock_session_with_runs([]), dry_run=True) == 1
+
+    assert old.exists()
+
+
+def test_delete_unused_dbt_cache_dirs_skips_entries_it_cannot_delete(tmp_path):
+    old = _make_cache_dir(tmp_path, "old_dag", timedelta(days=10))
+
+    with patch("cosmos.cache.cache_dir", tmp_path), patch("cosmos.cache.shutil.rmtree", side_effect=OSError("boom")):
+        assert delete_unused_dbt_cache_dirs(timedelta(days=5), session=_mock_session_with_runs([])) == 0
+
+    assert old.exists()
+
+
+def test_delete_unused_dbt_cache_dirs_ignores_symlinks_and_files(tmp_path):
+    outside = tmp_path / "outside"
+    _make_cache_dir(outside, "keep", timedelta(days=10))
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    (cache / "link").symlink_to(outside, target_is_directory=True)
+    (cache / "file.txt").write_text("x")
+
+    with patch("cosmos.cache.cache_dir", cache):
+        assert delete_unused_dbt_cache_dirs(timedelta(days=5), session=_mock_session_with_runs([])) == 0
+
+    assert (outside / "keep").exists()
+
+
+def test_delete_unused_dbt_cache_dirs_missing_cache_dir(tmp_path):
+    with patch("cosmos.cache.cache_dir", tmp_path / "missing"):
+        assert delete_unused_dbt_cache_dirs(timedelta(days=5), session=_mock_session_with_runs([])) == 0

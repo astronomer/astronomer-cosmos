@@ -101,6 +101,16 @@ As an example, the following clean-up DAG will delete any cache associated with 
     :start-after: [START cache_example]
     :end-before: [END cache_example]
 
+**Cleaning up stale cache stored on disk**
+
+Cosmos also stores cache in the local disk, inside the directory set by ``[cosmos] cache_dir`` (``$TMPDIR/cosmos`` by default): the partial parse, manifest and package lockfile of each ``DbtDag``, ``DbtTaskGroup`` or dbt project, and the profile cache. To delete the entries that have not been used recently, use the method ``delete_unused_dbt_cache_dirs``, as shown in the example DAG above.
+
+A directory is deleted when nothing inside it was modified within ``max_age_last_usage`` and, if the DAG that owns it has runs in the Airflow metadata database, none of them is that recent. Use ``dry_run=True`` to only log what would be deleted.
+
+.. note::
+
+    The method only cleans the disk of the node where it runs. In deployments with several workers, run it on each of them or use a shared ``cache_dir``. When workers use ephemeral storage, such as the default ``/tmp`` in containers, the cache is already lost when they are replaced.
+
 **Cache key**
 
 The Airflow variables that represent the dbt ls cache are prefixed by ``cosmos_cache``.

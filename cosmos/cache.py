@@ -5,6 +5,7 @@ import errno
 import functools
 import hashlib
 import json
+import shutil
 import time
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
@@ -21,7 +22,7 @@ try:
 except ImportError:
     from airflow.models.dag import DAG  # type: ignore[assignment]
 from airflow.utils.session import provide_session
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -647,6 +648,132 @@ def delete_unused_dbt_yaml_selectors_remote_cache_files(  # pragma: no cover
     :return: Number of remote cache files deleted
     """
     return delete_unused_dbt_remote_cache_files(max_age_last_usage, session, cache_type="dbt yaml selectors")
+
+
+def _get_latest_mtime(path: Path) -> float:
+    """
+    Return the most recent modification time among a directory and everything inside it.
+
+    :param path: Directory (or file) of interest
+    :return: Latest ``st_mtime``, or 0 if the path cannot be read
+    """
+    latest = _get_timestamp(path)
+    if path.is_dir():
+        for child in path.rglob("*"):
+            try:
+                latest = max(latest, child.lstat().st_mtime)
+            except OSError:
+                continue
+    return latest
+
+
+def _get_last_run_per_cache_identifier(session: Session) -> dict[str, datetime]:
+    """
+    Map each Cosmos cache identifier to the date of the latest run of its DAG.
+
+    The identifier cannot be reversed to a ``dag_id`` (``.`` and ``_`` are ambiguous), so it is
+    computed from every ``dag_id`` that has runs, as ``_create_cache_identifier`` does.
+    """
+    run_date = getattr(DagRun, "logical_date", None) or DagRun.execution_date
+    rows = session.execute(select(DagRun.dag_id, func.max(run_date)).group_by(DagRun.dag_id)).all()
+    last_runs: dict[str, datetime] = {}
+    for dag_id, last_run in rows:
+        if last_run is None:
+            continue
+        if last_run.tzinfo is None:
+            last_run = last_run.replace(tzinfo=timezone.utc)
+        last_runs[dag_id.replace(".", "___")] = last_run
+    return last_runs
+
+
+def _was_dag_run_recently(identifier: str, last_runs: dict[str, datetime], threshold: datetime) -> bool:
+    """
+    Return True if any DAG that could own the cache directory ``identifier`` ran after ``threshold``.
+
+    A directory is named ``<dag_id>`` or ``<dag_id>__<task_group_id>``. Since this is ambiguous, every DAG
+    whose identifier equals the name or is a ``__``-separated prefix of it is considered, to err on keeping cache.
+    """
+    for dag_identifier, last_run in last_runs.items():
+        if (identifier == dag_identifier or identifier.startswith(dag_identifier + "__")) and last_run >= threshold:
+            return True
+    return False
+
+
+def _list_disk_cache_candidates() -> list[tuple[Path, bool]]:
+    """
+    List the directories inside ``cache_dir`` that are eligible for deletion.
+
+    Symlinks and files are ignored. The profile cache directory is never a candidate itself, only the
+    profile version directories inside it.
+
+    :return: Tuples of (path, is_profile_version_dir)
+    """
+    candidates: list[tuple[Path, bool]] = []
+    for entry in cache_dir.iterdir():
+        if entry.is_symlink() or not entry.is_dir():
+            continue
+        if entry.name == dbt_profile_cache_dir_name:
+            candidates.extend((version_dir, True) for version_dir in entry.iterdir() if not version_dir.is_symlink())
+        else:
+            candidates.append((entry, False))
+    return candidates
+
+
+@provide_session
+def delete_unused_dbt_cache_dirs(
+    max_age_last_usage: timedelta = timedelta(days=30),
+    session: Session | None = None,
+    dry_run: bool = False,
+) -> int:
+    """
+    Delete Cosmos cache stored in the local disk (``[cosmos] cache_dir``) that has not been used recently.
+
+    This covers the partial parse, manifest and package lockfile cache (one directory per DbtDag, DbtTaskGroup
+    or dbt project) and the profile cache (one directory per profile version). The dbt ls and YAML selectors
+    cache are stored in Airflow Variables or remote storage, so they are not affected, see
+    ``delete_unused_dbt_ls_cache`` and ``delete_unused_dbt_ls_remote_cache_files``.
+
+    A directory is deleted when nothing inside it was modified within ``max_age_last_usage`` and, if it belongs to
+    a DAG that was run (as per the Airflow metadata database), that DAG was not run within that timeframe either.
+
+    Only the disk of the node where this function runs is cleaned up.
+
+    :param max_age_last_usage: Delete cache that has not been used within this timeframe
+    :param session: SQLAlchemy session for Airflow metadata database (automatically provided by @provide_session)
+    :param dry_run: If True, only log what would be deleted
+    :return: Number of cache directories deleted (or that would be deleted, if ``dry_run``)
+    """
+    logger.info("Delete the Cosmos cache stored in %s that hasn't been used for %s", cache_dir, max_age_last_usage)
+    if not cache_dir.is_dir():
+        logger.info("Cosmos cache directory %s does not exist. Nothing to delete.", cache_dir)
+        return 0
+
+    threshold = datetime.now(timezone.utc) - max_age_last_usage
+    last_runs = _get_last_run_per_cache_identifier(session) if session is not None else {}
+
+    candidates = _list_disk_cache_candidates()
+
+    deleted = 0
+    for path, is_profile in candidates:
+        if not path.is_dir():
+            continue
+        if _get_latest_mtime(path) >= threshold.timestamp():
+            continue
+        if not is_profile and _was_dag_run_recently(path.name, last_runs, threshold):
+            continue
+        if dry_run:
+            logger.info("Would remove the Cosmos cache directory %s", path)
+        else:
+            logger.info("Removing the Cosmos cache directory %s", path)
+            try:
+                shutil.rmtree(path)
+            except OSError as exc:
+                logger.warning("Failed to remove the Cosmos cache directory %s: %s", path, exc)
+                continue
+        deleted += 1
+
+    logger.info("Deleted %s/%s Cosmos cache directories in %s.", deleted, len(candidates), cache_dir)
+    return deleted
 
 
 def is_profile_cache_enabled() -> bool:

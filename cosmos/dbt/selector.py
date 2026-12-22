@@ -183,11 +183,9 @@ def _check_nested_value_in_dict(dict_: dict[Any, Any], pattern: str) -> bool:
 
     current: dict[Any, Any] | str = dict_
     for key in keys_values:
-        if isinstance(current, dict):
-            if key in current:
-                current = current[key]
-            else:
-                return False  # Key path doesn't exist
+        if not isinstance(current, dict) or key not in current:
+            return False  # Key path doesn't exist
+        current = current[key]
 
     return current == expected_value
 

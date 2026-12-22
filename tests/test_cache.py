@@ -817,3 +817,17 @@ def test_delete_unused_dbt_cache_dirs_with_airflow_metadata_database(vars_sessio
     assert old_c.exists()  # dag_c ran an hour ago
     assert not unrelated.exists()
     assert deleted == 2
+
+
+def test_delete_unused_dbt_cache_dirs_dag_named_like_profile_dir_keeps_cache_while_active(tmp_path):
+    cache = _make_cache_dir(tmp_path, dbt_profile_cache_dir_name, timedelta(days=10))
+    running = datetime.now(timezone.utc) - timedelta(days=10)
+
+    with patch("cosmos.cache.cache_dir", tmp_path):
+        session = _mock_session_with_runs([(dbt_profile_cache_dir_name, running, None, 1)])
+        assert delete_unused_dbt_cache_dirs(timedelta(days=5), session=session) == 0
+        assert cache.exists()
+
+        # Once the DAG is idle, its cache is deleted like any other
+        assert delete_unused_dbt_cache_dirs(timedelta(days=5), session=_mock_session_with_runs([])) == 1
+    assert not cache.exists()

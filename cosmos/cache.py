@@ -715,8 +715,8 @@ def _list_disk_cache_candidates() -> list[tuple[Path, bool]]:
     """
     List the directories inside ``cache_dir`` that are eligible for deletion.
 
-    Symlinks and files are ignored. The profile cache directory is never a candidate itself, only the
-    profile version directories inside it.
+    Symlinks and files are ignored. The profile cache directory is not a candidate itself, only the
+    profile version directories inside it, unless a DAG named like it stores its cache there.
 
     :return: Tuples of (path, is_profile_version_dir)
     """
@@ -724,10 +724,14 @@ def _list_disk_cache_candidates() -> list[tuple[Path, bool]]:
     for entry in cache_dir.iterdir():
         if entry.is_symlink() or not entry.is_dir():
             continue
-        if entry.name == dbt_profile_cache_dir_name:
-            candidates.extend((version_dir, True) for version_dir in entry.iterdir() if not version_dir.is_symlink())
-        else:
+        if entry.name != dbt_profile_cache_dir_name:
             candidates.append((entry, False))
+        elif (entry / DBT_TARGET_DIR_NAME).is_dir():
+            # A DAG whose id equals the profile directory name stores its partial parse cache here too:
+            # treat the whole directory as that DAG's cache, so its activity is checked
+            candidates.append((entry, False))
+        else:
+            candidates.extend((version_dir, True) for version_dir in entry.iterdir() if not version_dir.is_symlink())
     return candidates
 
 

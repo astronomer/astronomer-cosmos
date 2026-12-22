@@ -1158,6 +1158,52 @@ def test_select_nodes_by_source_name():
     assert selected == expected
 
 
+_marts_customers = DbtNode(
+    unique_id=f"{DbtResourceType.MODEL.value}.{SAMPLE_PROJ_PATH.stem}.customers",
+    resource_type=DbtResourceType.MODEL,
+    depends_on=[],
+    path_base=SAMPLE_PROJ_PATH,
+    original_file_path=Path("models/marts/core/customers.sql"),
+    tags=[],
+    config={},
+)
+# Defined in models/marts/schema.yml, one folder above the model.
+_marts_customers_tests = [
+    DbtNode(
+        unique_id=f"{DbtResourceType.TEST.value}.{SAMPLE_PROJ_PATH.stem}.{name}_customers_id",
+        resource_type=DbtResourceType.TEST,
+        depends_on=[_marts_customers.unique_id],
+        path_base=SAMPLE_PROJ_PATH,
+        original_file_path=Path("models/marts/schema.yml"),
+        tags=[],
+        config={},
+    )
+    for name in ("not_null", "unique")
+]
+
+
+@pytest.mark.parametrize("model_first", [True, False], ids=["model_first", "tests_first"])
+def test_select_nodes_by_path_keeps_schema_yml_tests_regardless_of_order(model_first):
+    ordered = (
+        [_marts_customers, *_marts_customers_tests] if model_first else [*_marts_customers_tests, _marts_customers]
+    )
+    nodes = {node.unique_id: node for node in ordered}
+
+    selected = select_nodes(project_dir=SAMPLE_PROJ_PATH, nodes=nodes, select=["path:models/marts/core"])
+
+    assert set(selected) == set(nodes)
+
+
+def test_select_nodes_by_path_and_resource_type_test_selects_schema_yml_tests():
+    nodes = {node.unique_id: node for node in [_marts_customers, *_marts_customers_tests]}
+
+    selected = select_nodes(
+        project_dir=SAMPLE_PROJ_PATH, nodes=nodes, select=["path:models/marts/core,resource_type:test"]
+    )
+
+    assert set(selected) == {node.unique_id for node in _marts_customers_tests}
+
+
 def test_select_nodes_by_exposure_name():
     """
     Test selecting a single exposure node by exact name 'exposure:exposure_name'.

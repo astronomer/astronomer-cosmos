@@ -680,6 +680,7 @@ class NodeSelector:
         self.nodes = nodes
         self.config = config
         self.selected_nodes: set[str] = set()
+        self._should_include_cache: dict[str, bool] = {}
 
     @property
     def select_nodes_ids_by_intersection(self) -> set[str]:
@@ -697,7 +698,7 @@ class NodeSelector:
             _warn_if_invalid_source_selector(source_selection)
 
         selected_nodes: set[str] = set()
-        self.visited_nodes: set[str] = set()
+        self._should_include_cache = {}
 
         if self.config.graph_selectors:
             graph_selected_nodes = self.select_by_graph_operator()
@@ -746,12 +747,12 @@ class NodeSelector:
     def _should_include_node(self, node_id: str, node: DbtNode) -> bool:
         """
         Checks if a single node should be included. Only runs once per node with caching."""
+        if node_id not in self._should_include_cache:
+            self._should_include_cache[node_id] = self._evaluate_node(node_id, node)
+        return self._should_include_cache[node_id]
+
+    def _evaluate_node(self, node_id: str, node: DbtNode) -> bool:
         logger.debug("Inspecting if the node <%s> should be included.", node_id)
-        if node_id in self.visited_nodes:
-            return node_id in self.selected_nodes
-
-        self.visited_nodes.add(node_id)
-
         if not self._is_tags_subset(node):
             logger.debug("Excluding node <%s>", node_id)
             return False
@@ -876,7 +877,7 @@ class NodeSelector:
             if len(node.depends_on) == 1:
                 model_node = self.nodes.get(node.depends_on[0])
                 if model_node:
-                    return self._should_include_node(node.depends_on[0], model_node)
+                    return self._is_path_matching(model_node)
         return False
 
     def select_by_graph_operator(self) -> set[str]:

@@ -141,6 +141,7 @@ class WatcherTrigger(BaseTrigger):
         if xcom_val is None:
             return None
         self._outlet_uris = xcom_val.get("outlet_uris", [])
+        self._asset_extra = xcom_val.get("asset_extra", {})
         self._upstream_failure_skip = bool(xcom_val.get("upstream_failure_skip"))
         return xcom_val.get("status")
 
@@ -238,6 +239,8 @@ class WatcherTrigger(BaseTrigger):
         outlet_uris = getattr(self, "_outlet_uris", [])
         if outlet_uris:
             event_data["outlet_uris"] = outlet_uris
+        if asset_extra := getattr(self, "_asset_extra", {}):
+            event_data["asset_extra"] = asset_extra
         if self._test_result_summary:
             event_data["test_result_summary"] = self._test_result_summary.to_dict()
         return event_data

@@ -5,6 +5,7 @@ import errno
 import functools
 import hashlib
 import json
+import os
 import shutil
 import time
 from collections import defaultdict
@@ -22,7 +23,8 @@ try:
 except ImportError:
     from airflow.models.dag import DAG  # type: ignore[assignment]
 from airflow.utils.session import provide_session
-from sqlalchemy import func, select
+from airflow.utils.state import DagRunState
+from sqlalchemy import case, func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -674,15 +676,25 @@ def _get_last_run_per_cache_identifier(session: Session) -> dict[str, datetime]:
     The identifier cannot be reversed to a ``dag_id`` (``.`` and ``_`` are ambiguous), so it is
     computed from every ``dag_id`` that has runs, as ``_create_cache_identifier`` does.
     """
-    run_date = getattr(DagRun, "logical_date", None) or DagRun.execution_date
-    rows = session.execute(select(DagRun.dag_id, func.max(run_date)).group_by(DagRun.dag_id)).all()
+    # Actual run activity is used, not the logical/execution date, which identifies the data interval:
+    # a backfill running today for last year's interval must still protect its cache.
+    active = case((DagRun.state.in_([DagRunState.RUNNING, DagRunState.QUEUED]), 1), else_=0)
+    rows = session.execute(
+        select(DagRun.dag_id, func.max(DagRun.start_date), func.max(DagRun.end_date), func.max(active)).group_by(
+            DagRun.dag_id
+        )
+    ).all()
+    now = datetime.now(timezone.utc)
     last_runs: dict[str, datetime] = {}
-    for dag_id, last_run in rows:
-        if last_run is None:
+    for dag_id, last_start, last_end, is_active in rows:
+        dates = [d if d.tzinfo else d.replace(tzinfo=timezone.utc) for d in (last_start, last_end) if d is not None]
+        if is_active:
+            dates.append(now)
+        if not dates:
             continue
-        if last_run.tzinfo is None:
-            last_run = last_run.replace(tzinfo=timezone.utc)
-        last_runs[dag_id.replace(".", "___")] = last_run
+        identifier = dag_id.replace(".", "___")
+        # Different DAG ids can normalize to the same identifier (``my.dag`` and ``my___dag``): keep the newest
+        last_runs[identifier] = max([*dates, last_runs[identifier]] if identifier in last_runs else dates)
     return last_runs
 
 
@@ -805,6 +817,10 @@ def get_cached_profile(version: str) -> Path | None:
     """
     profile_yml_path = _get_or_create_profile_cache_dir() / version / DEFAULT_PROFILES_FILE_NAME
     if profile_yml_path.exists() and profile_yml_path.is_file():
+        # Record the use, so the disk cleanup (delete_unused_dbt_cache_dirs) does not remove a profile in use
+        with contextlib.suppress(OSError):
+            os.utime(profile_yml_path.parent)
+            os.utime(profile_yml_path)
         return profile_yml_path
     return None
 

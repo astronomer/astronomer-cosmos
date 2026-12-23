@@ -94,3 +94,16 @@ def test_extra_gcp_fields(mock_bigquery_conn_extra_gcp: Connection):
         "threads": 1,
     }
     assert profile_mapping.profile == expected
+
+
+def test_execution_project(mock_bigquery_conn: Connection):
+    """execution_project is optional, read from the connection extra and overridden by profile_args."""
+    conn = mock_bigquery_conn
+    profile_mapping = GoogleCloudOauthProfileMapping(conn, {})
+    assert "execution_project" not in profile_mapping.profile
+
+    conn.extra = json.dumps({**conn.extra_dejson, "execution_project": "exec_project"})
+    assert profile_mapping.profile["execution_project"] == "exec_project"
+
+    profile_mapping.profile_args = {"execution_project": "args_project"}
+    assert profile_mapping.profile["execution_project"] == "args_project"

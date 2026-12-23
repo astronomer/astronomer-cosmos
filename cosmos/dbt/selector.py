@@ -36,6 +36,8 @@ EXCLUDE_RESOURCE_TYPE_SELECTOR = "exclude_resource_type:"
 PLUS_SELECTOR = "+"
 AT_SELECTOR = "@"
 GRAPH_SELECTOR_REGEX = r"^(@|[0-9]*\+)?([^\+]+)(\+[0-9]*)?$"
+# A graph operator written after the method, as in ``exposure:+name``, instead of before it.
+MISPLACED_GRAPH_OPERATOR_REGEX = r"^([^:\+]+:)([0-9]*\+)(.+)$"
 
 logger = get_logger(__name__)
 
@@ -502,6 +504,8 @@ class SelectorConfig:
         )  # bare strings: match by package_name, node name or folder name (dbt ls-like)
         self.resource_types: list[str] = []
         self.exclude_resource_types: list[str] = []
+        # Items Cosmos cannot parse. They only matter when Cosmos applies the selection, because dbt may support them.
+        self.unparseable_items: list[str] = []
         self.load_from_statement(statement)
 
     @property
@@ -533,16 +537,15 @@ class SelectorConfig:
         https://docs.getdbt.com/reference/node-selection/syntax
         https://docs.getdbt.com/reference/node-selection/yaml-selectors
         """
-        items = statement.split(",")
+        items = statement.strip().split(",")
 
         for item in items:
             if not item:
                 continue
             regex_match = re.search(GRAPH_SELECTOR_REGEX, item)
             if regex_match is None:
-                # Without this, an item such as ``exposure:+name`` was dropped and the
-                # statement selected (or excluded) every node.
-                raise CosmosValueError(f"Invalid selector: {item}")
+                self.unparseable_items.append(item)
+                continue
             precursors, node_name, descendants = regex_match.groups()
             if precursors or descendants:
                 self._parse_unknown_selector(item)
@@ -673,6 +676,14 @@ class SelectorConfig:
         )
 
 
+def _unparseable_item_message(item: str) -> str:
+    message = f"Cosmos does not support the selector '{item}': a `+` can only be at the start or the end of an item."
+    suggestion = re.sub(MISPLACED_GRAPH_OPERATOR_REGEX, r"\2\1\3", item)
+    if suggestion != item and re.search(GRAPH_SELECTOR_REGEX, suggestion):
+        message += f" Did you mean '{suggestion}'?"
+    return message
+
+
 class NodeSelector:
     """
     Class to select nodes based on a selector config.
@@ -695,6 +706,10 @@ class NodeSelector:
         https://docs.getdbt.com/reference/node-selection/syntax
         https://docs.getdbt.com/reference/node-selection/yaml-selectors
         """
+        if self.config.unparseable_items:
+            # Dropping the item would silently widen the statement, up to matching every node.
+            raise CosmosValueError(_unparseable_item_message(self.config.unparseable_items[0]))
+
         if self.config.is_empty:
             return set(self.nodes.keys())
 

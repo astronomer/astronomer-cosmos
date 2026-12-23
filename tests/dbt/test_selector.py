@@ -1158,12 +1158,42 @@ def test_select_nodes_by_source_name():
     assert selected == expected
 
 
-@pytest.mark.parametrize("statement", ["exposure:+my_exposure", "tag:+nightly", "a+b", "tag:nightly,exposure:+x"])
+_MISPLACED_PLUS = "a `+` can only be at the start or the end of an item."
+
+
+@pytest.mark.parametrize(
+    "statement, message",
+    [
+        (
+            "exposure:+my_exposure",
+            f"Cosmos does not support the selector 'exposure:+my_exposure': {_MISPLACED_PLUS} "
+            "Did you mean '+exposure:my_exposure'?",
+        ),
+        (
+            "tag:2+nightly+",
+            f"Cosmos does not support the selector 'tag:2+nightly+': {_MISPLACED_PLUS} Did you mean '2+tag:nightly+'?",
+        ),
+        ("a+b", f"Cosmos does not support the selector 'a+b': {_MISPLACED_PLUS}"),
+        ("tag:a+b", f"Cosmos does not support the selector 'tag:a+b': {_MISPLACED_PLUS}"),
+        (
+            "tag:nightly,exposure:+x",
+            f"Cosmos does not support the selector 'exposure:+x': {_MISPLACED_PLUS} Did you mean '+exposure:x'?",
+        ),
+    ],
+)
 @pytest.mark.parametrize("argument", ["select", "exclude"])
-def test_select_nodes_rejects_unparseable_item(statement, argument):
-    """An item with a ``+`` in the middle used to be dropped, so the statement matched every node."""
-    with pytest.raises(CosmosValueError, match="Invalid selector"):
+def test_select_nodes_rejects_unparseable_item(statement, message, argument):
+    """An item with a ``+`` in the middle used to be dropped, so its condition was silently ignored."""
+    with pytest.raises(CosmosValueError) as err:
         select_nodes(project_dir=SAMPLE_PROJ_PATH, nodes=sample_nodes, **{argument: [statement]})
+    assert str(err.value) == message
+
+
+def test_select_nodes_ignores_whitespace_around_statement():
+    expected = select_nodes(project_dir=SAMPLE_PROJ_PATH, nodes=sample_nodes, select=["parent+"])
+
+    assert len(expected) > 1
+    assert select_nodes(project_dir=SAMPLE_PROJ_PATH, nodes=sample_nodes, select=["parent+ "]) == expected
 
 
 def test_select_nodes_by_exposure_name():

@@ -799,7 +799,6 @@ def test_should_include_node_without_depends_on(selector_config):
         config={},
     )
     selector = NodeSelector({}, selector_config)
-    selector.visited_nodes = set()
     selector._should_include_node(node.unique_id, node)
 
 
@@ -1202,6 +1201,54 @@ def test_select_nodes_by_path_and_resource_type_test_selects_schema_yml_tests():
     )
 
     assert set(selected) == {node.unique_id for node in _marts_customers_tests}
+
+
+_staging_orders = DbtNode(
+    unique_id=f"{DbtResourceType.MODEL.value}.{SAMPLE_PROJ_PATH.stem}.stg_orders",
+    resource_type=DbtResourceType.MODEL,
+    depends_on=[],
+    path_base=SAMPLE_PROJ_PATH,
+    original_file_path=Path("models/staging/stg_orders.sql"),
+    tags=[],
+    config={},
+)
+
+
+@pytest.mark.parametrize(
+    "depends_on, yaml_file",
+    [
+        ([_staging_orders.unique_id, _marts_customers.unique_id], "models/staging/schema.yml"),
+        ([_marts_customers.unique_id], "models/marts/_marts__models.yml"),
+    ],
+    ids=["relationships_test", "file_not_named_schema_yml"],
+)
+def test_select_nodes_by_path_selects_tests_through_any_parent(depends_on, yaml_file):
+    test_node = DbtNode(
+        unique_id=f"{DbtResourceType.TEST.value}.{SAMPLE_PROJ_PATH.stem}.some_test",
+        resource_type=DbtResourceType.TEST,
+        depends_on=depends_on,
+        path_base=SAMPLE_PROJ_PATH,
+        original_file_path=Path(yaml_file),
+        tags=[],
+        config={},
+    )
+    nodes = {node.unique_id: node for node in [_marts_customers, _staging_orders, test_node]}
+
+    selected = select_nodes(
+        project_dir=SAMPLE_PROJ_PATH, nodes=nodes, select=["path:models/marts/core,resource_type:test"]
+    )
+
+    assert set(selected) == {test_node.unique_id}
+
+
+def test_select_nodes_exclude_path_and_resource_type_test_excludes_schema_yml_tests():
+    nodes = {node.unique_id: node for node in [_marts_customers, *_marts_customers_tests, _staging_orders]}
+
+    selected = select_nodes(
+        project_dir=SAMPLE_PROJ_PATH, nodes=nodes, exclude=["path:models/marts/core,resource_type:test"]
+    )
+
+    assert set(selected) == {_marts_customers.unique_id, _staging_orders.unique_id}
 
 
 def test_select_nodes_by_exposure_name():

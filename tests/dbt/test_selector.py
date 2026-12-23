@@ -528,6 +528,44 @@ def test_select_nodes_by_path_file():
     assert list(selected.keys()) == expected
 
 
+def _path_node(name: str, original_file_path: str, depends_on: list[str] | None = None) -> DbtNode:
+    return DbtNode(
+        unique_id=f"{DbtResourceType.MODEL.value}.{SAMPLE_PROJ_PATH.stem}.{name}",
+        resource_type=DbtResourceType.MODEL,
+        depends_on=depends_on or [],
+        path_base=SAMPLE_PROJ_PATH,
+        original_file_path=Path(original_file_path),
+        tags=[],
+        config={},
+    )
+
+
+_stg_orders = _path_node("stg_orders", "models/staging/stg_orders.sql")
+_old_orders = _path_node("old_orders", "models/staging_archive/old_orders.sql")
+_orders_report = _path_node("orders_report", "models/orders_report.sql", depends_on=[_stg_orders.unique_id])
+_path_sibling_nodes = {n.unique_id: n for n in (_stg_orders, _old_orders, _orders_report)}
+
+
+@pytest.mark.parametrize(
+    "select, exclude, expected",
+    [
+        (["path:models/staging"], None, {"stg_orders"}),
+        (["path:models/staging+"], None, {"stg_orders", "orders_report"}),
+        (["path:models/staging/*+"], None, {"stg_orders", "orders_report"}),
+        (["+path:models/staging"], None, {"stg_orders"}),
+        (["@models/staging"], None, {"stg_orders", "orders_report"}),
+        (["path:models/staging/stg_orders.sql+"], None, {"stg_orders", "orders_report"}),
+        (["path:models/staging_archive+"], None, {"old_orders"}),
+        (None, ["path:models/staging+"], {"old_orders"}),
+        (None, ["+path:models/staging"], {"old_orders", "orders_report"}),
+    ],
+)
+def test_select_nodes_by_path_graph_selector_skips_sibling_folders(select, exclude, expected):
+    """A path selector with a graph operator matches the folder, not sibling folders sharing its prefix (#3299)."""
+    selected = select_nodes(project_dir=SAMPLE_PROJ_PATH, nodes=_path_sibling_nodes, select=select, exclude=exclude)
+    assert {node.name for node in selected.values()} == expected
+
+
 def test_select_nodes_by_child_and_precursors():
     selected = select_nodes(project_dir=SAMPLE_PROJ_PATH, nodes=sample_nodes, select=["+child"])
     expected = [

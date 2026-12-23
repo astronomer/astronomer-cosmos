@@ -468,6 +468,42 @@ def test_select_nodes_by_select_intersection():
     assert selected == {}
 
 
+@pytest.mark.parametrize(
+    "select,expected_ids",
+    [
+        (
+            ["tag:has_child tag:nightly"],
+            {
+                grandparent_node.unique_id,
+                parent_node.unique_id,
+                child_node.unique_id,
+                sibling1_node.unique_id,
+                sibling2_node.unique_id,
+                sibling3_node.unique_id,
+            },
+        ),
+        (["  tag:test   tag:test2 "], {sibling1_node.unique_id, sibling2_node.unique_id}),
+        (["tag:is_child,config.materialized:view tag:test"], {parent_node.unique_id, sibling1_node.unique_id}),
+    ],
+)
+def test_select_nodes_by_space_separated_select(select, expected_ids):
+    """Spaces in one select item are a union, as in dbt; commas within each part are still an intersection."""
+    selected = select_nodes(project_dir=SAMPLE_PROJ_PATH, nodes=sample_nodes, select=select)
+    assert set(selected) == expected_ids
+
+
+@pytest.mark.parametrize(
+    "exclude,excluded_ids",
+    [
+        (["tag:test tag:test2"], {sibling1_node.unique_id, sibling2_node.unique_id}),
+        (["tag:is_child,config.materialized:view tag:test"], {parent_node.unique_id, sibling1_node.unique_id}),
+    ],
+)
+def test_select_nodes_by_space_separated_exclude(exclude, excluded_ids):
+    selected = select_nodes(project_dir=SAMPLE_PROJ_PATH, nodes=sample_nodes, exclude=exclude)
+    assert set(selected) == set(sample_nodes) - excluded_ids
+
+
 def test_select_nodes_by_exclude_tag():
     selected = select_nodes(project_dir=SAMPLE_PROJ_PATH, nodes=sample_nodes, exclude=["tag:has_child"])
     expected = {

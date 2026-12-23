@@ -1563,6 +1563,9 @@ def select_node_ids(
     project_dir: Path | None, nodes: dict[str, DbtNode], select: list[str], exclude: list[str]
 ) -> tuple[set[str], set[str]]:
     """Return the ids matched by ``select`` (all nodes when empty) and by ``exclude``, both against the full graph."""
+    # As in dbt, space-separated parts of one item are a union, so "tag:a tag:b" is the same as ["tag:a", "tag:b"].
+    select = [part for statement in select for part in statement.split()]
+    exclude = [part for statement in exclude for part in statement.split()]
     validate_filters(exclude, select)
     # `exclude` is resolved against the full graph, not the `select`-narrowed subset, so graph operators (`+tag:x`)
     # still find their root nodes. This matches dbt.

@@ -14,6 +14,10 @@ Features
 * Accept a Jinja template as the profile mapping ``conn_id``, rendered when each task runs, so the connection can come from a DAG param or ``dag_run.conf``. Supported with ``ExecutionMode.LOCAL``, ``VIRTUALENV`` and ``WATCHER``, and with ``AIRFLOW_ASYNC`` on BigQuery, by @tatiana in #3198
 * Add the ``[cosmos] emit_assets`` Airflow setting (``AIRFLOW__COSMOS__EMIT_ASSETS``), the default for whether Cosmos operators emit Airflow Assets (Datasets in Airflow 2), so emission can be turned off across a whole deployment. Defaults to ``True``, so nothing changes unless it is set, by @vincentpwls in #3238
 
+Bug Fixes
+
+* With ``LoadMode.DBT_MANIFEST`` and ``LoadMode.CUSTOM``, space-separated selectors in one ``select`` or ``exclude`` item, such as ``select=["tag:a tag:b"]``, are now a union, as in dbt. Previously the item matched nothing, and some items with a ``config.`` selector raised ``ValueError``, by @neo-bumblebee-ai in #3300
+
 1.16.1 (2026-12-17)
 -------------------
 

@@ -11,6 +11,8 @@ class ClickhouseUserPasswordProfileMapping(BaseProfileMapping):
     """
     Maps Airflow generic connections using user + password authentication to dbt Clickhouse profiles.
     https://docs.getdbt.com/docs/local/connect-data-platform/clickhouse-setup
+
+    The password is optional. Without one, it is left out of the profile.
     """
 
     airflow_connection_type: str = "generic"
@@ -25,6 +27,10 @@ class ClickhouseUserPasswordProfileMapping(BaseProfileMapping):
         "clickhouse",
     ]
     secret_fields = [
+        "password",
+    ]
+    # ClickHouse's default user has no password
+    optional_secret_fields = [
         "password",
     ]
     airflow_param_mapping = {
@@ -49,12 +55,12 @@ class ClickhouseUserPasswordProfileMapping(BaseProfileMapping):
 
     @property
     def profile(self) -> dict[str, Any | None]:
-        """Gets profile. The password is stored in an environment variable."""
+        """Gets profile. The password, if there is one, is stored in an environment variable."""
         profile_dict = {
             **self.mapped_params,
             **self.profile_args,
-            # password should always get set as env var
-            "password": self.get_env_var_format("password"),
+            # a password should always get set as env var
+            "password": self.get_env_var_format("password") if self.get_dbt_value("password") else None,
         }
 
         return self.filter_null(self._set_default_param(profile_dict))

@@ -681,7 +681,6 @@ class NodeSelector:
     def __init__(self, nodes: dict[str, DbtNode], config: SelectorConfig) -> None:
         self.nodes = nodes
         self.config = config
-        self.selected_nodes: set[str] = set()
 
     @property
     def select_nodes_ids_by_intersection(self) -> set[str]:
@@ -699,7 +698,6 @@ class NodeSelector:
             _warn_if_invalid_source_selector(source_selection)
 
         selected_nodes: set[str] = set()
-        self.visited_nodes: set[str] = set()
 
         if self.config.graph_selectors:
             graph_selected_nodes = self.select_by_graph_operator()
@@ -717,7 +715,6 @@ class NodeSelector:
                 if self._should_include_node(node_id, node):
                     selected_nodes.add(node_id)
 
-        self.selected_nodes = selected_nodes
         return selected_nodes
 
     def _should_include_based_on_meta(self, node: DbtNode, config: dict[Any, Any]) -> bool:
@@ -746,14 +743,8 @@ class NodeSelector:
         return True
 
     def _should_include_node(self, node_id: str, node: DbtNode) -> bool:
-        """
-        Checks if a single node should be included. Only runs once per node with caching."""
+        """Checks if a single node should be included."""
         logger.debug("Inspecting if the node <%s> should be included.", node_id)
-        if node_id in self.visited_nodes:
-            return node_id in self.selected_nodes
-
-        self.visited_nodes.add(node_id)
-
         if not self._is_tags_subset(node):
             logger.debug("Excluding node <%s>", node_id)
             return False
@@ -867,19 +858,16 @@ class NodeSelector:
         return True
 
     def _is_path_matching(self, node: DbtNode) -> bool:
-        """Checks if the node's path is a subset of the config's paths."""
-        for filter_path in self.config.paths:
-            if filter_path in node.file_path.parents or filter_path == node.file_path:
-                return True
-
-        # if it's a test coming from a schema.yml file, check the model's file_path
-        if node.resource_type == DbtResourceType.TEST and node.file_path.name == "schema.yml":
-            # try to get the corresponding model from node.depends_on
-            if len(node.depends_on) == 1:
-                model_node = self.nodes.get(node.depends_on[0])
-                if model_node:
-                    return self._should_include_node(node.depends_on[0], model_node)
-        return False
+        """Checks if the node, or any parent of a test, is in one of the config's paths."""
+        file_paths = [node.file_path]
+        if node.resource_type == DbtResourceType.TEST:
+            # Like dbt's default indirect selection, ``path:x`` follows a model to its tests, wherever they are defined.
+            file_paths += [self.nodes[id_].file_path for id_ in node.depends_on or [] if id_ in self.nodes]
+        return any(
+            filter_path == file_path or filter_path in file_path.parents
+            for filter_path in self.config.paths
+            for file_path in file_paths
+        )
 
     def select_by_graph_operator(self) -> set[str]:
         """

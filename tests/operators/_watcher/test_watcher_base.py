@@ -38,6 +38,21 @@ def make_consumer_sensor():
     return sensor
 
 
+def make_consumer_sensor():
+    class SubclassBaseConsumerSensor(BaseConsumerSensor, DbtRunLocalOperator):
+        something_to_be_implemented = True
+
+    extra_context = {"dbt_node_config": {"unique_id": "model.jaffle_shop.stg_orders"}}
+    sensor = SubclassBaseConsumerSensor(
+        task_id="test_sensor",
+        producer_task_id="dbt_run_local",
+        profile_config=None,
+        project_dir="/tmp/sample_project",
+        extra_context=extra_context,
+    )
+    return sensor
+
+
 class TestBaseConsumerSensor:
 
     def test_extra_context_is_stored_on_instance(self):

@@ -558,6 +558,8 @@ _path_sibling_nodes = {n.unique_id: n for n in (_stg_orders, _old_orders, _order
         (["path:models/staging_archive+"], None, {"old_orders"}),
         (None, ["path:models/staging+"], {"old_orders"}),
         (None, ["+path:models/staging"], {"old_orders", "orders_report"}),
+        (["path:models/staging/stg_*+"], None, {"stg_orders", "orders_report"}),
+        (None, ["path:models/staging/stg_*+"], {"old_orders"}),
     ],
 )
 def test_select_nodes_by_path_graph_selector_skips_sibling_folders(select, exclude, expected):

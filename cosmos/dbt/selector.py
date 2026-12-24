@@ -344,15 +344,16 @@ class GraphSelector:
         # Index nodes by name, we can improve performance by doing this once
         # for multiple GraphSelectors
         if PATH_SELECTOR in self.node_name:
-            # Match whole path components, so ``models/staging`` does not also match ``models/staging_archive``
-            path_parts = Path(self.node_name[len(PATH_SELECTOR) :].rstrip("*")).parts
+            # Match each path component as a glob, so ``models/staging`` does not also match ``models/staging_archive``
+            path_parts = Path(self.node_name[len(PATH_SELECTOR) :]).parts
             root_nodes.update(
                 {
                     node_id
                     for node_id, node in nodes.items()
                     if not path_parts
                     or any(
-                        path.parts[-len(path_parts) :] == path_parts
+                        len(path.parts) >= len(path_parts)
+                        and all(map(fnmatch, path.parts[-len(path_parts) :], path_parts))
                         for path in (node.file_path, *node.file_path.parents)
                     )
                 }

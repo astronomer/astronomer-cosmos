@@ -108,7 +108,7 @@ def _is_source_used_by_filtered_nodes(source_node: DbtNode, filtered_nodes: dict
 
     # Check if any filtered node depends on this source
     for node in filtered_nodes.values():
-        if source_id in node.depends_on:
+        if source_id in node.task_depends_on:
             return True
 
     return False
@@ -126,7 +126,7 @@ def calculate_leaves(tasks_ids: list[str], nodes: dict[str, DbtNode]) -> list[st
     leaves = []
     materialized_nodes = [node for node in nodes.values() if node.unique_id in tasks_ids]
     for node in materialized_nodes:
-        parents.extend(node.depends_on)
+        parents.extend(node.task_depends_on)
     parents_ids = set(parents)
     for node in materialized_nodes:
         if node.unique_id not in parents_ids:
@@ -1029,7 +1029,7 @@ def _add_watcher_dependencies(
             "DbtDag" in dag.__class__.__name__
             and nodes
             and node_id in nodes
-            and not set(nodes[node_id].depends_on).intersection(nodes)
+            and not set(nodes[node_id].task_depends_on).intersection(nodes)
         ):
             # Is this dbt node a root of the (subset of the) dbt project?
             # Note: this may happen in one scenarios:
@@ -1524,7 +1524,7 @@ def warn_about_folder_task_group_cycles(
     graphs: dict[str | None, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
     model_edges: dict[str | None, list[tuple[str, str, str, str]]] = defaultdict(list)
     for node_id, node in nodes.items():
-        for parent_node_id in node.depends_on:
+        for parent_node_id in node.task_depends_on:
             if node_id not in tasks_map or parent_node_id not in tasks_map:
                 continue
             parent_path = _folder_task_group_path(tasks_map[parent_node_id])
@@ -1574,7 +1574,7 @@ def create_airflow_task_dependencies(
     :param tasks_map: Dictionary mapping dbt nodes (node.unique_id to Airflow task)
     """
     for node_id, node in nodes.items():
-        for parent_node_id in node.depends_on:
+        for parent_node_id in node.task_depends_on:
             # depending on the node type, it will not have mapped 1:1 to tasks_map
             if (node_id in tasks_map) and (parent_node_id in tasks_map):
                 tasks_map[parent_node_id] >> tasks_map[node_id]

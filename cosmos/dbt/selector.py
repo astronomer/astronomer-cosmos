@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import inspect
+import itertools
 import re
 from collections import defaultdict
 from dataclasses import dataclass
@@ -1226,18 +1227,19 @@ class YamlSelectors:
         cls,
         definitions: list[dict[str, Any]],
         cache: dict[str, tuple[list[str], list[str]]],
-    ) -> tuple[list[str], list[str], list[str]]:
+    ) -> tuple[list[tuple[list[str], list[str]]], list[str], list[str]]:
         """
-        Parse a list of selector subdefinitions into include and exclude lists.
+        Parse a list of selector subdefinitions into inclusions and an exclude list.
 
         Processes a list of selector definitions, separating them into inclusions and exclusions.
         Handles nested definitions and prevents multiple exclude clauses at the same level.
 
         :param definitions: list[dict[str, Any]] - List of selector definition dictionaries
         :param cache: dict[str, tuple[list[str], list[str]]] - Cache of previously parsed selectors for reference resolution
-        :return: tuple[list[str], list[str], list[str]] - Tuple of (include_list, exclude_list, error messages)
+        :return: Tuple of (inclusions, exclude_list, error messages), with one (include_list, exclude_list) in
+            inclusions for each subdefinition that is not an exclude clause
         """
-        include: list[str] = []
+        inclusions: list[tuple[list[str], list[str]]] = []
         exclude: list[str] = []
         errors: list[str] = []
 
@@ -1255,11 +1257,11 @@ class YamlSelectors:
                     exclude.extend(definition_exclude)
                     errors.extend(excl_errors)
             else:
-                definition_include, _, parse_errors = cls._parse_from_definition(definition, cache=cache)
-                include.extend(definition_include)
+                definition_include, nested_exclude, parse_errors = cls._parse_from_definition(definition, cache=cache)
+                inclusions.append((definition_include, nested_exclude))
                 errors.extend(parse_errors)
 
-        return (include, exclude, errors)
+        return (inclusions, exclude, errors)
 
     @classmethod
     def _parse_union_definition(
@@ -1294,7 +1296,8 @@ class YamlSelectors:
         union_def_parts, definition_errors = cls._get_list_dicts(definition, "union")
         errors.extend(definition_errors)
 
-        include, exclude, parse_errors = cls._parse_include_exclude_subdefs(union_def_parts, cache=cache)
+        inclusions, exclude, parse_errors = cls._parse_include_exclude_subdefs(union_def_parts, cache=cache)
+        include = [selector for part_include, _ in inclusions for selector in part_include]
         errors.extend(parse_errors)
 
         return (include, exclude, errors)
@@ -1326,16 +1329,26 @@ class YamlSelectors:
 
         Example Output:
             (["tag:nightly,config.materialized:view"], [], [])
+
+        A nested union is distributed over the intersection, so ``(tag:nightly or tag:hourly) and tag:finance`` becomes
+        ``["tag:nightly,tag:finance", "tag:hourly,tag:finance"]``.
         """
         errors: list[str] = []
 
         intersection_def_parts, definition_errors = cls._get_list_dicts(definition, "intersection")
         errors.extend(definition_errors)
 
-        include, exclude, parse_errors = cls._parse_include_exclude_subdefs(intersection_def_parts, cache=cache)
+        inclusions, exclude, parse_errors = cls._parse_include_exclude_subdefs(intersection_def_parts, cache=cache)
         errors.extend(parse_errors)
 
-        intersection = [",".join(include)] if include else []
+        # A part can hold alternatives, such as a nested union, so combine each alternative of a part with each one of
+        # the others. A part without selectors (``fqn:*``) matches every node and does not restrict the intersection.
+        alternatives = [part_include for part_include, _ in inclusions if part_include]
+        intersection = (
+            [",".join(combination) for combination in itertools.product(*alternatives)] if alternatives else []
+        )
+        # What a part excludes is not in the intersection either.
+        exclude = exclude + [selector for _, part_exclude in inclusions for selector in part_exclude]
 
         return (intersection, exclude, errors)
 

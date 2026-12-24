@@ -2575,6 +2575,97 @@ def test_selector_reference_resolves_from_cache():
     assert reference_result == base_result
 
 
+@pytest.mark.parametrize(
+    "parts, parsed_selector",
+    [
+        (
+            [
+                {"union": [{"method": "tag", "value": "nightly"}, {"method": "tag", "value": "hourly"}]},
+                {"method": "tag", "value": "finance"},
+            ],
+            {"select": ["tag:nightly,tag:finance", "tag:hourly,tag:finance"], "exclude": None},
+        ),
+        (
+            [
+                {"union": [{"method": "tag", "value": "a"}, {"method": "tag", "value": "b"}]},
+                {"union": [{"method": "tag", "value": "c"}, {"method": "tag", "value": "d"}]},
+            ],
+            {"select": ["tag:a,tag:c", "tag:a,tag:d", "tag:b,tag:c", "tag:b,tag:d"], "exclude": None},
+        ),
+        (
+            [{"method": "fqn", "value": "*"}, {"method": "tag", "value": "finance"}],
+            {"select": ["tag:finance"], "exclude": None},
+        ),
+        (
+            [{"method": "selector", "value": "base"}, {"method": "tag", "value": "finance"}],
+            {"select": ["tag:nightly,tag:finance"], "exclude": ["tag:pii"]},
+        ),
+        (
+            [
+                {"method": "selector", "value": "base"},
+                {"method": "tag", "value": "finance"},
+                {"exclude": [{"method": "tag", "value": "deprecated"}]},
+            ],
+            {"select": ["tag:nightly,tag:finance"], "exclude": ["tag:deprecated", "tag:pii"]},
+        ),
+    ],
+    ids=["nested_union", "two_unions", "all_nodes", "selector_with_exclude", "selector_with_exclude_and_exclude"],
+)
+def test_intersection_of_nested_yaml_definitions(parts, parsed_selector):
+    selectors = {
+        "base": {
+            "name": "base",
+            "definition": {
+                "method": "tag",
+                "value": "nightly",
+                "exclude": [{"method": "tag", "value": "pii"}],
+            },
+        },
+        "intersection": {"name": "intersection", "definition": {"intersection": parts}},
+    }
+
+    yaml_selectors = YamlSelectors.parse(selectors, lax_parsing_enabled=False)
+
+    assert yaml_selectors.get_parsed("intersection") == parsed_selector
+
+
+def test_yaml_intersection_with_nested_union_selects_the_nodes_of_each_alternative():
+    """Check the selected nodes, which match ``dbt ls --selector`` for the same definition."""
+    nodes = {
+        node.unique_id: node
+        for name, tags in {
+            "nightly_finance": ["nightly", "finance"],
+            "hourly_finance": ["hourly", "finance"],
+            "weekly_finance": ["weekly", "finance"],
+            "nightly_only": ["nightly"],
+        }.items()
+        for node in [
+            DbtNode(
+                unique_id=f"model.{SAMPLE_PROJ_PATH.stem}.{name}",
+                resource_type=DbtResourceType.MODEL,
+                depends_on=[],
+                path_base=SAMPLE_PROJ_PATH,
+                original_file_path=Path(f"models/{name}.sql"),
+                tags=tags,
+                config={},
+            )
+        ]
+    }
+    definition = {
+        "intersection": [
+            {"union": [{"method": "tag", "value": "nightly"}, {"method": "tag", "value": "hourly"}]},
+            {"method": "tag", "value": "finance"},
+        ]
+    }
+    selections = YamlSelectors.parse(
+        {"finance": {"name": "finance", "definition": definition}}, lax_parsing_enabled=False
+    ).get_parsed("finance")
+
+    selected = select_nodes(SAMPLE_PROJ_PATH, nodes, select=selections["select"], exclude=selections["exclude"])
+
+    assert sorted(node.name for node in selected.values()) == ["hourly_finance", "nightly_finance"]
+
+
 # Nodes used by the ``config.group`` selector tests
 # https://github.com/astronomer/astronomer-cosmos/issues/1784
 finance_base_node = DbtNode(

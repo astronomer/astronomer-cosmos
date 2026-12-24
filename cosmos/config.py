@@ -46,8 +46,8 @@ logger = get_logger(__name__)
 
 # Has no trailing period because ``dbt_project_path_bundle_hint``, which may follow it, starts with one.
 MISSING_MANIFEST_HINT = (
-    ". The deployed project must contain the dbt manifest (by default `target/manifest.json`). Run `dbt parse` or "
-    "`dbt compile` before deploying, and check that the generated file is part of the deployment. If only some "
+    ". The dbt manifest must exist at this path wherever the DAG is parsed (dbt writes it to `target/manifest.json` "
+    "by default). Run `dbt parse` or `dbt compile`, then deploy or upload the file to this path. If only some "
     "deployments include it, this error can appear and disappear between them"
 )
 

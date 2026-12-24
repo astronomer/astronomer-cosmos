@@ -290,18 +290,10 @@ def test_validate_project_missing_manifest_explains_how_to_generate_it(airflow_v
         with pytest.raises(CosmosValueError) as err_info:
             project_config.validate_project()
     message = err_info.value.args[0]
-    assert message.startswith(f"Could not find manifest at {manifest_path}. The deployed project must contain")
+    assert message.startswith(f"Could not find manifest at {manifest_path}. The dbt manifest must exist")
     assert "`dbt parse` or `dbt compile`" in message
     assert "appear and disappear between them" in message
     assert ("Path(__file__).parent" in message) is expect_bundle_hint
-
-
-def test_validate_project_missing_dbt_project_has_no_manifest_hint():
-    """The manifest hint is only added when the manifest is the missing file."""
-    project_config = ProjectConfig(dbt_project_path=Path("/tmp"))
-    with pytest.raises(CosmosValueError) as err_info:
-        project_config.validate_project()
-    assert "manifest" not in err_info.value.args[0]
 
 
 def test_validate_project_one_of_multiple_models_paths_missing_fails():

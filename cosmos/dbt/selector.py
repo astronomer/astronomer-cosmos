@@ -36,8 +36,9 @@ EXCLUDE_RESOURCE_TYPE_SELECTOR = "exclude_resource_type:"
 PLUS_SELECTOR = "+"
 AT_SELECTOR = "@"
 GRAPH_SELECTOR_REGEX = r"^(@|[0-9]*\+)?([^\+]+)(\+[0-9]*)?$"
-# A graph operator written after the method, as in ``exposure:+name``, instead of before it.
-MISPLACED_GRAPH_OPERATOR_REGEX = r"^([^:\+]+:)([0-9]*\+)(.+)$"
+# A graph operator written after the method, as in ``exposure:+name``, instead of before it. Only the methods that
+# ``GraphSelector`` handles are listed, so that Cosmos never suggests a selector that selects nothing.
+MISPLACED_GRAPH_OPERATOR_REGEX = r"^((?:path|tag|fqn|source|exposure|package|group|config\.[^:\s\+]+):)([0-9]*\+)(\S+)$"
 
 logger = get_logger(__name__)
 
@@ -677,7 +678,10 @@ class SelectorConfig:
 
 
 def _unparseable_item_message(item: str) -> str:
-    message = f"Cosmos does not support the selector '{item}': a `+` can only be at the start or the end of an item."
+    message = (
+        f"Cosmos does not support the selector '{item}': write a graph operator at most once directly before and once "
+        "directly after an item, and put space-separated selectors in separate list entries."
+    )
     suggestion = re.sub(MISPLACED_GRAPH_OPERATOR_REGEX, r"\2\1\3", item)
     if suggestion != item and re.search(GRAPH_SELECTOR_REGEX, suggestion):
         message += f" Did you mean '{suggestion}'?"

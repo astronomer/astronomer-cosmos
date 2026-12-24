@@ -1158,7 +1158,10 @@ def test_select_nodes_by_source_name():
     assert selected == expected
 
 
-_MISPLACED_PLUS = "a `+` can only be at the start or the end of an item."
+_MISPLACED_PLUS = (
+    "write a graph operator at most once directly before and once directly after an item, and put space-separated "
+    "selectors in separate list entries."
+)
 
 
 @pytest.mark.parametrize(
@@ -1179,6 +1182,13 @@ _MISPLACED_PLUS = "a `+` can only be at the start or the end of an item."
             "tag:nightly,exposure:+x",
             f"Cosmos does not support the selector 'exposure:+x': {_MISPLACED_PLUS} Did you mean '+exposure:x'?",
         ),
+        # No suggestion: moving the operator would not give a selector that works.
+        ("exposure:+a+b", f"Cosmos does not support the selector 'exposure:+a+b': {_MISPLACED_PLUS}"),
+        ("resource_type:+model", f"Cosmos does not support the selector 'resource_type:+model': {_MISPLACED_PLUS}"),
+        ("@tag:+x", f"Cosmos does not support the selector '@tag:+x': {_MISPLACED_PLUS}"),
+        ("tag:x, exposure:+e", f"Cosmos does not support the selector ' exposure:+e': {_MISPLACED_PLUS}"),
+        ("++a", f"Cosmos does not support the selector '++a': {_MISPLACED_PLUS}"),
+        ("+a +b", f"Cosmos does not support the selector '+a +b': {_MISPLACED_PLUS}"),
     ],
 )
 @pytest.mark.parametrize("argument", ["select", "exclude"])
@@ -1189,11 +1199,16 @@ def test_select_nodes_rejects_unparseable_item(statement, message, argument):
     assert str(err.value) == message
 
 
-def test_select_nodes_ignores_whitespace_around_statement():
-    expected = select_nodes(project_dir=SAMPLE_PROJ_PATH, nodes=sample_nodes, select=["parent+"])
+@pytest.mark.parametrize("argument", ["select", "exclude"])
+@pytest.mark.parametrize(
+    "statement, equivalent",
+    [("parent+ ", "parent+"), ("tag:has_child ", "tag:has_child"), ("tag:has_child,", "tag:has_child")],
+)
+def test_select_nodes_ignores_trailing_whitespace_and_empty_items(statement, equivalent, argument):
+    expected = select_nodes(project_dir=SAMPLE_PROJ_PATH, nodes=sample_nodes, **{argument: [equivalent]})
 
-    assert len(expected) > 1
-    assert select_nodes(project_dir=SAMPLE_PROJ_PATH, nodes=sample_nodes, select=["parent+ "]) == expected
+    assert 0 < len(expected) < len(sample_nodes)
+    assert select_nodes(project_dir=SAMPLE_PROJ_PATH, nodes=sample_nodes, **{argument: [statement]}) == expected
 
 
 def test_select_nodes_by_exposure_name():

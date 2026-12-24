@@ -29,17 +29,22 @@ class GoogleCloudServiceAccountFileProfileMapping(BaseProfileMapping):
     airflow_param_mapping = {
         "project": ["extra.project", "extra__google_cloud_platform__project"],
         "dataset": ["extra.dataset", "extra__google_cloud_platform__dataset"],
+        "execution_project": "extra.execution_project",
         "keyfile": ["extra.key_path", "extra__google_cloud_platform__key_path"],
     }
 
     @property
     def profile(self) -> dict[str, Any | None]:
         """Generates profile. Defaults `threads` to 1."""
-        return {
+        profile = {
             **self.mapped_params,
             "threads": 1,
             **self.profile_args,
         }
+        # Optional field: dbt falls back to ``project`` when it is not set
+        if profile["execution_project"] is None:
+            del profile["execution_project"]
+        return profile
 
     @property
     def mock_profile(self) -> dict[str, Any | None]:

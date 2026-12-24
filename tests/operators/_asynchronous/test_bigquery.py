@@ -235,6 +235,7 @@ def test_execute_complete(mock_store_sql, profile_config_mock):
     mock_context.__getitem__.return_value = "test_run_id"  # For context["run_id"]
 
     mock_event = {"job_id": "test_job"}
+    profile_config_mock.profile_mapping.profile["execution_project"] = "exec_project"
 
     operator = DbtRunAirflowAsyncBigqueryOperator(
         task_id="test_task",
@@ -251,6 +252,8 @@ def test_execute_complete(mock_store_sql, profile_config_mock):
     assert result == "test_job"
     mock_super_execute.assert_called_once_with(context=mock_context, event=mock_event)
     mock_store_sql.assert_called_once_with(context=mock_context)
+    # Airflow rebuilds the operator after deferral, so project_id has to be set again
+    assert operator.project_id == "exec_project"
 
 
 def test_dbt_run_airflow_async_bigquery_operator_with_full_refresh(profile_config_mock):
@@ -528,3 +531,54 @@ def test_render_template_fields_renders_templated_gcp_conn_id():
 
     assert operator.gcp_conn_id == "rendered_conn"
     assert operator.profile_config.profile_mapping.conn_id == "rendered_conn"
+
+
+@pytest.mark.parametrize("enable_setup_async_task", [True, False])
+@pytest.mark.parametrize(
+    "profile_args, operator_args, expected_project_id",
+    [
+        ({"execution_project": "exec_project"}, {}, "exec_project"),
+        ({"execution_project": "exec_project"}, {"project_id": "user_project"}, "user_project"),
+        ({}, {}, None),
+    ],
+)
+@patch.object(DbtRunAirflowAsyncBigqueryOperator, "_override_rtif")
+@patch.object(DbtRunAirflowAsyncBigqueryOperator, "get_sql_from_xcom", return_value="SELECT 1")
+def test_execute_submits_job_in_execution_project(
+    mock_get_sql,
+    mock_override_rtif,
+    profile_config_mock,
+    profile_args,
+    operator_args,
+    expected_project_id,
+    enable_setup_async_task,
+):
+    """The BigQuery job runs in ``execution_project``, while the assets keep the ``project`` of the profile."""
+    profile_config_mock.profile_mapping.profile.update(profile_args)
+    operator = DbtRunAirflowAsyncBigqueryOperator(
+        task_id="test_task",
+        project_dir="/path/to/project",
+        profile_config=profile_config_mock,
+        dbt_kwargs={"task_id": "test_task"},
+        **operator_args,
+    )
+    operator.emit_datasets = False
+    submitted_project_ids = []
+
+    def run_dbt_and_submit(self, context, async_context, **kwargs):
+        with patch.object(self, "_read_run_sql_from_target_dir", return_value="SELECT 1"):
+            self._handle_async_execution("/tmp/project", context, async_context)
+
+    with (
+        patch("cosmos.settings.enable_setup_async_task", enable_setup_async_task),
+        patch("cosmos.settings.upload_sql_to_xcom", True),
+        patch.object(DbtRunAirflowAsyncBigqueryOperator, "build_and_run_cmd", run_dbt_and_submit),
+        patch.object(
+            BigQueryInsertJobOperator, "execute", lambda self, context: submitted_project_ids.append(self.project_id)
+        ),
+    ):
+        operator.execute({"run_id": "test_run_id"})
+
+    assert submitted_project_ids == [expected_project_id]
+    if enable_setup_async_task:
+        assert operator.gcp_project == "test_project"

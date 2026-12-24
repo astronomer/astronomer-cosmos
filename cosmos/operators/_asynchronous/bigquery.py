@@ -216,9 +216,20 @@ class DbtRunAirflowAsyncBigqueryOperator(BigQueryInsertJobOperator, AbstractDbtL
             self.log.info("SQL file download completed in %.2f seconds.", elapsed_time)
             return sql  # type: ignore[no-any-return]
 
+    def _set_project_id_from_profile(self) -> None:
+        """
+        Run the BigQuery job in the ``execution_project`` of the dbt profile, as dbt does.
+
+        A ``project_id`` given by the user takes precedence. Without either, ``BigQueryInsertJobOperator`` uses the
+        project of the Airflow connection.
+        """
+        if self.project_id is None and self.profile_config.profile_mapping is not None:
+            self.project_id = self.profile_config.profile_mapping.profile.get("execution_project") or None
+
     def execute(self, context: Context, **kwargs: Any) -> None:
         if self.async_context.get("run_id") is None:
             self.async_context["run_id"] = context["run_id"]
+        self._set_project_id_from_profile()
         if settings.enable_setup_async_task:
 
             if settings.upload_sql_to_xcom:
@@ -270,6 +281,8 @@ class DbtRunAirflowAsyncBigqueryOperator(BigQueryInsertJobOperator, AbstractDbtL
         """
         if self.async_context.get("run_id") is None:
             self.async_context["run_id"] = context["run_id"]
+        # Airflow rebuilds the operator after deferral, and the OpenLineage extractor looks the job up in ``project_id``
+        self._set_project_id_from_profile()
 
         job_id = super().execute_complete(context=context, event=event)
         self.log.info("Configuration is %s", str(self.configuration))

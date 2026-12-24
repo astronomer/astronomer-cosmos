@@ -35,6 +35,7 @@ class GoogleCloudServiceAccountDictProfileMapping(BaseProfileMapping):
         "project": ["extra.project", "extra__google_cloud_platform__project"],
         # multiple options for dataset because of older Airflow versions
         "dataset": ["extra.dataset", "extra__google_cloud_platform__dataset"],
+        "execution_project": "extra.execution_project",
         # multiple options for keyfile_dict param name because of older Airflow versions
         "keyfile_json": ["extra.keyfile_dict", "keyfile_dict", "extra__google_cloud_platform__keyfile_dict"],
     }

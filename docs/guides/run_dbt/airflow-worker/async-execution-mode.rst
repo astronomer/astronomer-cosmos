@@ -227,6 +227,14 @@ However, if you want to upload the SQL files to a remote object location instead
     AIRFLOW__COSMOS__REMOTE_TARGET_PATH_CONN_ID=gcp_conn
 
 
+Run the queries in a different project
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. versionadded:: 1.17.0
+
+To run the BigQuery jobs in a project other than the one that stores the data, set the dbt `execution_project <https://docs.getdbt.com/docs/local/connect-data-platform/bigquery-setup?version=1.11#execution-project>`_ in ``profile_args`` or in the Extra field of the Airflow connection. A ``project_id`` in ``operator_args`` takes precedence over it.
+
+
 Limitations
 ~~~~~~~~~~~
 

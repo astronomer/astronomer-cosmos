@@ -258,6 +258,45 @@ def test_select_nodes_by_select_config_meta_nested_property_two_meta_values():
     assert selected == expected
 
 
+@pytest.mark.parametrize("graph_operator", ["", "+"])
+@pytest.mark.parametrize(
+    "selector, expected",
+    [
+        ("config.meta.enabled:true", ["enabled"]),
+        ("config.meta.enabled:True", ["enabled"]),
+        ("config.meta.enabled:false", ["disabled"]),
+        ("config.meta.teams:finance", ["enabled"]),
+        ("config.meta.teams:legal", []),
+        ("config.meta.contact:slack:#data", ["enabled"]),
+        # dbt compares numbers with the text of the selector, so they never match
+        ("config.meta.level:1", []),
+    ],
+)
+def test_select_nodes_by_config_meta_value_types(selector, expected, graph_operator):
+    """Expected values verified against ``dbt ls --select``."""
+    metas = {
+        "enabled": {"enabled": True, "teams": ["finance", "sales"], "contact": "slack:#data", "level": 1},
+        "disabled": {"enabled": False, "teams": ["sales"], "contact": "email", "level": 0},
+        "no_meta": {},
+    }
+    nodes = {
+        f"model.{SAMPLE_PROJ_PATH.stem}.{name}": DbtNode(
+            unique_id=f"model.{SAMPLE_PROJ_PATH.stem}.{name}",
+            resource_type=DbtResourceType.MODEL,
+            depends_on=[],
+            path_base=SAMPLE_PROJ_PATH,
+            original_file_path=Path(f"models/{name}.sql"),
+            tags=[],
+            config={"meta": meta},
+        )
+        for name, meta in metas.items()
+    }
+
+    selected = select_nodes(project_dir=SAMPLE_PROJ_PATH, nodes=nodes, select=[f"{graph_operator}{selector}"])
+
+    assert [node.name for node in selected.values()] == expected
+
+
 def test_select_nodes_by_select_config_tag():
     selected = select_nodes(project_dir=SAMPLE_PROJ_PATH, nodes=sample_nodes, select=["config.tags:is_child"])
     expected = {

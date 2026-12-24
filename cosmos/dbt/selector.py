@@ -158,6 +158,16 @@ def _source_selector_matches(node: DbtNode, selector: str) -> bool:
     return fnmatch(node.package_name or "", package) and fnmatch(source_name, source) and fnmatch(table_name, table)
 
 
+def _config_value_matches(value: Any, expected_value: str) -> bool:
+    """
+    Port of the comparison in dbt's ``ConfigSelectorMethod``: a list matches when it contains the expected value, and
+    ``true`` and ``false`` (any case) match booleans. Other types, such as numbers, only match strings, as in dbt.
+    """
+    values = value if isinstance(value, list) else [value]
+    expected_bool = {"true": True, "false": False}.get(expected_value.lower())
+    return any(item == expected_value or (expected_bool is not None and item is expected_bool) for item in values)
+
+
 def _check_nested_value_in_dict(dict_: dict[Any, Any], pattern: str) -> bool:
     """
     Given a dictionary dict_, identify if the pattern defined in pattern happens on the dictionary.
@@ -178,7 +188,7 @@ def _check_nested_value_in_dict(dict_: dict[Any, Any], pattern: str) -> bool:
         assert self._check_nested_value_in_dict(dict_, pattern)
 
     """
-    keys, expected_value = pattern.split(":")
+    keys, expected_value = pattern.split(":", 1)
     keys_values = keys.split(".")
 
     current: dict[Any, Any] | str = dict_
@@ -189,7 +199,7 @@ def _check_nested_value_in_dict(dict_: dict[Any, Any], pattern: str) -> bool:
             else:
                 return False  # Key path doesn't exist
 
-    return current == expected_value
+    return _config_value_matches(current, expected_value)
 
 
 @dataclass
@@ -392,7 +402,7 @@ class GraphSelector:
                 )
 
         elif CONFIG_SELECTOR in self.node_name:
-            config_selection_key, config_selection_value = self.node_name[len(CONFIG_SELECTOR) :].split(":")
+            config_selection_key, config_selection_value = self.node_name[len(CONFIG_SELECTOR) :].split(":", 1)
             # currently tags, materialized, schema, group and meta are the only supported config keys
             # logic is separated into two conditions because the config 'tags' contains a
             # list of tags, the configs 'materialized', 'schema' & 'group' contain strings and meta contains
@@ -592,7 +602,7 @@ class SelectorConfig:
 
     def _parse_config_selector(self, item: str) -> None:
         index = len(CONFIG_SELECTOR)
-        key, value = item[index:].split(":")
+        key, value = item[index:].split(":", 1)
 
         if key in SUPPORTED_CONFIG or key.startswith(CONFIG_META_PATH):
             self.config[key] = value

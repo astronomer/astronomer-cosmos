@@ -51,7 +51,7 @@ from cosmos.constants import (
 from cosmos.dbt.executable import get_system_dbt, is_dbt_installed_in_same_environment
 from cosmos.dbt.graph import DbtGraph
 from cosmos.dbt.project import has_non_empty_dependencies_file
-from cosmos.dbt.selector import retrieve_by_label
+from cosmos.dbt.selector import retrieve_by_label, split_select_statements
 from cosmos.exceptions import CosmosValueError
 
 # TODO: Move _get_profile_config_attribute at common place
@@ -126,9 +126,11 @@ def validate_arguments(
     :param execution_config: Execution configuration
     :param project_config: Project configuration
     """
+    select = split_select_statements(render_config.select, "select")
+    exclude = split_select_statements(render_config.exclude, "exclude")
     for field in ("tags", "paths"):
-        select_items = retrieve_by_label(render_config.select, field)
-        exclude_items = retrieve_by_label(render_config.exclude, field)
+        select_items = retrieve_by_label(select, field)
+        exclude_items = retrieve_by_label(exclude, field)
         intersection = {str(item) for item in set(select_items).intersection(exclude_items)}
         if intersection:
             raise CosmosValueError(f"Can't specify the same {field[:-1]} in `select` and `exclude`: " f"{intersection}")

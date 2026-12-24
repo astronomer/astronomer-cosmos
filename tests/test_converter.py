@@ -1864,6 +1864,38 @@ def test_dbt_dag_honors_on_warning_callback_from_operator_args(test_behavior, ex
         assert task.on_warning_callback is on_warning_callback, task.task_id
 
 
+def _space_separated_select_dag(select, exclude):
+    return DbtDag(
+        dag_id="space_separated_select",
+        start_date=datetime(2024, 4, 16),
+        project_config=ProjectConfig(
+            dbt_project_path=ALTERED_JAFFLE_SHOP_DBT_PROJECT,
+            manifest_path=ALTERED_JAFFLE_SHOP_DBT_PROJECT / "target" / "manifest.json",
+        ),
+        execution_config=ExecutionConfig(execution_mode=ExecutionMode.LOCAL),
+        render_config=RenderConfig(
+            load_method=LoadMode.DBT_MANIFEST, select=select, exclude=exclude, emit_datasets=False
+        ),
+        profile_config=sample_profile_config,
+    )
+
+
+def test_dbt_dag_space_separated_select_with_config_selector():
+    """Space-separated parts of one item are a union, also when a part has a ``config.`` selector (#3297)."""
+    dag = _space_separated_select_dag(["tag:customers,config.materialized:table config.materialized:view"], [])
+    assert {task_id.split(".")[0] for task_id in dag.task_ids} == {
+        "customers",
+        "stg_customers",
+        "stg_orders",
+        "stg_payments",
+    }
+
+
+def test_dbt_dag_space_separated_select_same_tag_in_exclude():
+    with pytest.raises(CosmosValueError, match="Can't specify the same tag in `select` and `exclude`: {'customers'}"):
+        _space_separated_select_dag(["tag:customers tag:other"], ["tag:customers"])
+
+
 @pytest.mark.parametrize(
     "operator_args, expected_emit_datasets",
     [

@@ -942,6 +942,37 @@ def test_load_via_manifest_with_selectors_and_missing_selector(enable_lax_select
         assert "Check logs" not in error_message
 
 
+def test_load_via_manifest_with_yaml_selector_value_with_space(tmp_path):
+    """Values from YAML selectors are not split on spaces, unlike ``RenderConfig.select``, as in ``dbt ls --selector``."""
+    manifest = json.loads(SAMPLE_MANIFEST_SELECTORS.read_text())
+    manifest["nodes"]["model.jaffle_shop.stg_customers"]["tags"] = ["nightly run"]
+    manifest["selectors"]["spaced_tag"] = {
+        "name": "spaced_tag",
+        "definition": {"method": "tag", "value": "nightly run"},
+    }
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest))
+    project_config = ProjectConfig(
+        dbt_project_path=DBT_PROJECTS_ROOT_DIR / DBT_PROJECT_NAME, manifest_path=manifest_path
+    )
+    dbt_graph = DbtGraph(
+        project=project_config,
+        execution_config=ExecutionConfig(dbt_project_path=project_config.dbt_project_path),
+        profile_config=ProfileConfig(
+            profile_name="test",
+            target_name="test",
+            profiles_yml_filepath=DBT_PROJECTS_ROOT_DIR / DBT_PROJECT_NAME / "profiles.yml",
+        ),
+        render_config=RenderConfig(load_method=LoadMode.DBT_MANIFEST, selector="spaced_tag"),
+    )
+
+    dbt_graph.load_from_dbt_manifest()
+
+    assert [node_id for node_id in dbt_graph.filtered_nodes if node_id.startswith("model.")] == [
+        "model.jaffle_shop.stg_customers"
+    ]
+
+
 def test_load_via_manifest_with_selectors():
     project_config = ProjectConfig(
         dbt_project_path=DBT_PROJECTS_ROOT_DIR / DBT_PROJECT_NAME, manifest_path=SAMPLE_MANIFEST_SELECTORS

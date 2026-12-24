@@ -1,10 +1,18 @@
+import re
 from pathlib import Path
 
 import pytest
 
 from cosmos.constants import DbtResourceType
 from cosmos.dbt.graph import DbtNode
-from cosmos.dbt.selector import NodeSelector, SelectorConfig, YamlSelectors, _node_fqn_str, select_nodes
+from cosmos.dbt.selector import (
+    NodeSelector,
+    SelectorConfig,
+    YamlSelectors,
+    _node_fqn_str,
+    select_nodes,
+    split_select_statements,
+)
 from cosmos.exceptions import CosmosValueError
 
 SAMPLE_PROJ_PATH = Path("/home/user/path/dbt-proj/")
@@ -466,6 +474,66 @@ def test_select_nodes_by_select_union():
 def test_select_nodes_by_select_intersection():
     selected = select_nodes(project_dir=SAMPLE_PROJ_PATH, nodes=sample_nodes, select=["tag:has_child,tag:nightly"])
     assert selected == {}
+
+
+@pytest.mark.parametrize(
+    "select,expected_ids",
+    [
+        (
+            ["tag:has_child tag:nightly"],
+            {
+                grandparent_node.unique_id,
+                parent_node.unique_id,
+                child_node.unique_id,
+                sibling1_node.unique_id,
+                sibling2_node.unique_id,
+                sibling3_node.unique_id,
+            },
+        ),
+        (["  tag:test   tag:test2 "], {sibling1_node.unique_id, sibling2_node.unique_id}),
+        (["tag:is_child,config.materialized:view tag:test"], {parent_node.unique_id, sibling1_node.unique_id}),
+    ],
+)
+def test_select_nodes_by_space_separated_select(select, expected_ids):
+    """Spaces in one select item are a union, as in dbt; commas within each part are still an intersection."""
+    selected = select_nodes(
+        project_dir=SAMPLE_PROJ_PATH, nodes=sample_nodes, select=split_select_statements(select, "select")
+    )
+    assert set(selected) == expected_ids
+
+
+@pytest.mark.parametrize(
+    "exclude,excluded_ids",
+    [
+        (["tag:test tag:test2"], {sibling1_node.unique_id, sibling2_node.unique_id}),
+        (["tag:is_child,config.materialized:view tag:test"], {parent_node.unique_id, sibling1_node.unique_id}),
+    ],
+)
+def test_select_nodes_by_space_separated_exclude(exclude, excluded_ids):
+    selected = select_nodes(
+        project_dir=SAMPLE_PROJ_PATH, nodes=sample_nodes, exclude=split_select_statements(exclude, "exclude")
+    )
+    assert set(selected) == set(sample_nodes) - excluded_ids
+
+
+@pytest.mark.parametrize(
+    "statements,expected",
+    [
+        (["tag:a  tag:b "], ["tag:a", "tag:b"]),
+        (["", " "], []),
+        # dbt splits on a plain space only.
+        (["tag:a\ttag:b"], ["tag:a\ttag:b"]),
+    ],
+)
+def test_split_select_statements(statements, expected):
+    assert split_select_statements(statements, "select") == expected
+
+
+@pytest.mark.parametrize("statement", ["tag:a , tag:b", "tag:a ,tag:b", "tag:a, tag:b", "+ tag:a", "tag:a +"])
+def test_split_select_statements_rejects_part_that_dbt_matches_to_no_nodes(statement):
+    """Spaces around ``,`` or ``+`` leave a part that dbt matches to no nodes; it must not match every node."""
+    with pytest.raises(CosmosValueError, match=f"Invalid exclude filter: '{re.escape(statement)}'"):
+        split_select_statements([statement], "exclude")
 
 
 def test_select_nodes_by_exclude_tag():

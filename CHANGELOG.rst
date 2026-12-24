@@ -8,11 +8,16 @@ Breaking Changes
 
 * ``DbtSourceAzureContainerInstanceOperator`` has been removed from ``cosmos.operators.aws_eks``, where it was a misnamed copy of the AWS EKS source freshness operator, so importing it from there now raises ``ImportError``. Use ``DbtSourceAwsEksOperator`` instead, which is now also available as ``cosmos.DbtSourceAwsEksOperator`` and fixes ``ExecutionMode.AWS_EKS`` failing to render dbt ``source`` nodes. The real ``DbtSourceAzureContainerInstanceOperator`` in ``cosmos.operators.azure_container_instance`` is unchanged. See #3163.
 * With ``openlineage-integration-common`` 1.37.0 or older, the datasets (assets) that ``ExecutionMode.LOCAL`` and ``ExecutionMode.VIRTUALENV`` emit for dbt models, seeds and snapshots are now named after their ``alias``, which is the relation dbt materializes, instead of their ``name``. **If a model has a version (``stg_users`` materialized as ``stg_users_v1``) or a custom ``alias``, its dataset URI changes to the name of the materialized table; update any DAG scheduled on the previous URI.** Previously, every version of a versioned model emitted the same dataset, without the version suffix. The OpenLineage events Cosmos emits use the same names. Datasets of sources keep their name. With ``openlineage-integration-common`` 1.38.0 or later, which already uses the alias, nothing changes. See #2525.
+* With ``LoadMode.DBT_MANIFEST`` and ``LoadMode.CUSTOM``, ``select`` and ``exclude`` items are now split on spaces, as in dbt. **A value that contains a space, such as ``tag:nightly run``, ``path:models/my folder`` or ``config.meta.owner:data team``, no longer matches as one value.** ``resource_type: model`` (space after the colon) now matches nothing, ``package: my_package`` raises ``CosmosValueError``, and an empty ``exclude`` item no longer excludes every node. With any load mode, an item with spaces around ``,`` or ``+``, such as ``tag:a , tag:b`` or ``+ my_model``, now raises ``CosmosValueError``: dbt matches that part to no nodes. Values from YAML selectors (``RenderConfig.selector``) are not split. See #3300.
 
 Features
 
 * Accept a Jinja template as the profile mapping ``conn_id``, rendered when each task runs, so the connection can come from a DAG param or ``dag_run.conf``. Supported with ``ExecutionMode.LOCAL``, ``VIRTUALENV`` and ``WATCHER``, and with ``AIRFLOW_ASYNC`` on BigQuery, by @tatiana in #3198
 * Add the ``[cosmos] emit_assets`` Airflow setting (``AIRFLOW__COSMOS__EMIT_ASSETS``), the default for whether Cosmos operators emit Airflow Assets (Datasets in Airflow 2), so emission can be turned off across a whole deployment. Defaults to ``True``, so nothing changes unless it is set, by @vincentpwls in #3238
+
+Bug Fixes
+
+* With ``LoadMode.DBT_MANIFEST`` and ``LoadMode.CUSTOM``, space-separated selectors in one ``select`` or ``exclude`` item, such as ``select=["tag:a tag:b"]``, are now a union, as in dbt. Previously the item matched nothing, and some items with a ``config.`` selector raised ``ValueError``, by @neo-bumblebee-ai in #3300
 
 1.16.1 (2026-12-17)
 -------------------

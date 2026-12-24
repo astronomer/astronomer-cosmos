@@ -916,6 +916,33 @@ def retrieve_by_label(statement_list: list[str], label: str) -> set[str]:
     return label_values
 
 
+def split_select_statements(statements: list[str], filter_type: str) -> list[str]:
+    """
+    Split each ``RenderConfig.select`` or ``exclude`` item on spaces, as dbt does, so ``"tag:a tag:b"`` is the same as
+    ``["tag:a", "tag:b"]``. Values built from YAML selectors must not go through here: they may contain spaces.
+
+    dbt matches no nodes for a part with an empty side of a comma or only a graph operator, such as ``,`` or ``+``
+    left by spaces around them. That is never what was meant, so it raises instead.
+
+    :param statements: The ``select`` or ``exclude`` items
+    :param filter_type: ``"select"`` or ``"exclude"``, used in the error message
+    """
+    parts: list[str] = []
+    for statement in statements:
+        for part in statement.split(" "):
+            if not part:
+                continue
+            for item in part.split(","):
+                match = re.search(GRAPH_SELECTOR_REGEX, item)
+                if match is None or match.group(2) is None:
+                    raise CosmosValueError(
+                        f"Invalid {filter_type} filter: {statement!r}. The part {part!r} has an empty side of a comma "
+                        "or only a graph operator, which dbt matches to no nodes. Remove the spaces around `,` and `+`."
+                    )
+            parts.append(part)
+    return parts
+
+
 class YamlSelectors:
     """
     Parses and manages dbt YAML selector definitions from the manifest.

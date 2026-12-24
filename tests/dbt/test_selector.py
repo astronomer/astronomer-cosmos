@@ -4,7 +4,14 @@ import pytest
 
 from cosmos.constants import DbtResourceType
 from cosmos.dbt.graph import DbtNode
-from cosmos.dbt.selector import NodeSelector, SelectorConfig, YamlSelectors, _node_fqn_str, select_nodes
+from cosmos.dbt.selector import (
+    NodeSelector,
+    SelectorConfig,
+    YamlSelectors,
+    _node_fqn_str,
+    select_nodes,
+    validate_filters,
+)
 from cosmos.exceptions import CosmosValueError
 
 SAMPLE_PROJ_PATH = Path("/home/user/path/dbt-proj/")
@@ -2858,3 +2865,14 @@ def test_exclude_drops_the_tests_of_an_excluded_parent_but_keeps_its_other_paren
 
     assert sorted(selected) == ["model.p.plain"]
     assert nodes["test.p.shared_test"].tags == []
+
+
+@pytest.mark.parametrize("statement", ["version:latest", "my_model,version:latest", "tag:nightly, version:latest"])
+def test_validate_filters_accepts_latest_version(statement):
+    validate_filters(exclude=[statement], select=[statement])
+
+
+@pytest.mark.parametrize("statement", ["version:old", "@version:latest", "version:latest,bogus:b"])
+def test_validate_filters_rejects_other_version_selectors(statement):
+    with pytest.raises(CosmosValueError, match="Invalid select filter"):
+        validate_filters(exclude=[], select=[statement])

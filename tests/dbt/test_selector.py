@@ -270,13 +270,24 @@ def test_select_nodes_by_select_config_meta_nested_property_two_meta_values():
         ("config.meta.contact:slack:#data", ["enabled"]),
         # dbt compares numbers with the text of the selector, so they never match
         ("config.meta.level:1", []),
+        ("config.meta.level:true", []),
+        # but in a list dbt compares booleans by equality, and True == 1
+        ("config.meta.levels:true", ["enabled"]),
+        ("config.meta.levels:false", ["disabled"]),
+        ("config.meta.levels:1", []),
     ],
 )
 def test_select_nodes_by_config_meta_value_types(selector, expected, graph_operator):
     """Expected values verified against ``dbt ls --select``."""
     metas = {
-        "enabled": {"enabled": True, "teams": ["finance", "sales"], "contact": "slack:#data", "level": 1},
-        "disabled": {"enabled": False, "teams": ["sales"], "contact": "email", "level": 0},
+        "enabled": {
+            "enabled": True,
+            "teams": ["finance", "sales"],
+            "contact": "slack:#data",
+            "level": 1,
+            "levels": [1],
+        },
+        "disabled": {"enabled": False, "teams": ["sales"], "contact": "email", "level": 0, "levels": [0]},
         "no_meta": {},
     }
     nodes = {
@@ -295,6 +306,43 @@ def test_select_nodes_by_config_meta_value_types(selector, expected, graph_opera
     selected = select_nodes(project_dir=SAMPLE_PROJ_PATH, nodes=nodes, select=[f"{graph_operator}{selector}"])
 
     assert [node.name for node in selected.values()] == expected
+
+
+@pytest.mark.parametrize(
+    "selector, matched",
+    [
+        ("config.meta.teams:finance,config.meta.teams:sales", ["both"]),
+        ("config.meta.teams:sales,config.meta.teams:finance", ["both"]),
+        ("config.meta.teams:sales,config.meta.teams:sales", ["both", "sales"]),
+        ("config.meta.teams:finance,config.meta.teams:legal", []),
+        ("config.meta.teams:sales,config.meta.tier:gold", ["sales"]),
+    ],
+)
+def test_config_meta_intersection_requires_every_value(selector, matched):
+    """Values of the same meta key are all required, in ``select`` and ``exclude``. Verified against ``dbt ls``."""
+    metas = {
+        "both": {"teams": ["finance", "sales"]},
+        "finance": {"teams": ["finance"]},
+        "sales": {"teams": ["sales"], "tier": "gold"},
+    }
+    nodes = {
+        f"model.{SAMPLE_PROJ_PATH.stem}.{name}": DbtNode(
+            unique_id=f"model.{SAMPLE_PROJ_PATH.stem}.{name}",
+            resource_type=DbtResourceType.MODEL,
+            depends_on=[],
+            path_base=SAMPLE_PROJ_PATH,
+            original_file_path=Path(f"models/{name}.sql"),
+            tags=[],
+            config={"meta": meta},
+        )
+        for name, meta in metas.items()
+    }
+
+    selected = select_nodes(project_dir=SAMPLE_PROJ_PATH, nodes=nodes, select=[selector])
+    remaining = select_nodes(project_dir=SAMPLE_PROJ_PATH, nodes=nodes, exclude=[selector])
+
+    assert sorted(node.name for node in selected.values()) == matched
+    assert sorted(node.name for node in remaining.values()) == sorted(set(metas) - set(matched))
 
 
 def test_select_nodes_by_select_config_tag():

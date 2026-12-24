@@ -2,7 +2,7 @@ name: test
 
 on:
   push: # Run on pushes to the default branch
-    branches: [main]
+    branches: [main, example-dags-lazy-dagbag]
   # Also run on pull requests originating from forks. Every test job here is secret-dependent
   # (integration tests, kubernetes, code coverage) and depends on the Authorize job, which requires
   # manually approving the workflow run for external PRs. Jobs that need no secrets (type-check,
@@ -227,6 +227,8 @@ jobs:
           AIRFLOW__COSMOS__ENABLE_LAX_SELECTOR_PARSING: 0
           AIRFLOW_HOME: /home/runner/work/astronomer-cosmos/astronomer-cosmos/
           AIRFLOW__CORE__DAGBAG_IMPORT_TIMEOUT: 120
+          # Parse an example DAG file once more when it hits the import timeout (e.g. a stalled remote manifest).
+          COSMOS_TEST_DAGBAG_IMPORT_TIMEOUT_RETRIES: 1
           AIRFLOW__CORE__DAG_FILE_PROCESSOR_TIMEOUT: 120
           AIRFLOW__DAG_PROCESSOR__DAGBAG_IMPORT_TIMEOUT: 120
           AIRFLOW__DAG_PROCESSOR__DAG_FILE_PROCESSOR_TIMEOUT: 120
@@ -500,6 +502,8 @@ jobs:
           AIRFLOW_CONN_GCP_GS_CONN: ${{ secrets.AIRFLOW_CONN_GCP_GS_CONN }}
           AIRFLOW_CONN_AZURE_ABFS_CONN: ${{ secrets.AIRFLOW_CONN_AZURE_ABFS_CONN }}
           AIRFLOW__CORE__DAGBAG_IMPORT_TIMEOUT: 90.0
+          # Parse an example DAG file once more when it hits the import timeout (e.g. a stalled remote manifest).
+          COSMOS_TEST_DAGBAG_IMPORT_TIMEOUT_RETRIES: 1
           PYTHONPATH: /home/runner/work/astronomer-cosmos/astronomer-cosmos/:$PYTHONPATH
           AIRFLOW__COSMOS__ENABLE_CACHE: 0
           COSMOS_CONN_POSTGRES_PASSWORD: ${{ secrets.COSMOS_CONN_POSTGRES_PASSWORD }}
@@ -516,7 +520,7 @@ jobs:
           AIRFLOW__COSMOS__REMOTE_TARGET_PATH: "s3://cosmos-remote-cache/target_compiled/"
           AIRFLOW__COSMOS__REMOTE_TARGET_PATH_CONN_ID: aws_s3_conn
           DBT_PROJECT_NAME: "altered_jaffle_shop"  # The syntax of jaffle_shop is not supported in dbt 1.8, only in dbt >= 1.10
-          TEST_SINGLE_DAG: "basic_cosmos_task_group.py"  # There are circumstances when we only need to run a single DAG, but we were parsing all the DAGs. This change is to avoid parsing all the DAGs.
+          TEST_SINGLE_DAG: "basic_cosmos_task_group.py"  # Only select the DAGs of this file.
 
   Run-Integration-Tests-DBT-Async:
     needs: [Authorize, Check-changed-files]

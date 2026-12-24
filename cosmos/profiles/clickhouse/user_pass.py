@@ -11,6 +11,8 @@ class ClickhouseUserPasswordProfileMapping(BaseProfileMapping):
     """
     Maps Airflow generic connections using user + password authentication to dbt Clickhouse profiles.
     https://docs.getdbt.com/docs/local/connect-data-platform/clickhouse-setup
+
+    The password is optional. Without one, it is left out of the profile.
     """
 
     airflow_connection_type: str = "generic"

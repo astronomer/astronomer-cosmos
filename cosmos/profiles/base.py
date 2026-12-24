@@ -81,7 +81,8 @@ class BaseProfileMapping(ABC):
 
     required_fields: list[str] = []
     secret_fields: list[str] = []
-    # secret fields the dbt adapter can do without
+    # secret fields the dbt adapter can do without. env_vars skips them when unset,
+    # so profile must also leave out their env_var() reference
     optional_secret_fields: list[str] = []
     airflow_param_mapping: dict[str, str | list[str]] = {}
 

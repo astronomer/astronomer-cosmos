@@ -162,6 +162,17 @@ class SourceRenderingBehavior(Enum):
     WITH_TESTS_OR_FRESHNESS = "with_tests_or_freshness"
 
 
+class FolderTaskGroupCycleBehavior(Enum):
+    """
+    Modes to configure what happens when ``RenderConfig.group_nodes_by_folder`` creates folder TaskGroups that
+    depend on each other in a cycle.
+    """
+
+    WARN = "warn"
+    MERGE = "merge"
+    RAISE = "raise"
+
+
 class SeedRenderingBehavior(Enum):
     """
     Modes to configure how dbt seed nodes are rendered and run.

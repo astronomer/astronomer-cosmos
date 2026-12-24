@@ -9,7 +9,7 @@ from __future__ import annotations
 import importlib
 from typing import TYPE_CHECKING
 
-__version__ = "1.16.0"
+__version__ = "1.17.0a1"
 
 
 # Mapping of public names to their module paths for lazy loading via __getattr__.
@@ -26,6 +26,7 @@ _LAZY_IMPORTS: dict[str, str] = {
     "RenderConfig": "cosmos.config",
     "DbtResourceType": "cosmos.constants",
     "ExecutionMode": "cosmos.constants",
+    "FolderTaskGroupCycleBehavior": "cosmos.constants",
     "InvocationMode": "cosmos.constants",
     "LoadMode": "cosmos.constants",
     "SeedRenderingBehavior": "cosmos.constants",
@@ -132,6 +133,7 @@ if TYPE_CHECKING:
     from cosmos.config import RenderConfig as RenderConfig
     from cosmos.constants import DbtResourceType as DbtResourceType
     from cosmos.constants import ExecutionMode as ExecutionMode
+    from cosmos.constants import FolderTaskGroupCycleBehavior as FolderTaskGroupCycleBehavior
     from cosmos.constants import InvocationMode as InvocationMode
     from cosmos.constants import LoadMode as LoadMode
     from cosmos.constants import SeedRenderingBehavior as SeedRenderingBehavior

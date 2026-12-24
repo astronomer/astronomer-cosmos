@@ -35,6 +35,7 @@ from cosmos.dbt.graph import (
     LoadMode,
     _normalize_path,
     _relative_dirs,
+    _transitive_downstream,
     parse_dbt_ls_output,
     run_command,
     run_command_with_subprocess,
@@ -3974,6 +3975,52 @@ def test_add_downstream_nodes():
     target_node = "model.jaffle_shop.stg_payments"
     downstream_nodes = ["model.jaffle_shop.customers", "model.jaffle_shop.orders"]
     assert dbt_graph.nodes.get(target_node).downstream == downstream_nodes
+
+
+def test_transitive_downstream_includes_nodes_past_an_intermediate():
+    children = {"A": ["B"], "B": ["C"], "C": []}
+
+    assert _transitive_downstream(children, "A") == ["B", "C"]
+    assert _transitive_downstream(children, "B") == ["C"]
+    assert _transitive_downstream(children, "C") == []
+
+
+def _chain_nodes(length):
+    nodes = {}
+    for index in range(length):
+        config = {"meta": {"cosmos": {"profile_config": {"target_name": "other"}}}} if not index else {}
+        node = DbtNode(
+            unique_id=f"model.chain.m{index}",
+            resource_type=DbtResourceType.MODEL,
+            depends_on=[f"model.chain.m{index - 1}"] if index else [],
+            path_base=Path("."),
+            original_file_path=Path(f"models/m{index}.sql"),
+            config=config,
+        )
+        nodes[node.unique_id] = node
+    return nodes
+
+
+@pytest.mark.parametrize("execution_mode", [ExecutionMode.LOCAL, ExecutionMode.WATCHER])
+def test_load_handles_a_long_chain(execution_mode):
+    """A 3000-model chain must not hit the recursion limit, and only watcher overrides get a closure."""
+    dbt_graph = DbtGraph(project=ProjectConfig(dbt_project_path=DBT_PROJECTS_ROOT_DIR / DBT_PROJECT_NAME))
+
+    def load_chain(graph):
+        graph.nodes = _chain_nodes(3000)
+        graph.filtered_nodes = dict(graph.nodes)
+
+    with patch.object(DbtGraph, "load_via_custom_parser", load_chain):
+        dbt_graph.load(method=LoadMode.CUSTOM, execution_mode=execution_mode)
+
+    first = dbt_graph.filtered_nodes["model.chain.m0"]
+    if execution_mode == ExecutionMode.WATCHER:
+        assert len(first.all_downstream) == 2999
+        assert first.all_downstream[-1] == "model.chain.m2999"
+    else:
+        assert first.all_downstream == []
+    # Nodes without an override never need the closure.
+    assert dbt_graph.filtered_nodes["model.chain.m1"].all_downstream == []
 
 
 @pytest.mark.parametrize("copy_dbt_packages", [True, False])

@@ -141,6 +141,8 @@ class DbtNode:
     has_test: bool = False
     has_non_detached_test: bool = False
     downstream: list[str] = field(default_factory=lambda: [])
+    # Transitive closure of ``downstream``, computed from the full manifest (not only rendered nodes).
+    all_downstream: list[str] = field(default_factory=lambda: [])
     fqn: list[str] | None = None
 
     @property
@@ -886,7 +888,7 @@ class DbtGraph:
         else:
             load_method[method]()
 
-        self.update_node_dependency()
+        self.update_node_dependency(execution_mode)
 
         logger.info("Total nodes: %i", len(self.nodes))
         logger.info("Total filtered nodes: %i", len(self.filtered_nodes))
@@ -1494,7 +1496,7 @@ class DbtGraph:
         nodes = self._load_nodes_from_manifest_data(manifest, project_path)
         self._apply_manifest_node_selection(nodes, manifest)
 
-    def update_node_dependency(self) -> None:
+    def update_node_dependency(self, execution_mode: ExecutionMode = ExecutionMode.LOCAL) -> None:
         """
         This will update the property `has_test` if node has `dbt` test and update the property
         `has_non_detached_test` if there's at least one non-detached `dbt` test.
@@ -1524,4 +1526,41 @@ class DbtGraph:
                     parent_node = self.nodes.get(parent_node_id)
                     if parent_node is not None:
                         parent_node.downstream.append(node.unique_id)
+        if execution_mode in _WATCHER_EXECUTION_MODES:
+            self._set_profile_override_downstream()
         self.tests_per_model = tests_per_model
+
+    def _set_profile_override_downstream(self) -> None:
+        """Set ``all_downstream`` on nodes with a profile override, the only nodes watcher modes move out of the producer."""
+        children = {node_id: node.downstream for node_id, node in self.nodes.items()}
+        for node in self.filtered_nodes.values():
+            if _has_profile_override(node):
+                node.all_downstream = _transitive_downstream(children, node.unique_id)
+
+
+_WATCHER_EXECUTION_MODES = (ExecutionMode.WATCHER, ExecutionMode.WATCHER_KUBERNETES, ExecutionMode.WATCHER_GCP_GKE)
+
+
+def _has_profile_override(node: DbtNode) -> bool:
+    # Read the raw meta: validation belongs to task creation, and a warning must not stop the DAG from rendering.
+    meta = node.config.get("meta")
+    cosmos_meta = meta.get("cosmos") if isinstance(meta, dict) else None
+    return isinstance(cosmos_meta, dict) and bool(cosmos_meta.get("profile_config"))
+
+
+def _transitive_downstream(children: dict[str, list[str]], root_id: str) -> list[str]:
+    """Return every node reachable downstream of ``root_id``, including through nodes that are not rendered.
+
+    Iterative, so a long chain of models does not hit Python's recursion limit.
+    """
+    ordered: list[str] = []
+    seen = {root_id}
+    stack = list(reversed(children.get(root_id, [])))
+    while stack:
+        node_id = stack.pop()
+        if node_id in seen:
+            continue
+        seen.add(node_id)
+        ordered.append(node_id)
+        stack.extend(reversed(children.get(node_id, [])))
+    return ordered

@@ -47,8 +47,9 @@ The ``select`` and ``exclude`` parameters are lists, with values like the follow
 
     Test nodes match a tag selector by their own tags or by the tags of any of their parents, so ``tag:my_tag``
     also selects the tests of a tagged model. In the same way, ``path:my_folder`` also selects the tests of the
-    models in ``my_folder``, even if the tests are defined in another folder. Graph operators such as ``+tag:my_tag`` start only from the nodes
-    that carry the tag themselves. An ``exclude`` also removes every test that depends on an excluded node, as
+    models in ``my_folder``, even if the tests are defined in another folder. Graph operators such as ``+tag:my_tag``
+    start only from the nodes that carry the tag themselves, and ``+path:my_folder`` does not match tests defined
+    outside the folder. An ``exclude`` also removes every test that depends on an excluded node, as
     dbt's default indirect selection does. With ``TestBehavior.AFTER_EACH`` or ``BUILD``,
     a test selected without its model is not rendered, except a test with several parents, which still gets its own
     task when ``should_detach_multiple_parents_tests=True``. With ``TestBehavior.AFTER_ALL``, any selected test

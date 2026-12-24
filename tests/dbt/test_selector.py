@@ -1193,16 +1193,6 @@ def test_select_nodes_by_path_keeps_schema_yml_tests_regardless_of_order(model_f
     assert set(selected) == set(nodes)
 
 
-def test_select_nodes_by_path_and_resource_type_test_selects_schema_yml_tests():
-    nodes = {node.unique_id: node for node in [_marts_customers, *_marts_customers_tests]}
-
-    selected = select_nodes(
-        project_dir=SAMPLE_PROJ_PATH, nodes=nodes, select=["path:models/marts/core,resource_type:test"]
-    )
-
-    assert set(selected) == {node.unique_id for node in _marts_customers_tests}
-
-
 _staging_orders = DbtNode(
     unique_id=f"{DbtResourceType.MODEL.value}.{SAMPLE_PROJ_PATH.stem}.stg_orders",
     resource_type=DbtResourceType.MODEL,
@@ -1219,8 +1209,10 @@ _staging_orders = DbtNode(
     [
         ([_staging_orders.unique_id, _marts_customers.unique_id], "models/staging/schema.yml"),
         ([_marts_customers.unique_id], "models/marts/_marts__models.yml"),
+        ([_marts_customers.unique_id], "models/marts/schema.yml"),
+        (["model.other_project.not_loaded", _marts_customers.unique_id], "models/marts/schema.yml"),
     ],
-    ids=["relationships_test", "file_not_named_schema_yml"],
+    ids=["relationships_test", "file_not_named_schema_yml", "schema_yml", "parent_not_in_nodes"],
 )
 def test_select_nodes_by_path_selects_tests_through_any_parent(depends_on, yaml_file):
     test_node = DbtNode(

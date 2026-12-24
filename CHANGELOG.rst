@@ -11,7 +11,7 @@ Breaking Changes
 
 Behaviour Changes
 
-* ``path:`` selectors now also match a test through any of its parents when Cosmos applies the selection itself (``LoadMode.DBT_MANIFEST`` and ``LoadMode.CUSTOM``), wherever the test is defined. **An** ``exclude`` **such as** ``exclude=["path:models/marts/core,resource_type:test"]`` **that used to miss tests defined outside the folder now removes them, so test tasks can disappear and task ids can change in an existing DAG**, for example from ``customers.run`` and ``customers.test`` to a single ``customers_run``. Other combinations with ``path:``, such as ``path:<folder>,tag:<tag>``, can also match more tests. See #3295.
+* ``path:`` selectors now also match a test through any of its parents when Cosmos applies the selection itself (``LoadMode.DBT_MANIFEST`` and ``LoadMode.CUSTOM``), wherever the test is defined. **With** ``LoadMode.DBT_MANIFEST``, **an** ``exclude`` **such as** ``exclude=["path:models/marts/core,resource_type:test"]`` **that used to miss tests defined outside the folder now removes them, so test tasks can disappear and task ids can change in an existing DAG**, for example from ``customers.run`` and ``customers.test`` to a single ``customers_run``. Other combinations with ``path:``, such as ``path:<folder>,tag:<tag>``, can also match more tests. See #3295.
 
 Features
 

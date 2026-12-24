@@ -702,17 +702,68 @@ def test_delete_unused_dbt_cache_dirs_keeps_entry_with_recent_dag_run(tmp_path):
     assert not unrelated.exists()
 
 
+def _make_profile_version_dir(profile_dir: Path, name: str, age: timedelta) -> Path:
+    version_dir = profile_dir / name
+    version_dir.mkdir(parents=True)
+    profile = version_dir / DEFAULT_PROFILES_FILE_NAME
+    profile.write_text("x")
+    old = (datetime.now(timezone.utc) - age).timestamp()
+    for path in (profile, version_dir):
+        os.utime(path, (old, old))
+    return version_dir
+
+
 def test_delete_unused_dbt_cache_dirs_deletes_old_profile_versions_but_not_profile_dir(tmp_path):
     profile_dir = tmp_path / dbt_profile_cache_dir_name
-    old_version = _make_cache_dir(profile_dir, "abc", timedelta(days=10))
-    new_version = _make_cache_dir(profile_dir, "def", timedelta(hours=1))
-    # Even a recent DAG run does not apply to profile versions
+    old_version = _make_profile_version_dir(profile_dir, "abc", timedelta(days=10))
+    new_version = _make_profile_version_dir(profile_dir, "def", timedelta(hours=1))
+    # A recent run of a DAG named like the profile version does not apply to profile versions
+    recent = datetime.now(timezone.utc) - timedelta(hours=1)
     with patch("cosmos.cache.cache_dir", tmp_path):
-        assert delete_unused_dbt_cache_dirs(timedelta(days=5), session=_mock_session_with_runs([])) == 1
+        session = _mock_session_with_runs([("abc", recent, None, 0)])
+        assert delete_unused_dbt_cache_dirs(timedelta(days=5), session=session) == 1
 
     assert profile_dir.exists()
     assert not old_version.exists()
     assert new_version.exists()
+
+
+def test_delete_unused_dbt_cache_dirs_without_session_deletes_nothing(tmp_path):
+    # Without the metadata database it is unknown whether a DAG is running
+    old = _make_cache_dir(tmp_path, "old_dag", timedelta(days=10))
+
+    with patch("cosmos.cache.cache_dir", tmp_path):
+        assert delete_unused_dbt_cache_dirs(timedelta(days=5), session=None) == 0
+
+    assert old.exists()
+
+
+def test_delete_unused_dbt_cache_dirs_keeps_directories_with_files_not_written_by_cosmos(tmp_path):
+    # e.g. cache_dir pointing to a shared location such as /tmp
+    unrelated = tmp_path / "reports" / "2024"
+    unrelated.mkdir(parents=True)
+    old = (datetime.now(timezone.utc) - timedelta(days=10)).timestamp()
+    (unrelated / "data.csv").write_text("x")
+    mixed = _make_cache_dir(tmp_path, "mixed", timedelta(days=10))
+    (mixed / "notes.txt").write_text("x")
+    profile_dir = tmp_path / dbt_profile_cache_dir_name
+    profile_version = _make_profile_version_dir(profile_dir, "abc", timedelta(days=10))
+    (profile_version / "other.txt").write_text("x")
+    for path in (
+        unrelated / "data.csv",
+        unrelated,
+        unrelated.parent,
+        mixed / "notes.txt",
+        profile_version / "other.txt",
+    ):
+        os.utime(path, (old, old))
+
+    with patch("cosmos.cache.cache_dir", tmp_path):
+        assert delete_unused_dbt_cache_dirs(timedelta(days=5), session=_mock_session_with_runs([])) == 0
+
+    assert (unrelated / "data.csv").exists()
+    assert (mixed / "notes.txt").exists()
+    assert (profile_version / "other.txt").exists()
 
 
 def test_delete_unused_dbt_cache_dirs_dry_run_keeps_everything(tmp_path):
@@ -734,17 +785,17 @@ def test_delete_unused_dbt_cache_dirs_skips_entries_it_cannot_delete(tmp_path):
 
 
 def test_delete_unused_dbt_cache_dirs_ignores_symlinks_and_files(tmp_path):
-    outside = tmp_path / "outside"
-    _make_cache_dir(outside, "keep", timedelta(days=10))
+    # An old directory that looks like a Cosmos cache, so only the symlink check keeps it from being a candidate
+    outside = _make_cache_dir(tmp_path, "outside", timedelta(days=10))
     cache = tmp_path / "cache"
     cache.mkdir()
     (cache / "link").symlink_to(outside, target_is_directory=True)
     (cache / "file.txt").write_text("x")
 
     with patch("cosmos.cache.cache_dir", cache):
-        assert delete_unused_dbt_cache_dirs(timedelta(days=5), session=_mock_session_with_runs([])) == 0
+        assert delete_unused_dbt_cache_dirs(timedelta(days=5), session=_mock_session_with_runs([]), dry_run=True) == 0
 
-    assert (outside / "keep").exists()
+    assert (outside / "target").exists()
 
 
 def test_delete_unused_dbt_cache_dirs_missing_cache_dir(tmp_path):

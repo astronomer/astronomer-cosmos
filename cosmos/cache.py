@@ -711,27 +711,49 @@ def _was_dag_run_recently(identifier: str, last_runs: dict[str, datetime], thres
     return False
 
 
+def _contains_only_cosmos_files(directory: Path, allowed_names: set[str]) -> bool:
+    """
+    Return True if ``directory`` is not empty and only holds entries Cosmos writes, as named in ``allowed_names``.
+
+    This protects unrelated data when ``cache_dir`` points to a shared location (e.g. ``/tmp``).
+    """
+    try:
+        entries = list(directory.iterdir())
+    except OSError:
+        return False
+    return bool(entries) and all(entry.name in allowed_names and not entry.is_symlink() for entry in entries)
+
+
 def _list_disk_cache_candidates() -> list[tuple[Path, bool]]:
     """
     List the directories inside ``cache_dir`` that are eligible for deletion.
 
-    Symlinks and files are ignored. The profile cache directory is not a candidate itself, only the
-    profile version directories inside it, unless a DAG named like it stores its cache there.
+    Symlinks and files are ignored, and so are directories holding anything Cosmos does not write: only
+    ``target/`` and ``package-lock.yml`` for a DAG/project directory, and ``profiles.yml`` for a profile version.
+    The profile cache directory is not a candidate itself, only the profile version directories inside it,
+    unless a DAG named like it stores its cache there.
 
     :return: Tuples of (path, is_profile_version_dir)
     """
+    project_names = {DBT_TARGET_DIR_NAME, PACKAGE_LOCKFILE_YML}
+    profile_names = {DEFAULT_PROFILES_FILE_NAME}
     candidates: list[tuple[Path, bool]] = []
     for entry in cache_dir.iterdir():
         if entry.is_symlink() or not entry.is_dir():
             continue
-        if entry.name != dbt_profile_cache_dir_name:
-            candidates.append((entry, False))
-        elif (entry / DBT_TARGET_DIR_NAME).is_dir():
-            # A DAG whose id equals the profile directory name stores its partial parse cache here too:
+        if entry.name != dbt_profile_cache_dir_name or (entry / DBT_TARGET_DIR_NAME).is_dir():
+            # A DAG whose id equals the profile directory name stores its partial parse cache in it too:
             # treat the whole directory as that DAG's cache, so its activity is checked
-            candidates.append((entry, False))
+            if _contains_only_cosmos_files(entry, project_names):
+                candidates.append((entry, False))
         else:
-            candidates.extend((version_dir, True) for version_dir in entry.iterdir() if not version_dir.is_symlink())
+            candidates.extend(
+                (version_dir, True)
+                for version_dir in entry.iterdir()
+                if not version_dir.is_symlink()
+                and version_dir.is_dir()
+                and _contains_only_cosmos_files(version_dir, profile_names)
+            )
     return candidates
 
 
@@ -752,6 +774,10 @@ def delete_unused_dbt_cache_dirs(
     A directory is deleted when nothing inside it was modified within ``max_age_last_usage`` and, if it belongs to
     a DAG that was run (as per the Airflow metadata database), that DAG was not run within that timeframe either.
 
+    Only directories that hold nothing but files written by Cosmos (``target/`` and ``package-lock.yml``, or
+    ``profiles.yml`` for a profile version) are deleted, so unrelated data is safe if ``cache_dir`` is shared.
+    Nothing is deleted if there is no Airflow metadata database session.
+
     Only the disk of the node where this function runs is cleaned up.
 
     :param max_age_last_usage: Delete cache that has not been used within this timeframe
@@ -764,8 +790,12 @@ def delete_unused_dbt_cache_dirs(
         logger.info("Cosmos cache directory %s does not exist. Nothing to delete.", cache_dir)
         return 0
 
+    if session is None:
+        # Without the metadata database we cannot tell whether a DAG is running: delete nothing
+        return 0
+
     threshold = datetime.now(timezone.utc) - max_age_last_usage
-    last_runs = _get_last_run_per_cache_identifier(session) if session is not None else {}
+    last_runs = _get_last_run_per_cache_identifier(session)
 
     candidates = _list_disk_cache_candidates()
 

@@ -2313,13 +2313,15 @@ def _render_with_profile_overrides(
     exclude=None,
     task_args=None,
     tests_per_model=None,
+    test_indirect_selection=TestIndirectSelection.EAGER,
+    seed_rendering_behavior=SeedRenderingBehavior.ALWAYS,
 ):
     with DAG("test-profile-overrides", start_date=datetime(2022, 1, 1)) as dag:
         build_airflow_graph(
             nodes=nodes,
             dag=dag,
             execution_mode=execution_mode,
-            test_indirect_selection=TestIndirectSelection.EAGER,
+            test_indirect_selection=test_indirect_selection,
             task_args=task_args or _profile_task_args(),
             tests_per_model=tests_per_model,
             render_config=RenderConfig(
@@ -2328,6 +2330,7 @@ def _render_with_profile_overrides(
                 selector=selector,
                 source_rendering_behavior=source_rendering_behavior,
                 exclude=exclude or [],
+                seed_rendering_behavior=seed_rendering_behavior,
             ),
             dbt_project_name="astro_shop",
         )
@@ -2561,6 +2564,165 @@ def test_watcher_follows_downstream_through_a_node_that_is_not_rendered():
     assert isinstance(dag.task_dict["child_model_run"], DbtRunLocalOperator)
     assert "child_model" in (_producer(dag).exclude or "").split()
     assert "+" not in (_producer(dag).exclude or "")
+
+
+@pytest.mark.parametrize("seed_rendering_behavior", [SeedRenderingBehavior.NONE, SeedRenderingBehavior.RENDER_ONLY])
+def test_watcher_ignores_override_on_a_seed_no_task_runs(seed_rendering_behavior):
+    """A seed that no task runs must stay in the producer, or nothing builds it."""
+    seed = DbtNode(
+        unique_id=f"{DbtResourceType.SEED.value}.{SAMPLE_PROJ_PATH.stem}.restricted_seed",
+        resource_type=DbtResourceType.SEED,
+        depends_on=[],
+        path_base=SAMPLE_PROJ_PATH,
+        original_file_path=Path("seeds/restricted_seed.csv"),
+        config={"meta": {"cosmos": {"profile_config": {"target_name": "restricted"}}}},
+    )
+    child = DbtNode(
+        unique_id=f"{DbtResourceType.MODEL.value}.{SAMPLE_PROJ_PATH.stem}.child_model",
+        resource_type=DbtResourceType.MODEL,
+        depends_on=[seed.unique_id],
+        path_base=SAMPLE_PROJ_PATH,
+        original_file_path=Path("models/child_model.sql"),
+        config={"materialized": "table"},
+    )
+    dag = _render_with_profile_overrides(
+        {seed.unique_id: seed, child.unique_id: child},
+        ExecutionMode.WATCHER,
+        TestBehavior.NONE,
+        seed_rendering_behavior=seed_rendering_behavior,
+    )
+
+    assert _producer(dag).exclude is None
+    assert isinstance(dag.task_dict["child_model_run"], DbtRunWatcherOperator)
+
+
+@pytest.mark.parametrize(
+    "test_indirect_selection,has_own_task",
+    [
+        (TestIndirectSelection.EAGER, False),
+        (TestIndirectSelection.CAUTIOUS, True),
+        (TestIndirectSelection.BUILDABLE, True),
+    ],
+)
+def test_watcher_multi_parent_test_runs_under_non_eager_selection(
+    nodes_with_profile_overrides, test_indirect_selection, has_own_task
+):
+    """Only eager selection puts the multi-parent test in the overridden parent's ``dbt test``."""
+    nodes = dict(nodes_with_profile_overrides)
+    restricted_id = f"{DbtResourceType.MODEL.value}.{SAMPLE_PROJ_PATH.stem}.restricted_model"
+    nodes[restricted_id] = replace(nodes[restricted_id], has_test=True, has_non_detached_test=True)
+
+    dag = _render_with_profile_overrides(
+        nodes,
+        ExecutionMode.WATCHER,
+        TestBehavior.AFTER_EACH,
+        should_detach_multiple_parents_tests=False,
+        test_indirect_selection=test_indirect_selection,
+    )
+
+    assert isinstance(dag.task_dict["restricted_model.test"], DbtTestLocalOperator)
+    assert ("restricted_multi_parent_test_test" in dag.task_dict) is has_own_task
+    if has_own_task:
+        assert isinstance(dag.task_dict["restricted_multi_parent_test_test"], DbtTestLocalOperator)
+
+
+def _freshness_context(cmd_flags, status, try_number=1):
+    def xcom_pull(task_ids, key):
+        if key == "producer_cmd_flags":
+            return cmd_flags
+        return status
+
+    ti = MagicMock(try_number=try_number, dag_id="test-profile-overrides")
+    ti.xcom_pull.side_effect = xcom_pull
+    return {"ti": ti, "run_id": "manual__1"}
+
+
+def test_watcher_tasks_outside_the_producer_honour_the_freshness_callback(nodes_with_profile_overrides):
+    from airflow.exceptions import AirflowException
+
+    from cosmos.airflow.compatibility import AirflowSkipException
+
+    dag = _render_with_profile_overrides(
+        nodes_with_profile_overrides,
+        ExecutionMode.WATCHER,
+        TestBehavior.NONE,
+        source_rendering_behavior=SourceRenderingBehavior.ALL,
+    )
+    restricted = dag.task_dict["restricted_model_run"]
+    gate = restricted._pre_execute_hook
+    assert gate is not None
+    # Consumer sensors read the pre-set status themselves.
+    assert dag.task_dict["default_model_run"]._pre_execute_hook is None
+
+    with pytest.raises(AirflowSkipException):
+        gate(_freshness_context(["--exclude", "restricted_model"], {"status": "skipped"}))
+    with pytest.raises(AirflowException):
+        gate(_freshness_context([], {"status": "failed"}))
+    gate(_freshness_context([], None))
+    # A retry or manual clear runs dbt, like a consumer's fallback.
+    gate(_freshness_context([], {"status": "skipped"}, try_number=2))
+
+
+def test_watcher_freshness_gate_waits_for_the_producer():
+    from cosmos.airflow.compatibility import AirflowSkipException
+    from cosmos.operators._watcher.base import ProducerFreshnessGate
+
+    flags = iter([None, None, []])
+    context = _freshness_context(None, {"status": "skipped"})
+    context["ti"].xcom_pull.side_effect = lambda task_ids, key: (
+        next(flags) if key == "producer_cmd_flags" else {"status": "skipped"}
+    )
+    previous_hook = MagicMock()
+    gate = ProducerFreshnessGate("dbt_producer_watcher", "model.p.a", poke_interval=0, previous_hook=previous_hook)
+
+    with patch("cosmos.operators._watcher.base.build_producer_state_fetcher", return_value=lambda: "running"):
+        with pytest.raises(AirflowSkipException):
+            gate(context)
+    previous_hook.assert_called_once_with(context)
+
+    # The producer finished without applying the callback: run dbt.
+    context["ti"].xcom_pull.side_effect = lambda task_ids, key: None
+    with patch("cosmos.operators._watcher.base.build_producer_state_fetcher", return_value=lambda: "failed"):
+        gate(context)
+
+
+def test_watcher_without_freshness_does_not_gate_tasks_outside_the_producer(nodes_with_profile_overrides):
+    dag = _render_with_profile_overrides(nodes_with_profile_overrides, ExecutionMode.WATCHER, TestBehavior.NONE)
+
+    assert dag.task_dict["restricted_model_run"]._pre_execute_hook is None
+
+
+def test_watcher_custom_load_mode_keeps_tests_grouped_without_overrides():
+    """``LoadMode.CUSTOM`` keys ``tests_per_model`` by short names. With no override nothing should change."""
+    model = DbtNode(
+        unique_id=f"{DbtResourceType.MODEL.value}.{SAMPLE_PROJ_PATH.stem}.a",
+        resource_type=DbtResourceType.MODEL,
+        depends_on=[],
+        path_base=SAMPLE_PROJ_PATH,
+        original_file_path=Path("models/a.sql"),
+        config={"materialized": "table"},
+        has_test=True,
+        has_non_detached_test=True,
+    )
+    test = DbtNode(
+        unique_id=f"{DbtResourceType.TEST.value}.{SAMPLE_PROJ_PATH.stem}.a_test",
+        resource_type=DbtResourceType.TEST,
+        depends_on=[model.unique_id],
+        path_base=SAMPLE_PROJ_PATH,
+        original_file_path=Path("models/schema.yml"),
+        config={},
+    )
+    dag = _render_with_profile_overrides(
+        {model.unique_id: model, test.unique_id: test},
+        ExecutionMode.WATCHER,
+        TestBehavior.AFTER_EACH,
+        tests_per_model={"a": ["a_test"]},
+    )
+
+    assert isinstance(dag.task_dict["a.run"], DbtRunWatcherOperator)
+    assert isinstance(dag.task_dict["a.test"], DbtTestWatcherOperator)
+    assert "a_run" not in dag.task_dict
+    assert _producer(dag).tests_per_model == {"a": ["a_test"]}
 
 
 def test_watcher_selector_with_profile_overrides_warns(caplog, nodes_with_profile_overrides):

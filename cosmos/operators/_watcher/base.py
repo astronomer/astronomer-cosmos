@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -1075,3 +1076,61 @@ def create_producer_done_task(dag: DAG, task_group: TaskGroup, task_id: str) -> 
             "so it does not propagate to tasks downstream of this DbtTaskGroup."
         ),
     )
+
+
+class ProducerFreshnessGate:
+    """``pre_execute`` hook for a task the watcher producer does not build.
+
+    The producer applies ``freshness_callback`` by pre-setting each returned node's status XCom and
+    excluding it from ``dbt build``. Consumer sensors read that status; a task outside the producer
+    (a node with a profile override, or downstream of one) runs dbt itself and would ignore it.
+    This hook waits until the producer has applied the callback, then skips or fails the task the
+    same way the sensor would. Retries and manual clears run dbt, like a consumer's fallback.
+    """
+
+    def __init__(
+        self,
+        producer_task_id: str,
+        unique_id: str,
+        poke_interval: float = 5.0,
+        previous_hook: Any = None,
+    ) -> None:
+        self.producer_task_id = producer_task_id
+        self.unique_id = unique_id
+        self.poke_interval = poke_interval
+        self.previous_hook = previous_hook
+
+    def __call__(self, context: Context) -> None:
+        if self.previous_hook is not None:
+            self.previous_hook(context)
+        ti = context["ti"]
+        if getattr(ti, "try_number", 1) > 1:
+            return
+        self._wait_for_freshness(context)
+        status = get_xcom_val(ti, self.producer_task_id, get_status_xcom_key(self.unique_id))
+        state = status.get("status") if isinstance(status, dict) else None
+        if is_dbt_node_status_skipped(state):
+            raise AirflowSkipException(f"Skipping '{self.unique_id}': the freshness_callback marked it {state}.")
+        if is_dbt_node_status_failed(state):
+            raise AirflowException(f"'{self.unique_id}' failed: the freshness_callback marked it {state}.")
+
+    def _wait_for_freshness(self, context: Context) -> None:
+        """Block until the producer pushed its command flags, which happens after the callback ran."""
+        ti = context["ti"]
+        fetch_state = build_producer_state_fetcher(
+            airflow_version=AIRFLOW_VERSION,
+            dag_id=ti.dag_id,
+            run_id=context["run_id"],
+            producer_task_id=self.producer_task_id,
+            logger=logger,
+        )
+        while get_xcom_val(ti, self.producer_task_id, _PRODUCER_CMD_FLAGS_XCOM_KEY) is None:
+            # An unknown state counts as not running, as in the sensors, so this never waits forever.
+            if fetch_state is None or not is_producer_task_still_running(fetch_state()):
+                return
+            logger.info(
+                "Waiting for producer task '%s' to apply the freshness_callback before running '%s'.",
+                self.producer_task_id,
+                self.unique_id,
+            )
+            time.sleep(self.poke_interval)

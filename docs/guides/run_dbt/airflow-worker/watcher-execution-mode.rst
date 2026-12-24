@@ -651,6 +651,10 @@ A test that depends on an excluded node and on a node the producer still builds 
 
 There is still one producer. ``producer_task_id``, the XCom keys and the producer-done gate stay the same. Airflow edges from the dbt graph order the concrete tasks against the consumer sensors that are still watching the producer.
 
+When the producer checks source freshness, the concrete tasks honour the ``freshness_callback`` result too. Before running dbt, each one waits for the producer to apply the callback, then is skipped or failed the same way a consumer sensor would be. A retry or a manual clear runs dbt.
+
+An override on a seed is ignored when ``seed_rendering_behavior`` is ``NONE`` or ``RENDER_ONLY``: no task would run that seed, so the producer keeps building it.
+
 ``RenderConfig.selector`` cannot exclude these nodes, because dbt ignores ``--exclude`` when ``--selector`` is set. Cosmos logs a warning and leaves the nodes on the producer, so a DAG that already uses both still imports.
 
 ``TestBehavior.AFTER_ALL`` is unchanged: the single test task uses the task group's profile, as it does in other execution modes. Ephemeral models are not run by the producer, so an override on an ephemeral model does not pull its downstream nodes out of the producer.

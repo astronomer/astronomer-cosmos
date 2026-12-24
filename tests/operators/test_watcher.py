@@ -3438,11 +3438,16 @@ def test_process_dbt_log_event_surfaces_dbt_runner_error_from_real_event(tmp_pat
 @pytest.mark.integration
 def test_dbt_dag_with_watcher_freshness_callback_excludes_model():
     """
-    altered_jaffle_shop sets ``meta.cosmos.profile_config`` on every seed. Under WATCHER that
-    excludes each seed and everything downstream of it from the producer, so models run as
-    concrete operators with the group's profile (the seeds' override only sets threads).
-    The producer still runs ``dbt source freshness``. The source sensor for raw_orders must
-    complete, and the models the producer no longer builds must still succeed on their own.
+    When freshness_callback returns a model with "skipped" state, the producer task:
+    - pre-sets a "skipped" XCom for that model
+    - adds it to dbt build's --exclude list so dbt never runs it
+
+    The consumer sensor for the excluded model reads the pre-set XCom and raises
+    AirflowSkipException. All other models run normally.
+
+    altered_jaffle_shop sets ``meta.cosmos.profile_config`` on every seed, so under WATCHER
+    ``orders`` runs outside the producer as a concrete operator. That task reads the same pre-set
+    XCom before running dbt and is skipped too.
 
     Pre-loads seeds via a local DbtDag first so that dbt source freshness can query
     raw_orders (which has a freshness block in altered_jaffle_shop).
@@ -3487,10 +3492,11 @@ def test_dbt_dag_with_watcher_freshness_callback_excludes_model():
     assert outcome.state == DagRunState.SUCCESS
 
     tis = {ti.task_id: ti for ti in outcome.get_task_instances()}
-    # Seed profile overrides pull orders out of the producer, so it runs dbt itself and succeeds.
-    # The freshness callback still runs on the producer, but it cannot skip a task the producer does not build.
+    # Seed profile overrides pull orders out of the producer. Its concrete task still honours the callback.
     assert isinstance(watcher_dag.task_dict["orders_run"], DbtRunLocalOperator)
-    assert tis["orders_run"].state == "success"
+    # orders was returned by the callback → excluded from dbt build → its task reads the "skipped" XCom
+    assert tis["orders_run"].state == "skipped"
+    # other models are unaffected and succeed
     assert tis["customers_run"].state == "success"
     # source sensor for raw_orders (has freshness block) must also complete successfully
     # task ID derives from unique_id split: "postgres_db.raw_orders" → "postgres_db_raw_orders"

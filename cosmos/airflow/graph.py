@@ -46,7 +46,7 @@ from cosmos.constants import (
 )
 from cosmos.core.airflow import get_airflow_task as create_airflow_task
 from cosmos.core.graph.entities import Task as TaskMetadata
-from cosmos.dbt.graph import DbtNode
+from cosmos.dbt.graph import DbtNode, _has_profile_override
 from cosmos.exceptions import CosmosValueError
 from cosmos.log import get_logger
 
@@ -883,11 +883,12 @@ def _is_run_by_watcher_producer(node: DbtNode, execution_mode: ExecutionMode, re
     return True
 
 
-def _has_profile_override(node: DbtNode) -> bool:
-    # Read the raw meta: validation belongs to task creation, and a warning must not stop the DAG from rendering.
-    meta = node.config.get("meta")
-    cosmos_meta = meta.get("cosmos") if isinstance(meta, dict) else None
-    return isinstance(cosmos_meta, dict) and bool(cosmos_meta.get("profile_config"))
+def _is_run_by_its_own_task(node: DbtNode, render_config: RenderConfig) -> bool:
+    # With no task to run it, a seed excluded from the producer would not be built at all.
+    return node.resource_type != DbtResourceType.SEED or render_config.seed_rendering_behavior not in (
+        SeedRenderingBehavior.NONE,
+        SeedRenderingBehavior.RENDER_ONLY,
+    )
 
 
 def _is_own_profile_override_applied(node: DbtNode, render_config: RenderConfig) -> bool:
@@ -1020,6 +1021,7 @@ def _prepare_watcher_profile_overrides(
         node_id
         for node_id, node in nodes.items()
         if _is_run_by_watcher_producer(node, execution_mode, render_config)
+        and _is_run_by_its_own_task(node, render_config)
         and _is_own_profile_override_applied(node, render_config)
         and _has_profile_override(node)
     ]
@@ -1092,8 +1094,10 @@ def _tests_run_by_producer(
     ``tests_per_model`` makes the other parent's ``DbtTestWatcherOperator`` wait for a status
     the producer never pushes.
     """
-    if tests_per_model is None:
-        return None, None
+    if tests_per_model is None or not nodes_outside_producer:
+        # Without nodes outside the producer nothing changes. ``LoadMode.CUSTOM`` keys
+        # ``tests_per_model`` by short names, so comparing it with unique_ids would ungroup every test.
+        return tests_per_model, None
     excluded_tests = {
         node_id
         for node_id, node in nodes.items()
@@ -1199,6 +1203,33 @@ def _add_watcher_producer_task(
     return producer_airflow_task
 
 
+def _add_freshness_gates(
+    producer_airflow_task: BaseOperator, tasks_map: dict[str, Any], nodes_outside_producer: set[str]
+) -> None:
+    """Make tasks the producer does not build honour the ``freshness_callback`` result it pre-sets."""
+    if not getattr(producer_airflow_task, "_check_source_freshness", False):
+        return
+    from cosmos.operators._watcher.base import ProducerFreshnessGate
+
+    for node_id in nodes_outside_producer:
+        task_or_taskgroup = tasks_map.get(node_id)
+        if task_or_taskgroup is None:
+            continue
+        node_tasks = (
+            list(task_or_taskgroup.children.values())
+            if isinstance(task_or_taskgroup, TaskGroup)
+            else [task_or_taskgroup]
+        )
+        for task in node_tasks:
+            # ``_pre_execute_hook`` is where Airflow 2 and 3 keep the ``pre_execute`` argument.
+            # Chain any hook the user set through operator_args.
+            task._pre_execute_hook = ProducerFreshnessGate(  # type: ignore[union-attr]
+                producer_task_id=producer_airflow_task.task_id,
+                unique_id=node_id,
+                previous_hook=getattr(task, "_pre_execute_hook", None),
+            )
+
+
 def _add_watcher_dependencies(
     dag: DAG,
     producer_airflow_task: BaseOperator,
@@ -1218,6 +1249,7 @@ def _add_watcher_dependencies(
     producer_watcher_done_task = tasks_map.get(PRODUCER_WATCHER_DONE_TASK_ID)
     needs_wait_for_downstream = producer_watcher_done_task is not None and producer_airflow_task.depends_on_past
     nodes_outside_producer = nodes_outside_producer or set()
+    _add_freshness_gates(producer_airflow_task, tasks_map, nodes_outside_producer)
     if needs_wait_for_downstream:
         producer_airflow_task.wait_for_downstream = True
 
@@ -1545,9 +1577,10 @@ def _add_concrete_profile_override_tests(
             continue
         if node_id in tasks_map or not any(parent_id in nodes_outside_producer for parent_id in node.depends_on):
             continue
-        # An outside parent with its own test task already runs ``dbt test --select <parent>``, which
-        # includes this test. A second task would duplicate it.
-        if any(
+        # Under eager selection, an outside parent with its own test task already runs
+        # ``dbt test --select <parent>``, which includes this test. A second task would duplicate it.
+        # Cautious and buildable selection leave the test out of that command, so it needs its own task.
+        if test_indirect_selection == TestIndirectSelection.EAGER and any(
             parent_id in nodes_outside_producer and nodes[parent_id].has_non_detached_test
             for parent_id in node.depends_on
             if parent_id in nodes

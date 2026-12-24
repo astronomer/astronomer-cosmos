@@ -289,6 +289,22 @@ def test_validate_arguments_schema_in_task_args():
     assert profile_config.profile_mapping.profile_args["schema"] == "abcd"
 
 
+@pytest.mark.parametrize("load_method", [LoadMode.DBT_LS, LoadMode.AUTOMATIC])
+@pytest.mark.parametrize("argument", ["select", "exclude"])
+@pytest.mark.parametrize("statement", ["stg_orders +customers", "tag:a+b", "stg_orders+ "])
+@patch("cosmos.dbt.graph.DbtGraph.load_via_dbt_ls")
+def test_dbt_dag_leaves_selection_to_dbt_ls(mock_load_via_dbt_ls, statement, argument, load_method):
+    """Selectors that dbt supports but Cosmos cannot parse are fine when dbt applies the selection."""
+    DbtDag(
+        dag_id="selection_applied_by_dbt",
+        project_config=ProjectConfig(dbt_project_path=SAMPLE_DBT_PROJECT),
+        profile_config=sample_profile_config,
+        render_config=RenderConfig(load_method=load_method, **{argument: [statement]}),
+        start_date=datetime(2024, 1, 1),
+    )
+    mock_load_via_dbt_ls.assert_called_once()
+
+
 AI_CONFIG = AIConfig(llm_conn_id="my_llm_conn", diagnose_on_failure=True)
 
 

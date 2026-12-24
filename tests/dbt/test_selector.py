@@ -1158,6 +1158,59 @@ def test_select_nodes_by_source_name():
     assert selected == expected
 
 
+_MISPLACED_PLUS = (
+    "write a graph operator at most once directly before and once directly after an item, and put space-separated "
+    "selectors in separate list entries."
+)
+
+
+@pytest.mark.parametrize(
+    "statement, message",
+    [
+        (
+            "exposure:+my_exposure",
+            f"Cosmos does not support the selector 'exposure:+my_exposure': {_MISPLACED_PLUS} "
+            "Did you mean '+exposure:my_exposure'?",
+        ),
+        (
+            "tag:2+nightly+",
+            f"Cosmos does not support the selector 'tag:2+nightly+': {_MISPLACED_PLUS} Did you mean '2+tag:nightly+'?",
+        ),
+        ("a+b", f"Cosmos does not support the selector 'a+b': {_MISPLACED_PLUS}"),
+        ("tag:a+b", f"Cosmos does not support the selector 'tag:a+b': {_MISPLACED_PLUS}"),
+        (
+            "tag:nightly,exposure:+x",
+            f"Cosmos does not support the selector 'exposure:+x': {_MISPLACED_PLUS} Did you mean '+exposure:x'?",
+        ),
+        # No suggestion: moving the operator would not give a selector that works.
+        ("exposure:+a+b", f"Cosmos does not support the selector 'exposure:+a+b': {_MISPLACED_PLUS}"),
+        ("resource_type:+model", f"Cosmos does not support the selector 'resource_type:+model': {_MISPLACED_PLUS}"),
+        ("@tag:+x", f"Cosmos does not support the selector '@tag:+x': {_MISPLACED_PLUS}"),
+        ("tag:x, exposure:+e", f"Cosmos does not support the selector ' exposure:+e': {_MISPLACED_PLUS}"),
+        ("++a", f"Cosmos does not support the selector '++a': {_MISPLACED_PLUS}"),
+        ("+a +b", f"Cosmos does not support the selector '+a +b': {_MISPLACED_PLUS}"),
+    ],
+)
+@pytest.mark.parametrize("argument", ["select", "exclude"])
+def test_select_nodes_rejects_unparseable_item(statement, message, argument):
+    """An item with a ``+`` in the middle used to be dropped, so its condition was silently ignored."""
+    with pytest.raises(CosmosValueError) as err:
+        select_nodes(project_dir=SAMPLE_PROJ_PATH, nodes=sample_nodes, **{argument: [statement]})
+    assert str(err.value) == message
+
+
+@pytest.mark.parametrize("argument", ["select", "exclude"])
+@pytest.mark.parametrize(
+    "statement, equivalent",
+    [("parent+ ", "parent+"), ("tag:has_child ", "tag:has_child"), ("tag:has_child,", "tag:has_child")],
+)
+def test_select_nodes_ignores_trailing_whitespace_and_empty_items(statement, equivalent, argument):
+    expected = select_nodes(project_dir=SAMPLE_PROJ_PATH, nodes=sample_nodes, **{argument: [equivalent]})
+
+    assert 0 < len(expected) < len(sample_nodes)
+    assert select_nodes(project_dir=SAMPLE_PROJ_PATH, nodes=sample_nodes, **{argument: [statement]}) == expected
+
+
 def test_select_nodes_by_exposure_name():
     """
     Test selecting a single exposure node by exact name 'exposure:exposure_name'.

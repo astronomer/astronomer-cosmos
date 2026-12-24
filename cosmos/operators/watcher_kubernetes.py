@@ -36,6 +36,7 @@ class DbtProducerWatcherKubernetesOperator(DbtBuildKubernetesOperator):
 
     # Set by _write_logs during trigger_reentry; see replay_pod_logs_through_callbacks.
     _log_replay_failure: Exception | None = None
+    _log_replay_ran: bool = False
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         task_id = _k8s_common.init_watcher_producer(self, kwargs)
@@ -53,6 +54,7 @@ class DbtProducerWatcherKubernetesOperator(DbtBuildKubernetesOperator):
         callback relies on, so restore them here before the provider replays the pod log.
         """
         self._log_replay_failure = None
+        self._log_replay_ran = False
         _k8s_common.prepare_producer_for_reentry(self, context)
         result = super().trigger_reentry(context, event)
         # _write_logs stashes a log-read failure instead of raising it, so the provider can finish
@@ -60,13 +62,25 @@ class DbtProducerWatcherKubernetesOperator(DbtBuildKubernetesOperator):
         # running on_pod_completion / on_pod_teardown, and that error must win. Only when the provider
         # returns normally (the pod succeeded, including an error event whose container succeeded)
         # does the stashed failure fail the task, before the XCom backup is deleted.
+        event_status = event.get("status") if isinstance(event, dict) else None
+        event_message = event.get("message") if isinstance(event, dict) else None
+        detail = f" Pod event status: {event_status!r}."
+        if event_message:
+            detail += f" Pod event message: {event_message}"
         if self._log_replay_failure is not None:
-            event_status = event.get("status") if isinstance(event, dict) else None
-            event_message = event.get("message") if isinstance(event, dict) else None
-            detail = f" Pod event status: {event_status!r}."
-            if event_message:
-                detail += f" Pod event message: {event_message}"
             raise AirflowException(f"{self._log_replay_failure}{detail}") from self._log_replay_failure.__cause__
+        if getattr(self, "get_logs", True) and not self._log_replay_ran:
+            # From cncf-kubernetes 10.17.1, a pod that is already gone at re-entry (get_pod
+            # returns 404) makes the provider return before calling _write_logs. The pod
+            # succeeded but no per-model status was published, so finishing green would leave
+            # the watcher state incomplete, the same outcome the stashed failure above prevents.
+            # With get_logs off the provider skips _write_logs on purpose, so that stays green.
+            # On a failed/error/timeout event the provider raises the real pod error before
+            # reaching here, so that error still wins.
+            raise AirflowException(
+                "The producer pod's log was never replayed, so no per-model watcher status was "
+                "published. The pod may have been deleted before the producer resumed." + detail
+            )
         _k8s_common.finalize_producer_reentry(context)
         return result
 
@@ -76,7 +90,7 @@ class DbtProducerWatcherKubernetesOperator(DbtBuildKubernetesOperator):
         See ``_k8s_common.replay_pod_logs_through_callbacks``. A log-read failure is stashed on
         ``self._log_replay_failure`` and raised by ``trigger_reentry`` only if the pod succeeded.
         """
-        _k8s_common.replay_pod_logs_through_callbacks(self, pod, follow=follow, raise_on_failure=False)
+        _k8s_common.replay_pod_logs_through_callbacks(self, pod, follow=follow)
 
     def execute(self, context: Context, **kwargs: Any) -> Any:
         # Bind before passing, because bare super() doesn't work inside lambdas or when called outside this method.

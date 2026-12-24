@@ -6,7 +6,7 @@ Changelog
 
 Behaviour Changes
 
-* In deferrable ``ExecutionMode.WATCHER_KUBERNETES``, the producer now fails when the pod succeeded but its log cannot be read after retries, instead of finishing green with incomplete per-model watcher state. Transient log-read errors (HTTP 429, 5xx and connection errors) are retried; permanent errors such as 403 or 404 are not. When the pod itself failed, the original pod error still surfaces and the pod callbacks still run. See #3271.
+* In deferrable ``ExecutionMode.WATCHER_KUBERNETES``, the producer now fails when the pod succeeded but its log cannot be read after retries, instead of finishing green with incomplete per-model watcher state. Transient log-read errors (HTTP 429, 5xx and connection errors) are retried; permanent errors such as 403 or 404 are not. The same applies when the pod was already deleted before the producer resumed, so its log was never replayed (with ``get_logs`` enabled). When the pod itself failed, the original pod error still surfaces and the pod callbacks still run. Note that when the producer fails this way, consumers can fail or run their model again even though the producer's dbt run succeeded, which matters for incremental models. See #3271.
 
 Breaking Changes
 

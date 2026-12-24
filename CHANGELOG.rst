@@ -16,7 +16,7 @@ Features
 
 Bug Fixes
 
-* ``config.meta.<path>:<value>`` no longer matches a node whose meta value is a scalar before the end of the path, so ``config.meta.owner.team:a`` no longer selects a node with ``meta: {owner: a}``. dbt selects nothing in that case, by @AHKSammich in #3293
+* Under ``LoadMode.DBT_MANIFEST``, ``config.meta.<path>:<value>`` no longer matches a node whose meta value is a scalar before the end of the path, so ``config.meta.owner.team:a`` no longer matches a node with ``meta: {owner: a}``. As a result, ``select`` can drop such a node and ``exclude`` no longer removes it. dbt does not match it either, by @AHKSammich in #3293
 
 1.16.1 (2026-12-17)
 -------------------

@@ -11,6 +11,7 @@ import zlib
 from datetime import datetime
 from pathlib import Path
 from subprocess import PIPE, Popen, run
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -33,6 +34,7 @@ from cosmos.dbt.graph import (
     DbtGraph,
     DbtNode,
     LoadMode,
+    _build_dbt_node_from_manifest_resource,
     _normalize_path,
     _relative_dirs,
     parse_dbt_ls_output,
@@ -333,6 +335,7 @@ def test_dbt_profile_config_to_override():
                 "config": {},
                 "has_test": False,
                 "has_non_detached_test": False,
+                "has_empty_sql": False,
                 "resource_name": "customers",
                 "name": "customers",
                 "checksum": None,
@@ -350,6 +353,7 @@ def test_dbt_profile_config_to_override():
                 "config": {},
                 "has_test": False,
                 "has_non_detached_test": False,
+                "has_empty_sql": False,
                 "resource_name": "customers.v1",
                 "name": "customers_v1",
                 "checksum": None,
@@ -2644,6 +2648,123 @@ def test_parse_dbt_ls_output():
     nodes = parse_dbt_ls_output(Path("fake-project"), fake_ls_stdout)
 
     assert expected_nodes == nodes
+
+
+def _manifest_node(resource_type: str, raw_code: str | None = None, **extra: Any) -> DbtNode | None:
+    node_dict: dict[str, Any] = {
+        "resource_type": resource_type,
+        "original_file_path": f"{resource_type}s/node.sql",
+        "config": {"materialized": resource_type},
+        "package_name": "pkg",
+    }
+    if raw_code is not None:
+        node_dict["raw_code"] = raw_code
+    node_dict.update(extra)
+    return _build_dbt_node_from_manifest_resource(
+        f"{resource_type}.pkg.node",
+        node_dict,
+        Path("/tmp/project-not-on-disk"),
+        "dbt_packages",
+        "pkg",
+    )
+
+
+def test_manifest_empty_sql_model_is_flagged_without_project_files():
+    """Manifest ``raw_code`` is enough to see that dbt build will skip the model (#3251)."""
+    node = _manifest_node("model", " \n\t")
+    assert node is not None
+    assert node.has_empty_sql is True
+    assert node.context_dict["has_empty_sql"] is True
+
+
+def test_manifest_raw_sql_alias_counts_as_the_sql_body():
+    """Manifests from dbt < 1.3 store the body in ``raw_sql``."""
+    node = _manifest_node("model", raw_sql="   ")
+    assert node is not None
+    assert node.has_empty_sql is True
+
+
+def test_manifest_non_empty_model_is_not_flagged():
+    node = _manifest_node("model", "select 1")
+    assert node is not None
+    assert node.has_empty_sql is False
+
+
+def test_manifest_seed_with_empty_raw_code_is_not_an_empty_sql_node():
+    """Seeds have an empty ``raw_code`` and dbt build still runs them."""
+    node = _manifest_node("seed", "")
+    assert node is not None
+    assert node.has_empty_sql is False
+
+
+def test_manifest_empty_snapshot_is_flagged():
+    node = _manifest_node("snapshot", "")
+    assert node is not None
+    assert node.has_empty_sql is True
+
+
+def test_dbt_ls_empty_sql_falls_back_to_the_source_file(tmp_path: Path):
+    model = tmp_path / "models" / "empty.sql"
+    model.parent.mkdir()
+    model.write_text("  \n")
+    stdout = json.dumps(
+        {
+            "resource_type": "model",
+            "name": "empty",
+            "original_file_path": "models/empty.sql",
+            "unique_id": "model.pkg.empty",
+            "config": {"materialized": "view"},
+        }
+    )
+
+    nodes = parse_dbt_ls_output(tmp_path, stdout)
+
+    assert nodes["model.pkg.empty"].has_empty_sql is True
+
+
+def test_dbt_ls_empty_sql_found_when_package_name_differs_from_directory(tmp_path: Path):
+    """``dbt ls`` path_base is ``parent / package_name``, which is not the project folder here."""
+    model = tmp_path / "models" / "empty.sql"
+    model.parent.mkdir()
+    model.write_text("")
+    stdout = json.dumps(
+        {
+            "resource_type": "model",
+            "package_name": "micro_dbt_project",
+            "original_file_path": "models/empty.sql",
+            "unique_id": "model.micro_dbt_project.empty",
+            "config": {"materialized": "view"},
+        }
+    )
+
+    nodes = parse_dbt_ls_output(tmp_path, stdout)
+
+    assert nodes["model.micro_dbt_project.empty"].has_empty_sql is True
+
+
+def test_dbt_ls_non_empty_and_missing_files_are_not_flagged(tmp_path: Path):
+    model = tmp_path / "models" / "customers.sql"
+    model.parent.mkdir()
+    model.write_text("select 1")
+    large = tmp_path / "models" / "large.sql"
+    large.write_text("x" * 5000)
+    lines = [
+        {
+            "resource_type": "model",
+            "name": name,
+            "original_file_path": f"models/{name}.sql",
+            "unique_id": f"model.pkg.{name}",
+            "config": {},
+        }
+        for name in ("customers", "large", "missing")
+    ]
+    stdout = "\n".join(json.dumps(line) for line in lines)
+
+    nodes = parse_dbt_ls_output(tmp_path, stdout)
+
+    assert nodes["model.pkg.customers"].has_empty_sql is False
+    assert nodes["model.pkg.large"].has_empty_sql is False
+    assert nodes["model.pkg.missing"].has_empty_sql is False
 
 
 def test_parse_dbt_ls_output_with_json_without_tags_or_config():

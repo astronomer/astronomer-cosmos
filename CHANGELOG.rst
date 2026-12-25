@@ -11,7 +11,7 @@ Breaking Changes
 
 Behaviour Changes
 
-* With ``LoadMode.DBT_MANIFEST``, a YAML selector that refers to another one with ``method: selector`` now applies the ``exclude`` next to the reference, as dbt 1.12 does. It raises ``CosmosValueError`` when Cosmos cannot parse the other selector, for example because it uses ``method: state``, and when the reference has graph operators, such as ``children: true``. **A DAG that imported before can now fail or have fewer tasks.** Previously Cosmos ignored all of these, so a selector with only a reference to one that uses ``method: state`` selected every node.
+* With ``LoadMode.DBT_MANIFEST``, a YAML selector that refers to another one with ``method: selector`` now applies the ``exclude`` next to the reference, as dbt 1.12 does. It raises ``CosmosValueError`` when Cosmos cannot parse the other selector, for example because it uses ``method: state``, and when the reference has graph operators, such as ``children: true``. **A DAG that imported before can now fail or have fewer tasks.** Previously Cosmos ignored all of these, so a selector with only a reference to one that uses ``method: state`` selected every node. See #3308.
 
 Features
 

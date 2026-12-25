@@ -1195,7 +1195,7 @@ class YamlSelectors:
 
     @classmethod
     def _parse_exclusions(
-        cls, definition: dict[str, Any], cache: dict[str, tuple[list[str], list[str]]] | None = None
+        cls, definition: dict[str, Any], cache: dict[str, tuple[list[str], list[str], list[str]]] | None = None
     ) -> tuple[list[str], list[str]]:
         """
         Parse exclusion definitions from a selector definition.
@@ -1204,7 +1204,7 @@ class YamlSelectors:
         parsing any nested definitions.
 
         :param definition: dict[str, Any] - Dictionary containing the selector definition with an 'exclude' key
-        :param cache: dict[str, tuple[list[str], list[str]]] - Cache of previously parsed selectors for reference resolution
+        :param cache: dict[str, tuple[list[str], list[str], list[str]]] - Cache of previously parsed selectors for reference resolution
         :return: tuple[list[str], list[str]] - Tuple of (exclusion selector strings, error messages)
         """
         cache = cache or {}
@@ -1225,7 +1225,7 @@ class YamlSelectors:
     def _parse_include_exclude_subdefs(
         cls,
         definitions: list[dict[str, Any]],
-        cache: dict[str, tuple[list[str], list[str]]],
+        cache: dict[str, tuple[list[str], list[str], list[str]]],
     ) -> tuple[list[str], list[str], list[str]]:
         """
         Parse a list of selector subdefinitions into include and exclude lists.
@@ -1234,7 +1234,7 @@ class YamlSelectors:
         Handles nested definitions and prevents multiple exclude clauses at the same level.
 
         :param definitions: list[dict[str, Any]] - List of selector definition dictionaries
-        :param cache: dict[str, tuple[list[str], list[str]]] - Cache of previously parsed selectors for reference resolution
+        :param cache: dict[str, tuple[list[str], list[str], list[str]]] - Cache of previously parsed selectors for reference resolution
         :return: tuple[list[str], list[str], list[str]] - Tuple of (include_list, exclude_list, error messages)
         """
         include: list[str] = []
@@ -1265,7 +1265,7 @@ class YamlSelectors:
     def _parse_union_definition(
         cls,
         definition: dict[str, Any],
-        cache: dict[str, tuple[list[str], list[str]]] | None = None,
+        cache: dict[str, tuple[list[str], list[str], list[str]]] | None = None,
     ) -> tuple[list[str], list[str], list[str]]:
         """
         Parse a union selector definition.
@@ -1274,7 +1274,7 @@ class YamlSelectors:
         subdefinitions will be included.
 
         :param definition: dict[str, Any] - Dictionary containing a 'union' key with a list of selector definitions
-        :param cache: dict[str, tuple[list[str], list[str]]] - Cache of previously parsed selectors for reference resolution
+        :param cache: dict[str, tuple[list[str], list[str], list[str]]] - Cache of previously parsed selectors for reference resolution
         :return: tuple[list[str], list[str], list[str]] - Tuple of (include_list, exclude_list, error messages)
 
         Example Input:
@@ -1303,7 +1303,7 @@ class YamlSelectors:
     def _parse_intersection_definition(
         cls,
         definition: dict[str, Any],
-        cache: dict[str, tuple[list[str], list[str]]],
+        cache: dict[str, tuple[list[str], list[str], list[str]]],
     ) -> tuple[list[str], list[str], list[str]]:
         """
         Parse an intersection selector definition.
@@ -1313,7 +1313,7 @@ class YamlSelectors:
         selectors with commas.
 
         :param definition: dict[str, Any] - Dictionary containing an 'intersection' key with a list of selector definitions
-        :param cache: dict[str, tuple[list[str], list[str]]] - Cache of previously parsed selectors for reference resolution
+        :param cache: dict[str, tuple[list[str], list[str], list[str]]] - Cache of previously parsed selectors for reference resolution
         :return: tuple[list[str], list[str], list[str]] - Tuple of (include_list, exclude_list, error messages)
 
         Example Input:
@@ -1343,7 +1343,7 @@ class YamlSelectors:
     def _parse_method_definition(
         cls,
         definition: dict[str, Any],
-        cache: dict[str, tuple[list[str], list[str]]],
+        cache: dict[str, tuple[list[str], list[str], list[str]]],
     ) -> tuple[list[str], list[str], list[str]]:
         """
         Parse a method-based selector definition.
@@ -1352,7 +1352,7 @@ class YamlSelectors:
         special handling for the 'selector' method which references other named selectors.
 
         :param definition: dict[str, Any] - Dictionary containing 'method' and 'value' keys, and optionally 'exclude'
-        :param cache: dict[str, tuple[list[str], list[str]]] - Cache of previously parsed selectors for reference resolution
+        :param cache: dict[str, tuple[list[str], list[str], list[str]]] - Cache of previously parsed selectors for reference resolution
         :return: tuple[list[str], list[str], list[str]] - Tuple of (include_list, exclude_list, error messages)
 
         Example Input (method-based):
@@ -1372,7 +1372,8 @@ class YamlSelectors:
             }
 
         Example Output:
-            Returns the cached tuple of (include_list, exclude_list, []) from the referenced selector
+            Returns the cached tuple of (include_list, exclude_list, error messages) from the referenced selector, plus
+            the items of 'exclude' if the definition has it
         """
         exclude: list[str] = []
         errors: list[str] = []
@@ -1382,7 +1383,16 @@ class YamlSelectors:
             if sel_def not in cache:
                 errors.append(f"Existing selector definition for {sel_def} not found.")
                 return ([], [], errors)
-            return (*cache[definition["value"]], [])
+            include, exclude, errors = cache[sel_def]
+            if "exclude" in definition:
+                definition_exclude, excl_errors = cls._parse_exclusions(definition, cache=cache)
+                exclude, errors = exclude + definition_exclude, errors + excl_errors
+            # dbt applies graph operators to the nodes the other selector selects, which a statement cannot express.
+            if any(definition.get(operator) for operator in ("parents", "children", "childrens_parents")):
+                errors = errors + [
+                    f"Graph operators are not supported in a reference to another selector ('{sel_def}')."
+                ]
+            return (include, exclude, errors)
         elif "method" in definition and "value" in definition:
             dct = definition
             if "exclude" in definition:
@@ -1404,7 +1414,7 @@ class YamlSelectors:
     def _parse_from_definition(
         cls,
         definition: dict[str, Any],
-        cache: dict[str, tuple[list[str], list[str]]],
+        cache: dict[str, tuple[list[str], list[str], list[str]]],
         rootlevel: bool = False,
     ) -> tuple[list[str], list[str], list[str]]:
         """
@@ -1415,7 +1425,7 @@ class YamlSelectors:
         specialized parsing method.
 
         :param definition: dict[str, Any] - The selector definition dictionary to parse
-        :param cache: dict[str, tuple[list[str], list[str]]] - Cache of previously parsed selectors for reference resolution
+        :param cache: dict[str, tuple[list[str], list[str], list[str]]] - Cache of previously parsed selectors for reference resolution
         :param rootlevel: bool - Whether this is a root-level selector (affects validation rules)
         :return: tuple[list[str], list[str], list[str]] - Tuple of (include_list, exclude_list, error messages)
 
@@ -1497,7 +1507,7 @@ class YamlSelectors:
             Note: An "errors" key will only be present if parsing errors occurred
         """
         result: dict[str, dict[str, Any]] = {}
-        cache: dict[str, tuple[list[str], list[str]]] = {}
+        cache: dict[str, tuple[list[str], list[str], list[str]]] = {}
 
         for name, definition in selectors.items():
             if not isinstance(definition, dict):
@@ -1532,7 +1542,7 @@ class YamlSelectors:
             if parse_errors:
                 result[selector_name]["errors"] = parse_errors
 
-            cache[selector_name] = (select, exclude)
+            cache[selector_name] = (select, exclude, parse_errors)
 
         return cls(selectors, result)
 

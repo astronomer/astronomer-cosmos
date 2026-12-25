@@ -4,6 +4,7 @@ import copy
 import hashlib
 import inspect
 import itertools
+import math
 import re
 from collections import defaultdict
 from dataclasses import dataclass
@@ -950,6 +951,16 @@ class YamlSelectors:
         https://docs.getdbt.com/reference/node-selection/yaml-selectors
     """
 
+    # Each combination of the nested unions of an intersection is a statement to evaluate on all the nodes.
+    MAX_INTERSECTION_COMBINATIONS = 1000
+
+    # ``exclude`` applies to every selected node, so it cannot hold the exclude of a single item of a union. The union
+    # adds this message to it instead, and an intersection that contains the union reports the message as an error.
+    UNION_ITEM_EXCLUDE_ERROR = (
+        "An 'exclude' on a single item of a 'union' is not supported inside an 'intersection'. "
+        "Exclude from the whole 'union' or 'intersection' instead."
+    )
+
     def __init__(self, raw_selectors: dict[str, dict[str, Any]], parsed_selectors: dict[str, dict[str, Any]]):
         self._raw = raw_selectors
         self._parsed = parsed_selectors
@@ -1298,6 +1309,8 @@ class YamlSelectors:
 
         inclusions, exclude, parse_errors = cls._parse_include_exclude_subdefs(union_def_parts, cache=cache)
         include = [selector for part_include, _ in inclusions for selector in part_include]
+        if any(part_exclude for _, part_exclude in inclusions):
+            exclude.append(cls.UNION_ITEM_EXCLUDE_ERROR)
         errors.extend(parse_errors)
 
         return (include, exclude, errors)
@@ -1342,13 +1355,29 @@ class YamlSelectors:
         errors.extend(parse_errors)
 
         # A part can hold alternatives, such as a nested union, so combine each alternative of a part with each one of
-        # the others. A part without selectors (``fqn:*``) matches every node and does not restrict the intersection.
+        # the others. A part that yields no selectors, such as a bare ``fqn:*``, is left out of the combinations.
         alternatives = [part_include for part_include, _ in inclusions if part_include]
+        # What a part excludes is not in the intersection either.
+        exclude = exclude + [selector for _, part_exclude in inclusions for selector in part_exclude]
+
+        unsupported: list[str] = []
+        if cls.UNION_ITEM_EXCLUDE_ERROR in exclude and cls.UNION_ITEM_EXCLUDE_ERROR not in errors:
+            unsupported.append(cls.UNION_ITEM_EXCLUDE_ERROR)
+        combinations = math.prod(len(part) for part in alternatives)
+        if combinations > cls.MAX_INTERSECTION_COMBINATIONS:
+            unsupported.append(
+                f"An 'intersection' of 'union' definitions has {combinations} combinations of their items, more than "
+                f"the maximum of {cls.MAX_INTERSECTION_COMBINATIONS}. Use fewer or smaller unions."
+            )
+        if unsupported:
+            errors.extend(unsupported)
+            # A selector that refers to this one does not report these errors, so require all the alternatives at once
+            # instead of letting it select nodes that should be excluded.
+            alternatives = [[selector] for part in alternatives for selector in part]
+
         intersection = (
             [",".join(combination) for combination in itertools.product(*alternatives)] if alternatives else []
         )
-        # What a part excludes is not in the intersection either.
-        exclude = exclude + [selector for _, part_exclude in inclusions for selector in part_exclude]
 
         return (intersection, exclude, errors)
 
@@ -1537,15 +1566,16 @@ class YamlSelectors:
             selector_definition = definition["definition"]
 
             select, exclude, parse_errors = cls._parse_from_definition(selector_definition, cache=cache, rootlevel=True)
+            cache[selector_name] = (select, exclude)
 
+            # Outside an intersection, the exclude of a union item is ignored.
+            exclude = [selector for selector in exclude if selector != cls.UNION_ITEM_EXCLUDE_ERROR]
             result[selector_name] = {
                 "select": select if select else None,
                 "exclude": exclude if exclude else None,
             }
             if parse_errors:
                 result[selector_name]["errors"] = parse_errors
-
-            cache[selector_name] = (select, exclude)
 
         return cls(selectors, result)
 
@@ -1620,13 +1650,15 @@ def validate_filters(exclude: list[str], select: list[str]) -> None:
     """
     filters = [["select", select], ["exclude", exclude]]
     for filter_type, filter in filters:
-        for filter_parameter in filter:
+        for statement in filter:
+            # The ``@`` graph operator can come before any method, except for the resource type ones.
+            filter_parameter = statement.removeprefix(AT_SELECTOR)
             if (
                 filter_parameter.startswith(PATH_SELECTOR)
                 or filter_parameter.startswith(TAG_SELECTOR)
                 or filter_parameter.startswith(FQN_SELECTOR)
-                or filter_parameter.startswith(RESOURCE_TYPE_SELECTOR)
-                or filter_parameter.startswith(EXCLUDE_RESOURCE_TYPE_SELECTOR)
+                or statement.startswith(RESOURCE_TYPE_SELECTOR)
+                or statement.startswith(EXCLUDE_RESOURCE_TYPE_SELECTOR)
                 or filter_parameter.startswith(SOURCE_SELECTOR)
                 or filter_parameter.startswith(EXPOSURE_SELECTOR)
                 or filter_parameter.startswith(PACKAGE_SELECTOR)
@@ -1636,4 +1668,4 @@ def validate_filters(exclude: list[str], select: list[str]) -> None:
             ):
                 continue
             elif ":" in filter_parameter:
-                raise CosmosValueError(f"Invalid {filter_type} filter: {filter_parameter}")
+                raise CosmosValueError(f"Invalid {filter_type} filter: {statement}")

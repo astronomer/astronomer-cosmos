@@ -1,4 +1,5 @@
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -537,6 +538,20 @@ def test_select_nodes_by_intersection_with_exclude_resource_type():
         project_dir=SAMPLE_PROJ_PATH, nodes=_shop_nodes(), select=["group:finance,exclude_resource_type:test"]
     )
     assert selected.keys() == {"model.shop.fct_orders", "model.shop.payments"}
+
+
+def test_select_nodes_by_intersections_evaluates_each_item_once():
+    """The statements of a YAML selector can share many items."""
+    nodes = _shop_nodes()
+    statements = [
+        f"{tag},{path}" for tag in ("tag:daily", "tag:finance") for path in ("path:models/staging", "path:models/marts")
+    ]
+
+    with patch("cosmos.dbt.selector.SelectorConfig", side_effect=SelectorConfig) as mock_config:
+        selected = select_nodes(project_dir=SAMPLE_PROJ_PATH, nodes=nodes, select=statements)
+
+    assert selected == nodes
+    assert mock_config.call_count == 4
 
 
 def test_select_nodes_by_exclude_tag():

@@ -9,10 +9,18 @@ Breaking Changes
 * ``DbtSourceAzureContainerInstanceOperator`` has been removed from ``cosmos.operators.aws_eks``, where it was a misnamed copy of the AWS EKS source freshness operator, so importing it from there now raises ``ImportError``. Use ``DbtSourceAwsEksOperator`` instead, which is now also available as ``cosmos.DbtSourceAwsEksOperator`` and fixes ``ExecutionMode.AWS_EKS`` failing to render dbt ``source`` nodes. The real ``DbtSourceAzureContainerInstanceOperator`` in ``cosmos.operators.azure_container_instance`` is unchanged. See #3163.
 * With ``openlineage-integration-common`` 1.37.0 or older, the datasets (assets) that ``ExecutionMode.LOCAL`` and ``ExecutionMode.VIRTUALENV`` emit for dbt models, seeds and snapshots are now named after their ``alias``, which is the relation dbt materializes, instead of their ``name``. **If a model has a version (``stg_users`` materialized as ``stg_users_v1``) or a custom ``alias``, its dataset URI changes to the name of the materialized table; update any DAG scheduled on the previous URI.** Previously, every version of a versioned model emitted the same dataset, without the version suffix. The OpenLineage events Cosmos emits use the same names. Datasets of sources keep their name. With ``openlineage-integration-common`` 1.38.0 or later, which already uses the alias, nothing changes. See #2525.
 
+Behaviour Changes
+
+* With ``LoadMode.DBT_MANIFEST``, YAML selectors with a ``union`` nested in an ``intersection`` now select nodes, and an ``exclude`` nested in an ``intersection`` is now applied, as in dbt. Previously, a node had to match every item of the nested ``union``, which usually selected nothing, and the nested ``exclude`` was ignored. **Tasks can appear in or disappear from an existing DAG.** An ``exclude`` on a single item of a ``union`` inside an ``intersection``, and an ``intersection`` with more than 1,000 combinations of ``union`` items, now raise ``CosmosValueError``. See #3304.
+
 Features
 
 * Accept a Jinja template as the profile mapping ``conn_id``, rendered when each task runs, so the connection can come from a DAG param or ``dag_run.conf``. Supported with ``ExecutionMode.LOCAL``, ``VIRTUALENV`` and ``WATCHER``, and with ``AIRFLOW_ASYNC`` on BigQuery, by @tatiana in #3198
 * Add the ``[cosmos] emit_assets`` Airflow setting (``AIRFLOW__COSMOS__EMIT_ASSETS``), the default for whether Cosmos operators emit Airflow Assets (Datasets in Airflow 2), so emission can be turned off across a whole deployment. Defaults to ``True``, so nothing changes unless it is set, by @vincentpwls in #3238
+
+Bug Fixes
+
+* Accept the ``@`` graph operator before a selector method, such as ``@tag:nightly``, when Cosmos applies the selection itself (``LoadMode.DBT_MANIFEST`` and ``LoadMode.CUSTOM``). Previously it raised ``CosmosValueError``, including for YAML selectors with ``childrens_parents: true``, by @takaokensei in #3304
 
 1.16.1 (2026-12-17)
 -------------------

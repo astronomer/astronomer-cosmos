@@ -487,6 +487,13 @@ def test_select_nodes_by_exclude_unsupported_selector():
     assert err_info.value.args[0] == "Invalid exclude filter: unsupported:filter"
 
 
+@pytest.mark.parametrize("selector", ["@unsupported:filter", "@config.unsupported:filter", "@resource_type:model"])
+@pytest.mark.parametrize("filter_type", ["select", "exclude"])
+def test_at_operator_with_unsupported_selector(filter_type, selector):
+    with pytest.raises(CosmosValueError, match=f"^Invalid {filter_type} filter: {selector}$"):
+        select_nodes(project_dir=SAMPLE_PROJ_PATH, nodes=sample_nodes, **{filter_type: [selector]})
+
+
 def test_select_nodes_by_select_union_exclude_tags():
     selected = select_nodes(
         project_dir=SAMPLE_PROJ_PATH, nodes=sample_nodes, select=["config.materialized:view"], exclude=["tag:has_child"]
@@ -943,6 +950,21 @@ def test_select_nodes_by_at_operator_with_path():
         "model.dbt-proj.sibling2",
     ]
     assert sorted(selected.keys()) == expected
+
+
+@pytest.mark.parametrize("selector", ["@tag:test", "@config.tags:test", "@path:gen3/models/sibling1.sql"])
+def test_at_operator_with_method(selector):
+    """Test @ operator before a method, as in a YAML selector with ``childrens_parents: true``"""
+    selected = select_nodes(project_dir=SAMPLE_PROJ_PATH, nodes=sample_nodes, select=[selector])
+    assert sorted(node.name for node in selected.values()) == [
+        "another_grandparent_node",
+        "grandparent",
+        "parent",
+        "sibling1",
+    ]
+
+    remaining = select_nodes(project_dir=SAMPLE_PROJ_PATH, nodes=sample_nodes, exclude=[selector])
+    assert remaining == {id_: node for id_, node in sample_nodes.items() if id_ not in selected}
 
 
 def test_select_nodes_by_at_operator_nonexistent_node():
@@ -2573,6 +2595,170 @@ def test_selector_reference_resolves_from_cache():
 
     assert base_result == {"select": ["tag:nightly"], "exclude": None}
     assert reference_result == base_result
+
+
+@pytest.mark.parametrize(
+    "parts, parsed_selector",
+    [
+        (
+            [
+                {"union": [{"method": "tag", "value": "nightly"}, {"method": "tag", "value": "hourly"}]},
+                {"method": "tag", "value": "finance"},
+            ],
+            {"select": ["tag:nightly,tag:finance", "tag:hourly,tag:finance"], "exclude": None},
+        ),
+        (
+            [
+                {"union": [{"method": "tag", "value": "a"}, {"method": "tag", "value": "b"}]},
+                {"union": [{"method": "tag", "value": "c"}, {"method": "tag", "value": "d"}]},
+            ],
+            {"select": ["tag:a,tag:c", "tag:a,tag:d", "tag:b,tag:c", "tag:b,tag:d"], "exclude": None},
+        ),
+        (
+            [{"method": "fqn", "value": "*"}, {"method": "tag", "value": "finance"}],
+            {"select": ["tag:finance"], "exclude": None},
+        ),
+        (
+            [{"method": "fqn", "value": "*"}, {"method": "fqn", "value": "*"}],
+            {"select": None, "exclude": None},
+        ),
+        (
+            [{"method": "selector", "value": "base"}, {"method": "tag", "value": "finance"}],
+            {"select": ["tag:nightly,tag:finance"], "exclude": ["tag:pii"]},
+        ),
+        (
+            [
+                {"method": "selector", "value": "base"},
+                {"method": "tag", "value": "finance"},
+                {"exclude": [{"method": "tag", "value": "deprecated"}]},
+            ],
+            {"select": ["tag:nightly,tag:finance"], "exclude": ["tag:deprecated", "tag:pii"]},
+        ),
+        (
+            [
+                {"method": "selector", "value": "base"},
+                {"union": [{"method": "tag", "value": "a"}, {"exclude": [{"method": "tag", "value": "b"}]}]},
+            ],
+            {"select": ["tag:nightly,tag:a"], "exclude": ["tag:pii", "tag:b"]},
+        ),
+    ],
+    ids=[
+        "nested_union",
+        "two_unions",
+        "all_nodes",
+        "only_all_nodes",
+        "selector_with_exclude",
+        "selector_with_exclude_and_exclude",
+        "two_parts_with_exclude",
+    ],
+)
+def test_intersection_of_nested_yaml_definitions(parts, parsed_selector):
+    selectors = {
+        "base": {
+            "name": "base",
+            "definition": {
+                "method": "tag",
+                "value": "nightly",
+                "exclude": [{"method": "tag", "value": "pii"}],
+            },
+        },
+        "intersection": {"name": "intersection", "definition": {"intersection": parts}},
+    }
+
+    yaml_selectors = YamlSelectors.parse(selectors, lax_parsing_enabled=False)
+
+    assert yaml_selectors.get_parsed("intersection") == parsed_selector
+
+
+@pytest.mark.parametrize(
+    "union_item",
+    [
+        {"method": "selector", "value": "base"},
+        {"union": [{"method": "selector", "value": "base"}]},
+        {"intersection": [{"method": "tag", "value": "nightly"}, {"exclude": [{"method": "tag", "value": "pii"}]}]},
+    ],
+    ids=["selector", "nested_union", "nested_intersection"],
+)
+def test_exclude_of_union_item_inside_intersection(union_item):
+    """The parsed ``exclude`` applies to every node, so it can't hold the exclude of a single item of a union."""
+    finance = {"method": "tag", "value": "finance"}
+    union = {"union": [union_item, {"method": "tag", "value": "hourly"}]}
+    definitions = {
+        "base": {"method": "tag", "value": "nightly", "exclude": [{"method": "tag", "value": "pii"}]},
+        "union": union,
+        "inline": {"intersection": [union, finance]},
+        "by_name": {"intersection": [{"method": "selector", "value": "union"}, finance]},
+        "nested": {"intersection": [{"intersection": [union, finance]}, {"method": "tag", "value": "daily"}]},
+        "refers_to_inline": {"method": "selector", "value": "inline"},
+    }
+    selectors = {name: {"name": name, "definition": definition} for name, definition in definitions.items()}
+
+    yaml_selectors = YamlSelectors.parse(selectors, lax_parsing_enabled=False)
+
+    for name in ("inline", "by_name", "nested"):
+        with pytest.raises(CosmosValueError) as err_info:
+            yaml_selectors.get_parsed(name)
+        assert str(err_info.value).count("An 'exclude' on a single item of a 'union' is not supported") == 1
+
+    # The union on its own still ignores the exclude, and referring to the invalid selector doesn't select more nodes.
+    assert yaml_selectors.get_parsed("union") == {"select": ["tag:nightly", "tag:hourly"], "exclude": None}
+    assert yaml_selectors.get_parsed("refers_to_inline") == {
+        "select": ["tag:nightly,tag:hourly,tag:finance"],
+        "exclude": None,
+    }
+
+
+def test_intersection_with_too_many_combinations():
+    def union(name, size):
+        return {"union": [{"method": "tag", "value": f"{name}{i}"} for i in range(size)]}
+
+    selectors = {
+        name: {"name": name, "definition": {"intersection": [union("a", 10), union("b", 10), union("c", size)]}}
+        for name, size in {"limit": 10, "above_limit": 11}.items()
+    }
+
+    yaml_selectors = YamlSelectors.parse(selectors, lax_parsing_enabled=False)
+
+    assert len(yaml_selectors.get_parsed("limit")["select"]) == 1000
+    with pytest.raises(CosmosValueError, match="has 1100 combinations of their items, more than the maximum of 1000"):
+        yaml_selectors.get_parsed("above_limit")
+
+
+def test_yaml_intersection_with_nested_union_selects_the_nodes_of_each_alternative():
+    """Check the selected nodes, which match ``dbt ls --selector`` for the same definition."""
+    nodes = {
+        node.unique_id: node
+        for name, tags in {
+            "nightly_finance": ["nightly", "finance"],
+            "hourly_finance": ["hourly", "finance"],
+            "weekly_finance": ["weekly", "finance"],
+            "nightly_only": ["nightly"],
+        }.items()
+        for node in [
+            DbtNode(
+                unique_id=f"model.{SAMPLE_PROJ_PATH.stem}.{name}",
+                resource_type=DbtResourceType.MODEL,
+                depends_on=[],
+                path_base=SAMPLE_PROJ_PATH,
+                original_file_path=Path(f"models/{name}.sql"),
+                tags=tags,
+                config={},
+            )
+        ]
+    }
+    definition = {
+        "intersection": [
+            {"union": [{"method": "tag", "value": "nightly"}, {"method": "tag", "value": "hourly"}]},
+            {"method": "tag", "value": "finance"},
+        ]
+    }
+    selections = YamlSelectors.parse(
+        {"finance": {"name": "finance", "definition": definition}}, lax_parsing_enabled=False
+    ).get_parsed("finance")
+
+    selected = select_nodes(SAMPLE_PROJ_PATH, nodes, select=selections["select"], exclude=selections["exclude"])
+
+    assert sorted(node.name for node in selected.values()) == ["hourly_finance", "nightly_finance"]
 
 
 # Nodes used by the ``config.group`` selector tests

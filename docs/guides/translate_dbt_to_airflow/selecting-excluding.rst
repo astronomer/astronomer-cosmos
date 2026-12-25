@@ -273,6 +273,8 @@ Cosmos distinguishes between two types of errors when parsing YAML selectors:
   - Unsupported selector methods (e.g., ``method: "state"``, ``method: "package"``)
   - Invalid graph operator configurations (e.g., non-integer depth values)
   - Invalid selector logic (e.g., multiple root keys in a definition)
+  - An ``exclude`` on a single item of a ``union`` that is inside an ``intersection``. Cosmos can only exclude from the whole ``union`` or ``intersection``
+  - An ``intersection`` with more than 1,000 combinations of the items of its ``union`` definitions
 
   These errors are collected during parsing but only raised when you attempt to retrieve the selector using ``get_parsed(selector_name)``.
   This allows the manifest to be loaded successfully even if some selectors have definition errors, enabling you to work with valid selectors while debugging invalid ones.

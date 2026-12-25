@@ -468,6 +468,77 @@ def test_select_nodes_by_select_intersection():
     assert selected == {}
 
 
+def _shop_nodes():
+    """Four models, a test of ``stg_orders`` and a test that links ``fct_orders`` to ``stg_orders``."""
+    nodes = {}
+    for name, folder, tags, materialized, group in [
+        ("stg_orders", "staging", ["daily"], "view", "sales"),
+        ("payments", "staging/stripe", ["daily", "finance"], "view", "finance"),
+        ("fct_orders", "marts", ["daily", "finance"], "table", "finance"),
+        ("dim_dates", "marts", ["finance"], "table", "sales"),
+    ]:
+        nodes[f"model.shop.{name}"] = DbtNode(
+            unique_id=f"model.shop.{name}",
+            resource_type=DbtResourceType.MODEL,
+            depends_on=[],
+            path_base=SAMPLE_PROJ_PATH,
+            original_file_path=Path(f"models/{folder}/{name}.sql"),
+            tags=tags,
+            config={"tags": tags, "materialized": materialized, "group": group},
+            package_name="shop",
+            fqn=["shop", *folder.split("/"), name],
+        )
+    for name, parents in [("not_null", ["stg_orders"]), ("relationships", ["fct_orders", "stg_orders"])]:
+        nodes[f"test.shop.{name}"] = DbtNode(
+            unique_id=f"test.shop.{name}",
+            resource_type=DbtResourceType.TEST,
+            depends_on=[f"model.shop.{parent}" for parent in parents],
+            path_base=SAMPLE_PROJ_PATH,
+            original_file_path=Path("models/shop.yml"),
+            tags=[],
+            config={"tags": [], "materialized": "test", "group": None},
+            package_name="shop",
+            fqn=["shop", name],
+        )
+    return nodes
+
+
+@pytest.mark.parametrize(
+    "statement, expected",
+    [
+        ("path:models/staging,path:models/marts", ["relationships"]),
+        ("path:models/staging,path:models/staging/stripe", ["payments"]),
+        ("config.tags:daily,config.tags:finance", ["fct_orders", "payments", "relationships"]),
+        ("config.tags:finance,config.tags:daily", ["fct_orders", "payments", "relationships"]),
+        ("config.materialized:view,config.materialized:table", ["relationships"]),
+        ("resource_type:model,resource_type:test", ["not_null", "relationships"]),
+        ("package:shop,package:other", []),
+        ("group:finance,group:sales", ["relationships"]),
+        ("group:sales,resource_type:test", ["not_null", "relationships"]),
+        ("fqn:shop.marts.fct_orders,fqn:shop.staging.stg_orders", ["relationships"]),
+        ("stg_orders,fct_orders", ["relationships"]),
+        ("staging,stg_orders", ["not_null", "relationships", "stg_orders"]),
+        ("path:models/staging,config.tags:daily,config.tags:finance", ["payments", "relationships"]),
+    ],
+)
+def test_select_and_exclude_nodes_by_intersection(statement, expected):
+    """Expected values verified against ``dbt ls``, with ``--select`` and with ``--exclude``."""
+    nodes = _shop_nodes()
+
+    selected = select_nodes(project_dir=SAMPLE_PROJ_PATH, nodes=nodes, select=[statement])
+    remaining = select_nodes(project_dir=SAMPLE_PROJ_PATH, nodes=nodes, exclude=[statement])
+
+    assert sorted(node.name for node in selected.values()) == expected
+    assert remaining.keys() == nodes.keys() - selected.keys()
+
+
+def test_select_nodes_by_intersection_with_exclude_resource_type():
+    selected = select_nodes(
+        project_dir=SAMPLE_PROJ_PATH, nodes=_shop_nodes(), select=["group:finance,exclude_resource_type:test"]
+    )
+    assert selected.keys() == {"model.shop.fct_orders", "model.shop.payments"}
+
+
 def test_select_nodes_by_exclude_tag():
     selected = select_nodes(project_dir=SAMPLE_PROJ_PATH, nodes=sample_nodes, exclude=["tag:has_child"])
     expected = {

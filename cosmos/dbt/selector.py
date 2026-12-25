@@ -1579,26 +1579,44 @@ def get_nodes_from_subset(nodes: dict[str, DbtNode], subset_ids: set[str]) -> di
 def apply_exclude_filter(nodes: dict[str, DbtNode], project_dir: Path | None, exclude: list[str]) -> set[str]:
     exclude_ids: set[str] = set()
     for statement in exclude:
-        config = SelectorConfig(project_dir, statement)
-        node_selector = NodeSelector(nodes, config)
-        exclude_ids.update(node_selector.select_nodes_ids_by_intersection)
+        exclude_ids.update(select_ids_by_statement(nodes, project_dir, statement))
     # dbt's default (eager) indirect selection also excludes every test that depends on an excluded node.
-    excluded_test_ids = {
-        node_id
-        for node_id, node in nodes.items()
-        if node.resource_type == DbtResourceType.TEST and any(parent_id in exclude_ids for parent_id in node.depends_on)
-    }
-    return exclude_ids | excluded_test_ids
+    return exclude_ids | get_dependent_test_ids(nodes, exclude_ids)
 
 
 def apply_select_filter(nodes: dict[str, DbtNode], project_dir: Path | None, select: list[str]) -> set[str]:
     subset_ids: set[str] = set()
     for statement in select:
-        config = SelectorConfig(project_dir, statement)
-        node_selector = NodeSelector(nodes, config)
-        select_ids = node_selector.select_nodes_ids_by_intersection
-        subset_ids.update(select_ids)
+        subset_ids.update(select_ids_by_statement(nodes, project_dir, statement))
     return subset_ids
+
+
+def select_ids_by_statement(nodes: dict[str, DbtNode], project_dir: Path | None, statement: str) -> set[str]:
+    """
+    Return the ids matched by a statement, which is the intersection of its comma-separated items.
+
+    As in dbt, each item is evaluated on its own and also matches the tests of its nodes. This way, items can repeat a
+    method, and ``group:finance,resource_type:test`` matches the tests of the models in the group.
+    """
+    items = statement.split(",")
+    ids_by_item: list[set[str]] = []
+    for item in items:
+        config = SelectorConfig(project_dir, item)
+        ids = NodeSelector(nodes, config).select_nodes_ids_by_intersection
+        # Without an intersection, ``DbtGraph.update_node_dependency`` adds the tests of the selected nodes
+        if len(items) > 1 and not config.exclude_resource_types:
+            ids = ids | get_dependent_test_ids(nodes, ids)
+        ids_by_item.append(ids)
+    return set.intersection(*ids_by_item)
+
+
+def get_dependent_test_ids(nodes: dict[str, DbtNode], ids: set[str]) -> set[str]:
+    """Return the ids of the tests that depend on any of the given nodes, as dbt's default indirect selection does."""
+    return {
+        node_id
+        for node_id, node in nodes.items()
+        if node.resource_type == DbtResourceType.TEST and any(parent_id in ids for parent_id in node.depends_on)
+    }
 
 
 def validate_filters(exclude: list[str], select: list[str]) -> None:

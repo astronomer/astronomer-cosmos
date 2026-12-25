@@ -10,6 +10,7 @@ from airflow import DAG
 from airflow.decorators import task
 
 from cosmos.cache import (
+    delete_unused_dbt_cache_dirs,
     delete_unused_dbt_ls_cache,
     delete_unused_dbt_ls_remote_cache_files,
     delete_unused_dbt_yaml_selectors_cache,
@@ -59,6 +60,15 @@ with DAG(
         delete_unused_dbt_yaml_selectors_remote_cache_files(max_age_last_usage=timedelta(days=5))
 
     clear_dbt_yaml_selectors_remote_cache()
+
+    @task()
+    def clear_dbt_local_disk_cache(session=None):
+        """
+        Delete the cache stored in the local disk (cache_dir) that has not been used for the last five days.
+        """
+        delete_unused_dbt_cache_dirs(max_age_last_usage=timedelta(days=5))
+
+    clear_dbt_local_disk_cache()
 
 
 # [END cache_example]

@@ -55,8 +55,12 @@ How to use
    .. code-block:: dockerfile
 
        USER root
-       RUN apt install -y curl
+       RUN apt-get update && apt-get install -y --no-install-recommends curl
+       USER astro
        RUN curl -fsSL https://public.cdn.getdbt.com/fs/install/install.sh | sh -s -- --update
+
+   .. note::
+       On Astro Runtime, you can alternatively add ``curl`` to ``packages.txt`` and keep only the final ``RUN`` line in your ``Dockerfile``. For non-Astro Airflow images (such as ``apache/airflow``), replace ``astro`` with your image's runtime user (e.g., ``airflow``) and update ``dbt_executable_path`` accordingly.
 
 3. Update your ``DbtDag`` or ``DbtTaskGroup`` to use the dbt Fusion binary
 

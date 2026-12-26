@@ -158,6 +158,18 @@ def _source_selector_matches(node: DbtNode, selector: str) -> bool:
     return fnmatch(node.package_name or "", package) and fnmatch(source_name, source) and fnmatch(table_name, table)
 
 
+def _config_value_matches(value: Any, expected_value: str) -> bool:
+    """
+    Port of the comparison in dbt's ``ConfigSelectorMethod``: a list matches when it contains the expected value, and
+    ``true`` and ``false`` (any case) match booleans. Other types, such as numbers, only match strings, as in dbt.
+    """
+    expected_bool = {"true": True, "false": False}.get(expected_value.lower())
+    if isinstance(value, list):
+        # As in dbt, this compares by equality, so ``true`` also matches a ``1`` in a list and ``false`` a ``0``
+        return expected_value in value or (expected_bool is not None and expected_bool in value)
+    return bool(value == expected_value) or (expected_bool is not None and value is expected_bool)
+
+
 def _check_nested_value_in_dict(dict_: dict[Any, Any], pattern: str) -> bool:
     """
     Given a dictionary dict_, identify if the pattern defined in pattern happens on the dictionary.
@@ -178,7 +190,7 @@ def _check_nested_value_in_dict(dict_: dict[Any, Any], pattern: str) -> bool:
         assert self._check_nested_value_in_dict(dict_, pattern)
 
     """
-    keys, expected_value = pattern.split(":")
+    keys, expected_value = pattern.split(":", 1)
     keys_values = keys.split(".")
 
     current: dict[Any, Any] | str = dict_
@@ -189,7 +201,7 @@ def _check_nested_value_in_dict(dict_: dict[Any, Any], pattern: str) -> bool:
             else:
                 return False  # Key path doesn't exist
 
-    return current == expected_value
+    return _config_value_matches(current, expected_value)
 
 
 @dataclass
@@ -392,7 +404,7 @@ class GraphSelector:
                 )
 
         elif CONFIG_SELECTOR in self.node_name:
-            config_selection_key, config_selection_value = self.node_name[len(CONFIG_SELECTOR) :].split(":")
+            config_selection_key, config_selection_value = self.node_name[len(CONFIG_SELECTOR) :].split(":", 1)
             # currently tags, materialized, schema, group and meta are the only supported config keys
             # logic is separated into two conditions because the config 'tags' contains a
             # list of tags, the configs 'materialized', 'schema' & 'group' contain strings and meta contains
@@ -491,6 +503,7 @@ class SelectorConfig:
         self.tags: list[str] = []
         self.fqns: list[str] = []
         self.config: dict[str, str] = {}
+        self.config_meta: list[str] = []  # ``meta.<path>:<value>`` patterns; a node has to match all of them
         self.other: list[str] = []
         self.graph_selectors: list[GraphSelector] = []
         self.sources: list[str] = []
@@ -511,6 +524,7 @@ class SelectorConfig:
             or self.tags
             or self.fqns
             or self.config
+            or self.config_meta
             or self.graph_selectors
             or self.other
             or self.sources
@@ -592,9 +606,11 @@ class SelectorConfig:
 
     def _parse_config_selector(self, item: str) -> None:
         index = len(CONFIG_SELECTOR)
-        key, value = item[index:].split(":")
+        key, value = item[index:].split(":", 1)
 
-        if key in SUPPORTED_CONFIG or key.startswith(CONFIG_META_PATH):
+        if key.startswith(CONFIG_META_PATH):
+            self.config_meta.append(f"{key}:{value}")
+        elif key in SUPPORTED_CONFIG:
             self.config[key] = value
 
     def _parse_tag_selector(self, item: str) -> None:
@@ -658,6 +674,7 @@ class SelectorConfig:
             + f"tags={self.tags}, "
             + f"fqns={self.fqns}, "
             + f"config={self.config}, "
+            + f"config_meta={self.config_meta}, "
             + f"sources={self.sources}, "
             + f"resource={self.resource_types}, "
             + f"exposures={self.exposures}, "
@@ -720,16 +737,9 @@ class NodeSelector:
         self.selected_nodes = selected_nodes
         return selected_nodes
 
-    def _should_include_based_on_meta(self, node: DbtNode, config: dict[Any, Any]) -> bool:
-
-        # Deal with meta properties
-        selector_meta_patterns = {key: value for key, value in config.items() if key.startswith(CONFIG_META_PATH)}
-        if selector_meta_patterns:
-            for key, value in selector_meta_patterns.items():
-                if not _check_nested_value_in_dict(node.config, f"{key}:{value}"):
-                    return False
-                config.pop(key)
-        return True
+    def _should_include_based_on_meta(self, node: DbtNode) -> bool:
+        """Checks if the node matches all of the config's meta patterns."""
+        return all(_check_nested_value_in_dict(node.config, pattern) for pattern in self.config.config_meta)
 
     def _should_include_based_on_non_meta_and_non_tag_config(self, node: DbtNode, config: dict[Any, Any]) -> bool:
         node_non_meta_or_tag_config = {
@@ -764,7 +774,7 @@ class NodeSelector:
 
         # Handle other config attributes, including meta and general config
         if not self._should_include_based_on_meta(
-            node, config_copy
+            node
         ) or not self._should_include_based_on_non_meta_and_non_tag_config(node, config_copy):
             return False
 

@@ -271,6 +271,7 @@ def test_select_nodes_by_select_config_meta_nested_property_two_meta_values():
         # dbt compares numbers with the text of the selector, so they never match
         ("config.meta.level:1", []),
         ("config.meta.level:true", []),
+        ("config.meta.level:true", []),
         # but in a list dbt compares booleans by equality, and True == 1
         ("config.meta.levels:true", ["enabled"]),
         ("config.meta.levels:false", ["disabled"]),

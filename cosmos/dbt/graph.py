@@ -617,11 +617,26 @@ class DbtGraph:
         Flags set while running dbt ls. This information is also used to define the dbt ls cache key.
         """
         ls_args = []
-        if self.render_config.exclude:
-            ls_args.extend(["--exclude", *self.render_config.exclude])
+        processed_exclude = []
+        processed_select = []
 
-        if self.render_config.select:
-            ls_args.extend(["--select", *self.render_config.select])
+        for item in self.render_config.exclude:
+            if item.startswith("exclude_resource_type:"):
+                processed_select.append(item[8:])
+            else:
+                processed_exclude.append(item)
+
+        for item in self.render_config.select:
+            if item.startswith("exclude_resource_type:"):
+                processed_exclude.append(item[8:])
+            else:
+                processed_select.append(item)
+
+        if processed_exclude:
+            ls_args.extend(["--exclude", *processed_exclude])
+
+        if processed_select:
+            ls_args.extend(["--select", *processed_select])
 
         self._add_vars_arg(ls_args)
 

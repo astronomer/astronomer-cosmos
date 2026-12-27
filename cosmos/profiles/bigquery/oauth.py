@@ -42,8 +42,8 @@ class GoogleCloudOauthProfileMapping(BaseProfileMapping):
             **self.profile_args,
         }
         # Optional field: dbt falls back to ``project`` when it is not set
-        if profile["execution_project"] is None:
-            del profile["execution_project"]
+        if profile.get("execution_project") is None:
+            profile.pop("execution_project", None)
         return profile
 
     @property

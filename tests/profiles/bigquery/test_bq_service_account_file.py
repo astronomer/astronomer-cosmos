@@ -231,3 +231,12 @@ def test_execution_project(mock_bigquery_conn: Connection):
 
     profile_mapping.profile_args = {"execution_project": "args_project"}
     assert profile_mapping.profile["execution_project"] == "args_project"
+
+
+def test_execution_project_missing_from_param_mapping(mock_bigquery_conn: Connection):
+    """A subclass may override ``airflow_param_mapping`` without ``execution_project``."""
+
+    class CustomProfileMapping(GoogleCloudServiceAccountFileProfileMapping):
+        airflow_param_mapping = {"project": "extra.project", "dataset": "extra.dataset", "keyfile": "extra.key_path"}
+
+    assert "execution_project" not in CustomProfileMapping(mock_bigquery_conn, {}).profile

@@ -33,6 +33,7 @@ from cosmos import settings
 from cosmos.config import ProfileConfig
 from cosmos.constants import AIRFLOW_VERSION
 from cosmos.dataset import get_dataset_alias_name
+from cosmos.dbt.project import _resolve_profiles_yml_env_var, environ
 from cosmos.exceptions import CosmosValueError
 from cosmos.operators.local import AbstractDbtLocalBase, render_templated_conn_id
 from cosmos.settings import remote_target_path, remote_target_path_conn_id
@@ -224,7 +225,10 @@ class DbtRunAirflowAsyncBigqueryOperator(BigQueryInsertJobOperator, AbstractDbtL
         project of the Airflow connection.
         """
         if self.project_id is None and self.profile_config.profile_mapping is not None:
-            self.project_id = self.profile_config.profile_mapping.profile.get("execution_project") or None
+            execution_project = self.profile_config.profile_mapping.profile.get("execution_project") or ""
+            # dbt renders ``env_var()`` with the operator ``env`` applied on top of the worker environment
+            with environ(self.env or {}):
+                self.project_id = _resolve_profiles_yml_env_var(execution_project) or None
 
     def execute(self, context: Context, **kwargs: Any) -> None:
         if self.async_context.get("run_id") is None:
@@ -281,7 +285,8 @@ class DbtRunAirflowAsyncBigqueryOperator(BigQueryInsertJobOperator, AbstractDbtL
         """
         if self.async_context.get("run_id") is None:
             self.async_context["run_id"] = context["run_id"]
-        # Airflow rebuilds the operator after deferral, and the OpenLineage extractor looks the job up in ``project_id``
+        # Airflow rebuilds the operator after deferral. For OpenLineage, Google provider 18.1.0 and later
+        # look the job up in ``project_id``
         self._set_project_id_from_profile()
 
         job_id = super().execute_complete(context=context, event=event)

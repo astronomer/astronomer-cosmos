@@ -533,13 +533,20 @@ def test_render_template_fields_renders_templated_gcp_conn_id():
     assert operator.profile_config.profile_mapping.conn_id == "rendered_conn"
 
 
+TEMPLATED_PROFILE_ARGS = {"execution_project": "{{ env_var('BQ_EXEC_PROJECT') }}"}
+
+
 @pytest.mark.parametrize("enable_setup_async_task", [True, False])
 @pytest.mark.parametrize(
-    "profile_args, operator_args, expected_project_id",
+    "profile_args, operator_args, env, expected_project_id",
     [
-        ({"execution_project": "exec_project"}, {}, "exec_project"),
-        ({"execution_project": "exec_project"}, {"project_id": "user_project"}, "user_project"),
-        ({}, {}, None),
+        ({"execution_project": "exec_project"}, {}, None, "exec_project"),
+        ({"execution_project": "exec_project"}, {"project_id": "user_project"}, None, "user_project"),
+        ({}, {}, None, None),
+        ({"execution_project": ""}, {}, None, None),
+        (TEMPLATED_PROFILE_ARGS, {}, None, "worker_project"),
+        (TEMPLATED_PROFILE_ARGS, {}, {"BQ_EXEC_PROJECT": "env_project"}, "env_project"),
+        (TEMPLATED_PROFILE_ARGS, {}, {"BQ_EXEC_PROJECT": ""}, None),
     ],
 )
 @patch.object(DbtRunAirflowAsyncBigqueryOperator, "_override_rtif")
@@ -550,16 +557,19 @@ def test_execute_submits_job_in_execution_project(
     profile_config_mock,
     profile_args,
     operator_args,
+    env,
     expected_project_id,
     enable_setup_async_task,
+    monkeypatch,
 ):
     """The BigQuery job runs in ``execution_project``, while the assets keep the ``project`` of the profile."""
+    monkeypatch.setenv("BQ_EXEC_PROJECT", "worker_project")
     profile_config_mock.profile_mapping.profile.update(profile_args)
     operator = DbtRunAirflowAsyncBigqueryOperator(
         task_id="test_task",
         project_dir="/path/to/project",
         profile_config=profile_config_mock,
-        dbt_kwargs={"task_id": "test_task"},
+        dbt_kwargs={"task_id": "test_task", "env": env},
         **operator_args,
     )
     operator.emit_datasets = False

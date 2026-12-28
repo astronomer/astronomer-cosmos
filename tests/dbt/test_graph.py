@@ -3304,7 +3304,7 @@ def test_save_yaml_selectors_cache(mock_variable_set, mock_datetime, tmp_dbt_pro
     hash_dir, hash_selectors, hash_impl = version.split(",")
 
     assert hash_selectors == "43303af03e84e3b51fbfcf598261fae4"
-    assert hash_impl == "9c5e3005a0c3c75e8b84003e6787dfd1"
+    assert hash_impl == "dc3c3c1581e14f61e09b66cc28a15e60"
 
     if sys.platform == "darwin":
         # macOS has historically produced a different directory hash than Linux; the hash below is the

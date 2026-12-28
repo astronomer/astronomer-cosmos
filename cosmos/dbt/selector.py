@@ -264,7 +264,8 @@ class GraphSelector:
         regex_match = re.search(GRAPH_SELECTOR_REGEX, text)
         if regex_match:
             precursors, node_name, descendants = regex_match.groups()
-            if "/" in node_name and not node_name.startswith(PATH_SELECTOR):
+            # The value of another method, such as ``config.meta.owner:team/data``, is not a path
+            if "/" in node_name and ":" not in node_name:
                 node_name = f"{PATH_SELECTOR}{node_name}"
 
             at_operator = precursors == AT_SELECTOR
@@ -1369,8 +1370,9 @@ class YamlSelectors:
             )
         if unsupported:
             errors.extend(unsupported)
-            # A selector that refers to this one does not report these errors, so require all the alternatives at once
-            # instead of letting it select nodes that should be excluded.
+            # A selector that refers to this one does not raise these errors. Require all the alternatives at once, so a
+            # reference that selects does not add nodes that should be excluded. A reference under ``exclude`` can still
+            # exclude too few nodes.
             alternatives = [[selector] for part in alternatives for selector in part]
 
         intersection = (

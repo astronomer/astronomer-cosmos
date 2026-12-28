@@ -516,7 +516,10 @@ def test_select_nodes_by_exclude_unsupported_selector():
     assert err_info.value.args[0] == "Invalid exclude filter: unsupported:filter"
 
 
-@pytest.mark.parametrize("selector", ["@unsupported:filter", "@config.unsupported:filter", "@resource_type:model"])
+@pytest.mark.parametrize(
+    "selector",
+    ["@unsupported:filter", "@config.unsupported:filter", "@resource_type:model", "@exclude_resource_type:model"],
+)
 @pytest.mark.parametrize("filter_type", ["select", "exclude"])
 def test_at_operator_with_unsupported_selector(filter_type, selector):
     with pytest.raises(CosmosValueError, match=f"^Invalid {filter_type} filter: {selector}$"):
@@ -994,6 +997,30 @@ def test_at_operator_with_method(selector):
 
     remaining = select_nodes(project_dir=SAMPLE_PROJ_PATH, nodes=sample_nodes, exclude=[selector])
     assert remaining == {id_: node for id_, node in sample_nodes.items() if id_ not in selected}
+
+
+@pytest.mark.parametrize(
+    "selector, expected",
+    [
+        ("@config.meta.owner:team/data", ["a", "b", "c"]),
+        ("config.meta.owner:team/data+", ["b", "c"]),
+        ("+config.meta.owner:team/data", ["a", "b"]),
+    ],
+)
+def test_graph_operator_with_slash_in_method_value(selector, expected):
+    """A ``/`` in the value of a method other than ``path`` does not turn the selector into a path"""
+    nodes = {
+        name: DbtNode(
+            unique_id=name,
+            resource_type=DbtResourceType.MODEL,
+            depends_on=depends_on,
+            path_base=SAMPLE_PROJ_PATH,
+            original_file_path=Path(f"models/{name}.sql"),
+            config={"meta": meta},
+        )
+        for name, depends_on, meta in [("a", [], {}), ("b", ["a"], {"owner": "team/data"}), ("c", ["b"], {})]
+    }
+    assert sorted(select_nodes(project_dir=SAMPLE_PROJ_PATH, nodes=nodes, select=[selector])) == expected
 
 
 def test_select_nodes_by_at_operator_nonexistent_node():

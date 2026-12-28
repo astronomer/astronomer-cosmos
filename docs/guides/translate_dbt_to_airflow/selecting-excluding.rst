@@ -247,7 +247,7 @@ The YAML selection parser expects the selectors to be defined in the dbt project
 The parser may or may not catch invalid selector definitions if the selectors in the manifest are altered.
 
 The YAML selection parsing logic is based off the spec defined in the `dbt documentation <https://docs.getdbt.com/reference/node-selection/yaml-selectors>`_.
-All `graph operators <https://docs.getdbt.com/reference/node-selection/graph-operators>`_ and `set operators <https://docs.getdbt.com/reference/node-selection/set-operators>`_ are supported.
+All `graph operators <https://docs.getdbt.com/reference/node-selection/graph-operators>`_ and `set operators <https://docs.getdbt.com/reference/node-selection/set-operators>`_ are supported, with two exceptions that raise an error: an ``exclude`` on a single item of a ``union`` inside an ``intersection``, and an ``intersection`` with more than 1,000 combinations of ``union`` items.
 Parsing of the ``default`` and ``indirect_selection`` keywords is not currently supported.
 
 In the event the dbt YAML selector specification changes, Cosmos will attempt to keep up to date with the changes, but there may be a lag between dbt releases and Cosmos releases.

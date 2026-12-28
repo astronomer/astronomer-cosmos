@@ -237,6 +237,35 @@ def test_select_nodes_by_select_config_meta_nested_property_with_children():
     assert selected == expected
 
 
+def test_select_nodes_by_select_config_meta_path_longer_than_the_meta_value():
+    """A meta path that continues past a scalar value does not match it, as in dbt."""
+    local_nodes = dict(sample_nodes)
+    scalar_owner_node = DbtNode(
+        unique_id=f"{DbtResourceType.MODEL.value}.{SAMPLE_PROJ_PATH.stem}.scalar_owner",
+        resource_type=DbtResourceType.MODEL,
+        depends_on=[],
+        path_base=SAMPLE_PROJ_PATH,
+        original_file_path=Path("gen1/models/scalar_owner.sql"),
+        tags=[],
+        config={"meta": {"owner": "team_a"}},
+    )
+    nested_owner_node = DbtNode(
+        unique_id=f"{DbtResourceType.MODEL.value}.{SAMPLE_PROJ_PATH.stem}.nested_owner",
+        resource_type=DbtResourceType.MODEL,
+        depends_on=[],
+        path_base=SAMPLE_PROJ_PATH,
+        original_file_path=Path("gen1/models/nested_owner.sql"),
+        tags=[],
+        config={"meta": {"owner": {"team": "team_a"}}},
+    )
+    local_nodes[scalar_owner_node.unique_id] = scalar_owner_node
+    local_nodes[nested_owner_node.unique_id] = nested_owner_node
+
+    selected = select_nodes(project_dir=SAMPLE_PROJ_PATH, nodes=local_nodes, select=["config.meta.owner.team:team_a"])
+
+    assert selected == {nested_owner_node.unique_id: nested_owner_node}
+
+
 def test_select_nodes_by_select_config_meta_nested_property_two_meta_values():
     local_nodes = dict(sample_nodes)
     someone_else_node = DbtNode(

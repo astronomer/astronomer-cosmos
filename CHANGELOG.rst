@@ -17,6 +17,7 @@ Features
 
 Bug Fixes
 
+* Under ``LoadMode.DBT_MANIFEST``, ``config.meta.<path>:<value>`` no longer matches a node whose meta value is a scalar before the end of the path, so ``config.meta.owner.team:a`` no longer matches a node with ``meta: {owner: a}``. As a result, ``select`` can drop such a node and ``exclude`` no longer removes it. dbt does not match it either, by @AHKSammich in #3293
 * ``select`` and ``exclude`` items that Cosmos cannot parse, such as ``exposure:+my_exposure``, are no longer ignored when Cosmos applies the selection, by @AHKSammich in #3294
 
 1.16.1 (2026-12-17)

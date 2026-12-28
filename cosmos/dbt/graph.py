@@ -650,6 +650,12 @@ class DbtGraph:
                 airflow_vars = [var_name, Variable.get(var_name, "")]
                 cache_args.extend(airflow_vars)
 
+        # A shared key can otherwise reuse models enabled only for another DAG's target.
+        if self.render_config.cache_identifier is not None and self.profile_config is not None:
+            cache_args.extend(
+                ["--profile", self.profile_config.profile_name, "--target", self.profile_config.target_name]
+            )
+
         logger.debug("Value of `dbt_ls_cache_key_args` for <%s>: %s", self.cache_key, cache_args)
         return cache_args
 

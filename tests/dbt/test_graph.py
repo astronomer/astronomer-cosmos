@@ -3140,6 +3140,32 @@ def test_dbt_ls_args(render_config, project_config, dbt_vars, expected_dbt_ls_ar
     assert graph.dbt_ls_args == expected_dbt_ls_args
 
 
+@pytest.mark.parametrize(
+    "profile,target,expected_hit",
+    [("sales", "dev", True), ("sales", "prod", False), ("other", "dev", False)],
+)
+def test_shared_dbt_ls_cache_checks_profile_and_target(tmp_path, monkeypatch, profile, target, expected_hit):
+    monkeypatch.setattr(settings, "enable_cache", True)
+    monkeypatch.setattr(settings, "enable_cache_dbt_ls", True)
+
+    def make_graph(profile_name, target_name):
+        return DbtGraph(
+            project=ProjectConfig(dbt_project_path=tmp_path),
+            profile_config=ProfileConfig(
+                profile_name=profile_name, target_name=target_name, profiles_yml_filepath=tmp_path / "profiles.yml"
+            ),
+            render_config=RenderConfig(cache_identifier="shared"),
+            cache_identifier="shared",
+        )
+
+    writer = make_graph("sales", "dev")
+    reader = make_graph(profile, target)
+    with patch("cosmos.dbt.graph.Variable") as variable:
+        writer.save_dbt_ls_cache(SAMPLE_DBT_LS_OUTPUT.read_text())
+        variable.get.return_value = variable.set.call_args.args[1]
+        assert reader.load_via_dbt_ls_cache() is expected_hit
+
+
 def test_dbt_ls_cache_key_args_sorts_envvars():
     project_config = ProjectConfig(env_vars={11: "November", 12: "December", 5: "May"})
     graph = DbtGraph(project=project_config)

@@ -115,3 +115,22 @@ def test_profile_env_vars(mock_clickhouse_conn: Connection) -> None:
     """Tests that the environment variables get set correctly."""
     profile_mapping = get_automatic_profile_mapping(mock_clickhouse_conn.conn_id, profile_args={})
     assert profile_mapping.env_vars == {"COSMOS_CONN_GENERIC_PASSWORD": mock_clickhouse_conn.password}
+
+
+@pytest.mark.parametrize("profile_args", [{}, {"password": ""}])
+def test_profile_without_password(profile_args: dict[str, str]) -> None:
+    """ClickHouse's default user has no password, so a connection without one is valid."""
+    conn = Connection(
+        conn_id="clickhouse_connection",
+        conn_type="generic",
+        host="my_host",
+        login="default",
+        schema="my_database",
+        extra='{"clickhouse": "True"}',
+    )
+
+    with patch("cosmos.profiles.base.BaseHook.get_connection", return_value=conn):
+        profile_mapping = get_automatic_profile_mapping("clickhouse_connection", profile_args)
+        assert isinstance(profile_mapping, ClickhouseUserPasswordProfileMapping)
+        assert "password" not in profile_mapping.profile
+        assert profile_mapping.env_vars == {}

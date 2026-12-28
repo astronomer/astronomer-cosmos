@@ -10,6 +10,10 @@ Breaking Changes
 * With ``openlineage-integration-common`` 1.37.0 or older, the datasets (assets) that ``ExecutionMode.LOCAL`` and ``ExecutionMode.VIRTUALENV`` emit for dbt models, seeds and snapshots are now named after their ``alias``, which is the relation dbt materializes, instead of their ``name``. **If a model has a version (``stg_users`` materialized as ``stg_users_v1``) or a custom ``alias``, its dataset URI changes to the name of the materialized table; update any DAG scheduled on the previous URI.** Previously, every version of a versioned model emitted the same dataset, without the version suffix. The OpenLineage events Cosmos emits use the same names. Datasets of sources keep their name. With ``openlineage-integration-common`` 1.38.0 or later, which already uses the alias, nothing changes. See #2525.
 * A ``select`` or ``exclude`` item with a misplaced or repeated ``+``, such as ``exposure:+my_exposure`` or ``++my_model``, now raises ``CosmosValueError`` when Cosmos applies the selection itself: with ``LoadMode.DBT_MANIFEST`` and ``LoadMode.CUSTOM``, including when ``LoadMode.AUTOMATIC`` uses one of them. **A DAG that imported before can now fail; move the** ``+`` **to the front, as in** ``+exposure:my_exposure``. Previously Cosmos ignored the item, so a statement with no other item matched every node. Whitespace at the end of a statement is now ignored too, so ``tag:x`` followed by a space matches the tagged nodes, where it matched nothing before: **an** ``exclude`` **written that way now removes them**. With ``LoadMode.DBT_LS``, dbt still applies the selection, and only one case changes: the same tag or path in both ``select`` and ``exclude`` now raises the existing error even if one of them ends with a space. See #3294.
 
+Behaviour Changes
+
+* ``path:`` selectors now also match a test through any of its parents when Cosmos applies the selection itself (``LoadMode.DBT_MANIFEST`` and ``LoadMode.CUSTOM``), wherever the test is defined. **With** ``LoadMode.DBT_MANIFEST``, **an** ``exclude`` **such as** ``exclude=["path:models/marts/core,resource_type:test"]`` **that used to miss tests defined outside the folder now removes them, so test tasks can disappear and task ids can change in an existing DAG**, for example from ``customers.run`` and ``customers.test`` to a single ``customers_run``. Other combinations with ``path:``, such as ``path:<folder>,tag:<tag>``, can also match more tests. See #3295.
+
 Features
 
 * Accept a Jinja template as the profile mapping ``conn_id``, rendered when each task runs, so the connection can come from a DAG param or ``dag_run.conf``. Supported with ``ExecutionMode.LOCAL``, ``VIRTUALENV`` and ``WATCHER``, and with ``AIRFLOW_ASYNC`` on BigQuery, by @tatiana in #3198
@@ -18,6 +22,7 @@ Features
 Bug Fixes
 
 * Under ``LoadMode.DBT_MANIFEST``, ``config.meta.<path>:<value>`` no longer matches a node whose meta value is a scalar before the end of the path, so ``config.meta.owner.team:a`` no longer matches a node with ``meta: {owner: a}``. As a result, ``select`` can drop such a node and ``exclude`` no longer removes it. dbt does not match it either, by @AHKSammich in #3293
+* ``path:`` selectors now select the tests of the models in the path, wherever the tests are defined, as ``dbt ls`` does. Previously, a test defined outside the path was only considered if it came from a file named ``schema.yml`` and had a single parent, and even then the test or its model could be dropped depending on the order of the nodes, by @AHKSammich in #3295
 * ``select`` and ``exclude`` items that Cosmos cannot parse, such as ``exposure:+my_exposure``, are no longer ignored when Cosmos applies the selection, by @AHKSammich in #3294
 
 1.16.1 (2026-12-17)

@@ -769,14 +769,16 @@ def test_replay_pod_logs_skips_empty_lines_and_forwards_follow():
     "error",
     [ApiException(status=500, reason="Internal Server Error"), HTTPError("connection reset")],
 )
-def test_replay_pod_logs_logs_warning_instead_of_raising_on_read_error(error):
+@patch("tenacity.nap.time.sleep")
+def test_replay_pod_logs_raises_after_retrying_transient_read_error(mock_sleep, error):
+    """Transient read errors retry (tenacity), then raise instead of silently dropping statuses."""
     op, callback = _replay_operator(read_side_effect=error)
 
-    _k8s_common.replay_pod_logs_through_callbacks(op, MagicMock())
+    with pytest.raises(AirflowException, match="failed after 3 attempt"):
+        _k8s_common.replay_pod_logs_through_callbacks(op, MagicMock())
 
     callback.progress_callback.assert_not_called()
-    op.log.warning.assert_called_once()
-    assert "will retry" not in op.log.warning.call_args.args[0]
+    assert mock_sleep.call_count == 2
 
 
 @patch("cosmos.settings.enable_watcher_reliable_retry", True)

@@ -29,7 +29,7 @@ from cosmos.operators.gcp_gke import (
 logger = get_logger(__name__)
 
 
-class DbtProducerWatcherGcpGkeOperator(DbtBuildGcpGkeOperator):
+class DbtProducerWatcherGcpGkeOperator(_k8s_common.DeferrableWatcherProducerMixin, DbtBuildGcpGkeOperator):
     template_fields: tuple[str, ...] = tuple(DbtBuildGcpGkeOperator.template_fields) + ("deferrable",)
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:

@@ -53,7 +53,7 @@ How to use
    End-users should install the dbt Fusion package themselves. An example of how to do this in Astro would be to add the following lines in your ``Dockerfile``:
 
    .. code-block:: dockerfile
-   
+
        RUN curl -fsSL https://public.cdn.getdbt.com/fs/install/install.sh | sh -s -- --update
 
 3. Update your ``DbtDag`` or ``DbtTaskGroup`` to use the dbt Fusion binary

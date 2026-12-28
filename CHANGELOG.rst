@@ -21,6 +21,7 @@ Features
 Bug Fixes
 
 * Accept the ``@`` graph operator before a selector method, such as ``@tag:nightly``, when Cosmos applies the selection itself (``LoadMode.DBT_MANIFEST`` and ``LoadMode.CUSTOM``). Previously it raised ``CosmosValueError``, including for YAML selectors with ``childrens_parents: true``, by @takaokensei in #3304
+* Under ``LoadMode.DBT_MANIFEST``, ``config.meta.<path>:<value>`` no longer matches a node whose meta value is a scalar before the end of the path, so ``config.meta.owner.team:a`` no longer matches a node with ``meta: {owner: a}``. As a result, ``select`` can drop such a node and ``exclude`` no longer removes it. dbt does not match it either, by @AHKSammich in #3293
 
 1.16.1 (2026-12-17)
 -------------------

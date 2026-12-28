@@ -24,9 +24,13 @@ Disabling individual types of cache in Cosmos is also possible, as explained bel
 Per-DAG cache settings
 ~~~~~~~~~~~~~~~~~~~~~~
 
-By default, Cosmos derives the cache identifier from the DAG ID and any task group IDs. It stores the
-local partial parse cache under the global :ref:`cache_dir` setting in a directory named after that identifier.
-You can override either value independently in :ref:`RenderConfig <render-config>`.
+By default, Cosmos derives the cache key from the DAG and task group IDs and stores local partial
+parse files under the global :ref:`cache_dir` setting. You can override either setting independently
+in :ref:`RenderConfig <render-config>`.
+
+For example, a DAG factory might run the same project on two schedules. Set ``cache_identifier`` to
+reuse the same ``dbt ls`` result. If this project needs more disk space, set ``cache_dir`` to a
+dedicated volume mounted on the scheduler and workers. Other projects keep the global cache root.
 
 .. code-block:: python
 
@@ -34,21 +38,27 @@ You can override either value independently in :ref:`RenderConfig <render-config
 
     from cosmos import RenderConfig
 
-    render_config = RenderConfig(
-        cache_identifier="sales", cache_dir=Path("/var/tmp/sales_cache")
-    )
+    render_config = RenderConfig(cache_identifier="sales", cache_dir=Path("/mnt/dbt-cache"))
 
-This configuration uses the key ``cosmos_cache__sales`` for ``dbt ls`` and YAML selectors. The scheduler and
-local tasks use ``/var/tmp/sales_cache/target/`` for partial parsing. Cosmos uses an explicit ``cache_dir`` as
-given, without appending the identifier.
+With this configuration, DAGs ``daily`` and ``weekly`` share the key ``cosmos_cache__sales`` for
+``dbt ls`` or YAML selectors. Concurrent parses keep their local files separate under
+``/mnt/dbt-cache/daily/target/`` and ``/mnt/dbt-cache/weekly/target/``. Cosmos always derives these
+subdirectories from the DAG and task group IDs, even when the cache key is shared.
 
 Identifiers can contain letters, digits, underscores, dots and hyphens. Empty names, ``.`` and ``..`` are invalid.
+Cosmos expands a leading ``~`` in ``cache_dir`` and rejects empty or relative paths.
 Neither option enables caching when ``AIRFLOW__COSMOS__ENABLE_CACHE=0`` is set.
 
 .. warning::
-    Two DAGs or task groups with the same ``cache_identifier`` share a cache entry. Either can replace the
-    other's cached results. Different ``cache_dir`` values separate only the local partial parse files.
-    For independent caches, use unique identifiers and leave ``cache_dir`` unset or choose distinct directories.
+    Share an identifier only for the same dbt project and identical configuration. With an explicit
+    identifier, Cosmos checks the profile and target names when validating the ``dbt ls`` cache.
+    Differences in these names, ``select``, ``exclude``, dbt vars or configured environment variables
+    can cause each DAG to rerun ``dbt ls`` and replace the other's entry. Use distinct identifiers in that case.
+
+    For Airflow Variables, ``delete_unused_dbt_cache`` checks only the DAG that last wrote the entry.
+    If that DAG becomes inactive, cleanup can delete an entry another DAG still reads. Conversely,
+    changing an identifier while the DAG remains active can leave the old Variable behind.
+    Delete the old Variable manually once no DAG uses it.
 
 Caching the dbt ls output
 ~~~~~~~~~~~~~~~~~~~~~~~~~

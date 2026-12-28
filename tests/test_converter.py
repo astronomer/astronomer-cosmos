@@ -1192,38 +1192,41 @@ def test_render_config_cache_overrides(tmp_path, monkeypatch, identifier, custom
 
     graph = group.dbt_graph
     expected_id = identifier or "orders__daily"
-    expected_dir = directory or settings.cache_dir / expected_id
+    expected_dir = (directory or settings.cache_dir) / "orders__daily"
     assert graph.cache_key == (f"cosmos_cache__{expected_id}" if enabled else "")
     assert graph.cache_dir == (expected_dir if enabled else None)
     assert build_graph.call_args.kwargs["task_args"]["cache_dir"] == graph.cache_dir
     assert graph.airflow_metadata["dag_id"] == "orders"
     assert graph.airflow_metadata["task_group_id"] == "daily"
-    if not enabled:
-        assert not expected_dir.exists()
+    if enabled:
+        assert (expected_dir / "target").is_dir()
+    else:
+        assert not directory.exists()
 
 
+@pytest.mark.parametrize("custom_root", [False, True])
 @patch("cosmos.settings.enable_cache", True)
 @patch("cosmos.converter.DbtGraph.load")
-def test_dags_with_same_cache_identifier_share_cache(mock_load, tmp_path):
-    def make_graph(dag_id, cache_dir=None):
+def test_dags_share_cache_key_but_keep_separate_partial_parse_files(mock_load, tmp_path, custom_root):
+    config = RenderConfig(cache_identifier="sales", cache_dir=tmp_path if custom_root else None)
+
+    def make_graph(dag_id):
         return DbtDag(
             dag_id=dag_id,
             start_date=datetime(2024, 1, 1),
             project_config=ProjectConfig(dbt_project_path=SAMPLE_DBT_PROJECT),
             profile_config=sample_profile_config,
-            render_config=RenderConfig(cache_identifier="sales", cache_dir=cache_dir),
+            render_config=config,
         ).dbt_graph
 
     daily = make_graph("daily")
     weekly = make_graph("weekly")
     assert daily.cache_key == weekly.cache_key == "cosmos_cache__sales"
-    assert daily.cache_dir == weekly.cache_dir == settings.cache_dir / "sales"
+    root = tmp_path if custom_root else settings.cache_dir
+    assert daily.cache_dir == root / "daily"
+    assert weekly.cache_dir == root / "weekly"
     assert daily.airflow_metadata["dag_id"] == "daily"
     assert weekly.airflow_metadata["dag_id"] == "weekly"
-
-    monthly = make_graph("monthly", tmp_path)
-    assert monthly.cache_key == daily.cache_key
-    assert monthly.cache_dir == tmp_path
 
 
 @patch("cosmos.settings.enable_cache", False)

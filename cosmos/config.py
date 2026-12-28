@@ -81,8 +81,8 @@ class RenderConfig:
     :param seed_rendering_behavior: Determines how seed nodes are rendered and run (ALWAYS, WHEN_SEED_CHANGES, RENDER_ONLY, NONE). Defaults to "ALWAYS", preserving the original Cosmos behaviour of always rendering and running seeds. WHEN_SEED_CHANGES is only supported for ExecutionMode.LOCAL, ExecutionMode.VIRTUALENV and ExecutionMode.AIRFLOW_ASYNC, and is incompatible with TestBehavior.BUILD. Under ExecutionMode.WATCHER, only ALWAYS is meaningful: a single dbt build runs seeds regardless of this setting.
     :param airflow_vars_to_purge_dbt_ls_cache: Specify Airflow variables that will affect the LoadMode.DBT_LS cache.
     :param airflow_vars_to_purge_dbt_yaml_selectors_cache: Specify Airflow variables that will affect the parsed manifest YamlSelectors cache.
-    :param cache_identifier: Override the cache identifier derived from the DAG and task group IDs.
-    :param cache_dir: Use this exact local directory for the partial parse cache instead of deriving it from the identifier.
+    :param cache_identifier: Override the cache key for dbt ls and YAML selectors.
+    :param cache_dir: Override the local partial parse cache root. Each DAG or task group keeps its own subdirectory.
     :param normalize_task_id: A callable that takes a dbt node as input and returns the task ID. This allows users to assign a custom node ID separate from the display name.
     :param normalize_task_display_name: A callable that takes a dbt node as input and returns the task display name. This allows users to assign a custom task display name separate from the node ID.
     :param should_detach_multiple_parents_tests: A boolean that allows users to decide whether to run tests with multiple parent dependencies in separate tasks.
@@ -121,7 +121,7 @@ class RenderConfig:
     cache_dir: Path | None = None
 
     def __post_init__(self, dbt_project_path: str | Path | None) -> None:
-        # The identifier also becomes a directory name under the configured cache root.
+        # The identifier also forms part of the remote cache path.
         if self.cache_identifier is not None and (
             self.cache_identifier in (".", "..") or not re.fullmatch(r"[\w.-]+", self.cache_identifier)
         ):
@@ -130,7 +130,9 @@ class RenderConfig:
                 "letters, digits, underscores, dots or hyphens."
             )
         if self.cache_dir is not None:
-            self.cache_dir = Path(self.cache_dir)
+            self.cache_dir = Path(self.cache_dir).expanduser()
+            if not self.cache_dir.is_absolute():
+                raise CosmosValueError("RenderConfig.cache_dir must be an absolute path.")
         if self.env_vars:
             warnings.warn(
                 "RenderConfig.env_vars is deprecated since Cosmos 1.3 and will be removed in Cosmos 2.0. Use ProjectConfig.env_vars instead.",

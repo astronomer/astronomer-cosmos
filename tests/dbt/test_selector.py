@@ -237,6 +237,35 @@ def test_select_nodes_by_select_config_meta_nested_property_with_children():
     assert selected == expected
 
 
+def test_select_nodes_by_select_config_meta_path_longer_than_the_meta_value():
+    """A meta path that continues past a scalar value does not match it, as in dbt."""
+    local_nodes = dict(sample_nodes)
+    scalar_owner_node = DbtNode(
+        unique_id=f"{DbtResourceType.MODEL.value}.{SAMPLE_PROJ_PATH.stem}.scalar_owner",
+        resource_type=DbtResourceType.MODEL,
+        depends_on=[],
+        path_base=SAMPLE_PROJ_PATH,
+        original_file_path=Path("gen1/models/scalar_owner.sql"),
+        tags=[],
+        config={"meta": {"owner": "team_a"}},
+    )
+    nested_owner_node = DbtNode(
+        unique_id=f"{DbtResourceType.MODEL.value}.{SAMPLE_PROJ_PATH.stem}.nested_owner",
+        resource_type=DbtResourceType.MODEL,
+        depends_on=[],
+        path_base=SAMPLE_PROJ_PATH,
+        original_file_path=Path("gen1/models/nested_owner.sql"),
+        tags=[],
+        config={"meta": {"owner": {"team": "team_a"}}},
+    )
+    local_nodes[scalar_owner_node.unique_id] = scalar_owner_node
+    local_nodes[nested_owner_node.unique_id] = nested_owner_node
+
+    selected = select_nodes(project_dir=SAMPLE_PROJ_PATH, nodes=local_nodes, select=["config.meta.owner.team:team_a"])
+
+    assert selected == {nested_owner_node.unique_id: nested_owner_node}
+
+
 def test_select_nodes_by_select_config_meta_nested_property_two_meta_values():
     local_nodes = dict(sample_nodes)
     someone_else_node = DbtNode(
@@ -886,7 +915,6 @@ def test_should_include_node_without_depends_on(selector_config):
         config={},
     )
     selector = NodeSelector({}, selector_config)
-    selector.visited_nodes = set()
     selector._should_include_node(node.unique_id, node)
 
 
@@ -1243,6 +1271,92 @@ def test_select_nodes_by_source_name():
     )
     expected = {source_node.unique_id: source_node}
     assert selected == expected
+
+
+_marts_customers = DbtNode(
+    unique_id=f"{DbtResourceType.MODEL.value}.{SAMPLE_PROJ_PATH.stem}.customers",
+    resource_type=DbtResourceType.MODEL,
+    depends_on=[],
+    path_base=SAMPLE_PROJ_PATH,
+    original_file_path=Path("models/marts/core/customers.sql"),
+    tags=[],
+    config={},
+)
+# Defined in models/marts/schema.yml, one folder above the model.
+_marts_customers_tests = [
+    DbtNode(
+        unique_id=f"{DbtResourceType.TEST.value}.{SAMPLE_PROJ_PATH.stem}.{name}_customers_id",
+        resource_type=DbtResourceType.TEST,
+        depends_on=[_marts_customers.unique_id],
+        path_base=SAMPLE_PROJ_PATH,
+        original_file_path=Path("models/marts/schema.yml"),
+        tags=[],
+        config={},
+    )
+    for name in ("not_null", "unique")
+]
+
+
+@pytest.mark.parametrize("model_first", [True, False], ids=["model_first", "tests_first"])
+def test_select_nodes_by_path_keeps_schema_yml_tests_regardless_of_order(model_first):
+    ordered = (
+        [_marts_customers, *_marts_customers_tests] if model_first else [*_marts_customers_tests, _marts_customers]
+    )
+    nodes = {node.unique_id: node for node in ordered}
+
+    selected = select_nodes(project_dir=SAMPLE_PROJ_PATH, nodes=nodes, select=["path:models/marts/core"])
+
+    assert set(selected) == set(nodes)
+
+
+_staging_orders = DbtNode(
+    unique_id=f"{DbtResourceType.MODEL.value}.{SAMPLE_PROJ_PATH.stem}.stg_orders",
+    resource_type=DbtResourceType.MODEL,
+    depends_on=[],
+    path_base=SAMPLE_PROJ_PATH,
+    original_file_path=Path("models/staging/stg_orders.sql"),
+    tags=[],
+    config={},
+)
+
+
+@pytest.mark.parametrize(
+    "depends_on, yaml_file",
+    [
+        ([_staging_orders.unique_id, _marts_customers.unique_id], "models/staging/schema.yml"),
+        ([_marts_customers.unique_id], "models/marts/_marts__models.yml"),
+        ([_marts_customers.unique_id], "models/marts/schema.yml"),
+        (["model.other_project.not_loaded", _marts_customers.unique_id], "models/marts/schema.yml"),
+    ],
+    ids=["relationships_test", "file_not_named_schema_yml", "schema_yml", "parent_not_in_nodes"],
+)
+def test_select_nodes_by_path_selects_tests_through_any_parent(depends_on, yaml_file):
+    test_node = DbtNode(
+        unique_id=f"{DbtResourceType.TEST.value}.{SAMPLE_PROJ_PATH.stem}.some_test",
+        resource_type=DbtResourceType.TEST,
+        depends_on=depends_on,
+        path_base=SAMPLE_PROJ_PATH,
+        original_file_path=Path(yaml_file),
+        tags=[],
+        config={},
+    )
+    nodes = {node.unique_id: node for node in [_marts_customers, _staging_orders, test_node]}
+
+    selected = select_nodes(
+        project_dir=SAMPLE_PROJ_PATH, nodes=nodes, select=["path:models/marts/core,resource_type:test"]
+    )
+
+    assert set(selected) == {test_node.unique_id}
+
+
+def test_select_nodes_exclude_path_and_resource_type_test_excludes_schema_yml_tests():
+    nodes = {node.unique_id: node for node in [_marts_customers, *_marts_customers_tests, _staging_orders]}
+
+    selected = select_nodes(
+        project_dir=SAMPLE_PROJ_PATH, nodes=nodes, exclude=["path:models/marts/core,resource_type:test"]
+    )
+
+    assert set(selected) == {_marts_customers.unique_id, _staging_orders.unique_id}
 
 
 def test_select_nodes_by_exposure_name():

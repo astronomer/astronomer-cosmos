@@ -44,6 +44,13 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
+# Has no trailing period because ``dbt_project_path_bundle_hint``, which may follow it, starts with one.
+MISSING_MANIFEST_HINT = (
+    ". The dbt manifest must exist at this path wherever the DAG is parsed (dbt writes it to `target/manifest.json` "
+    "by default). Run `dbt parse` or `dbt compile`, then deploy or upload the file to this path. If only some "
+    "deployments include it, this error can appear and disappear between them"
+)
+
 
 class CosmosConfigException(Exception):
     """
@@ -65,7 +72,7 @@ class RenderConfig:
     :param invocation_mode: If `LoadMode.DBT_LS` is used, define how dbt ls should be run: using dbtRunner (default) or Python subprocess.
     :param select: A list of dbt select arguments (e.g. 'config.materialized:incremental')
     :param exclude: A list of dbt exclude arguments (e.g. 'tag:nightly')
-    :param selector: Name of a dbt YAML selector to use for parsing. Only supported when using ``load_method=LoadMode.DBT_LS``.
+    :param selector: Name of a dbt YAML selector to use for parsing. Only supported when using ``load_method=LoadMode.DBT_LS`` or ``LoadMode.DBT_MANIFEST`` (since Cosmos 1.13).
     :param dbt_deps: (deprecated) Configure to run dbt deps when using dbt ls for dag parsing
     :param node_converters: a dictionary mapping a ``DbtResourceType`` into a callable. Users can control how to render dbt nodes in Airflow. Only supported when using ``load_method=LoadMode.DBT_MANIFEST`` or ``LoadMode.DBT_LS``.
     :param node_conversion_by_task_group: A boolean that allows users to do node conversion at the task group level instead of task level.  Defaults to True.
@@ -447,8 +454,11 @@ class ProjectConfig:
 
         for name, path in mandatory_paths.items():
             if path is None or not path.exists():
+                manifest_hint = MISSING_MANIFEST_HINT if name == "manifest" else ""
                 raise CosmosValueError(
-                    f"Could not find {name} at {path}" + dbt_project_path_bundle_hint(self.dbt_project_path)
+                    f"Could not find {name} at {path}"
+                    + manifest_hint
+                    + dbt_project_path_bundle_hint(self.dbt_project_path)
                 )
 
     def is_manifest_available(self) -> bool:

@@ -40,8 +40,8 @@ dedicated volume mounted on the scheduler and workers. Other projects keep the g
 
     render_config = RenderConfig(cache_identifier="sales", cache_dir=Path("/mnt/dbt-cache"))
 
-With this configuration, DAGs ``daily`` and ``weekly`` share the key ``cosmos_cache__sales`` for
-``dbt ls`` or YAML selectors. Concurrent parses keep their local files separate under
+With ``LoadMode.DBT_LS``, DAGs ``daily`` and ``weekly`` share the ``dbt ls`` result under the key
+``cosmos_cache__sales``. Concurrent parses keep their local files separate under
 ``/mnt/dbt-cache/daily/target/`` and ``/mnt/dbt-cache/weekly/target/``. Cosmos always derives these
 subdirectories from the DAG and task group IDs, even when the cache key is shared.
 
@@ -50,15 +50,24 @@ Cosmos expands a leading ``~`` in ``cache_dir`` and rejects empty or relative pa
 Neither option enables caching when ``AIRFLOW__COSMOS__ENABLE_CACHE=0`` is set.
 
 .. warning::
-    Share an identifier only for the same dbt project and identical configuration. With an explicit
-    identifier, Cosmos checks the profile and target names when validating the ``dbt ls`` cache.
-    Differences in these names, ``select``, ``exclude``, dbt vars or configured environment variables
-    can cause each DAG to rerun ``dbt ls`` and replace the other's entry. Use distinct identifiers in that case.
+    Share an identifier only across DAGs or task groups that parse the same dbt project with identical
+    settings. Avoid collisions with default identifiers. For example, if a ``DbtDag`` named ``sales``
+    uses its default identifier, choose a different identifier for the shared cache.
 
-    For Airflow Variables, ``delete_unused_dbt_cache`` checks only the DAG that last wrote the entry.
-    If that DAG becomes inactive, cleanup can delete an entry another DAG still reads. Conversely,
-    changing an identifier while the DAG remains active can leave the old Variable behind.
-    Delete the old Variable manually once no DAG uses it.
+    - Use the same load method because ``dbt ls`` and YAML selectors write to the same Airflow Variable
+      for a given identifier. One can overwrite the other's result.
+    - Use identical profile contents. For explicit identifiers, Cosmos checks the profile and target
+      names when validating the ``dbt ls`` cache. It does not compare the resolved profile contents.
+      Different ``profiles.yml`` files or different ``profile_args`` with ``enable_mock_profile=False``
+      can produce different node lists even when the names match. Use separate identifiers to avoid
+      rendering another DAG's nodes.
+    - Keep ``select``, ``exclude``, dbt vars and configured environment variables identical. Differences
+      can cause each DAG to rerun ``dbt ls`` and replace the other's entry.
+
+    Both ``delete_unused_dbt_cache`` (Airflow Variables) and ``delete_unused_dbt_remote_cache_files``
+    (remote files) use the ``dag_id`` of the last writer. If that DAG becomes inactive, cleanup can
+    delete an entry another DAG still reads. Changing an identifier while the writer stays active can
+    leave the old Variable or remote file behind. Remove it only after all DAGs have stopped using it.
 
 Caching the dbt ls output
 ~~~~~~~~~~~~~~~~~~~~~~~~~

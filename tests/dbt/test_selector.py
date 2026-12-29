@@ -2591,6 +2591,45 @@ def test_reference_to_yaml_selector_with_errors(definition):
         yaml_selectors.get_parsed("my_selector")
 
 
+def test_reference_to_yaml_selector_with_errors_names_the_selectors():
+    definitions = {
+        "changed": {"method": "state", "value": "modified"},
+        "alias": {"method": "selector", "value": "changed"},
+        "ci": {"union": [{"method": "selector", "value": "alias"}, {"method": "selector", "value": "alias"}]},
+    }
+    selectors = {name: {"name": name, "definition": value} for name, value in definitions.items()}
+    yaml_selectors = YamlSelectors.parse(selectors, lax_parsing_enabled=False)
+
+    errors = yaml_selectors.parsed["ci"]["errors"]
+    assert len(errors) == 1
+    assert errors[0].startswith(
+        "In referenced selector 'alias': In referenced selector 'changed': Unsupported selector method: 'state'"
+    )
+
+
+@pytest.mark.parametrize(
+    "excluded",
+    [
+        pytest.param({"method": "selector", "value": "nightly"}, id="reference"),
+        pytest.param(
+            {"method": "tag", "value": "nightly", "exclude": [{"method": "tag", "value": "slow"}]}, id="method"
+        ),
+    ],
+)
+def test_yaml_selector_exclude_inside_exclude(excluded):
+    """Ignoring the inner exclude would drop the nodes tagged both nightly and slow, which dbt keeps."""
+    definitions = {
+        "base": {"method": "tag", "value": "base"},
+        "nightly": {"method": "tag", "value": "nightly", "exclude": [{"method": "tag", "value": "slow"}]},
+        "ci": {"method": "selector", "value": "base", "exclude": [excluded]},
+    }
+    selectors = {name: {"name": name, "definition": value} for name, value in definitions.items()}
+    yaml_selectors = YamlSelectors.parse(selectors, lax_parsing_enabled=False)
+
+    with pytest.raises(CosmosValueError, match="An item of 'exclude' cannot have its own 'exclude'"):
+        yaml_selectors.get_parsed("ci")
+
+
 def test_reference_to_yaml_selector_with_exclude():
     """The exclude next to a reference is added to the one of the other selector, which stays the same."""
     definitions = {

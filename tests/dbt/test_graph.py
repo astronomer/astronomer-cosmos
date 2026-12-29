@@ -41,6 +41,7 @@ from cosmos.dbt.graph import (
 )
 from cosmos.dbt.runner import is_dbt_v2
 from cosmos.dbt.selector import YamlSelectors
+from cosmos.exceptions import CosmosValueError
 from cosmos.profiles import PostgresUserPasswordProfileMapping
 
 DBT_PROJECTS_ROOT_DIR = Path(__file__).parent.parent.parent / "dev/dags/dbt"
@@ -940,6 +941,55 @@ def test_load_via_manifest_with_selectors_and_missing_selector(enable_lax_select
         assert "Check logs" in error_message
     else:
         assert "Check logs" not in error_message
+
+
+@pytest.mark.parametrize(
+    "metadata, expected_message",
+    [
+        ({"dbt_version": "1.11.17"}, None),
+        ({"dbt_version": "1.12.0b1"}, "Graph operators are not supported"),
+        ({"dbt_version": "2.0.0-preview.1"}, "Graph operators are not supported"),
+        ({"dbt_version": "unknown"}, "Graph operators are not supported"),
+        ({}, "Graph operators are not supported"),
+        (None, "Graph operators are not supported"),
+    ],
+)
+def test_load_via_manifest_selector_reference_keys_depend_on_dbt_version(tmp_path, metadata, expected_message):
+    """dbt 1.11 and older ignore ``exclude`` and graph operators next to ``method: selector``."""
+    staging = {"method": "path", "value": "models/staging"}
+    reference = {"method": "selector", "value": "staging"}
+    definitions = {
+        "staging": staging,
+        "with_exclude": {**reference, "exclude": [{"method": "resource_type", "value": "test"}]},
+        "with_operator": {"union": [{**reference, "children": True}]},
+    }
+    manifest = json.loads(SAMPLE_MANIFEST_SELECTORS.read_text())
+    manifest["metadata"] = metadata
+    manifest["selectors"] = {name: {"name": name, "definition": value} for name, value in definitions.items()}
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest))
+
+    def load(selector):
+        project_path = DBT_PROJECTS_ROOT_DIR / DBT_PROJECT_NAME
+        dbt_graph = DbtGraph(
+            project=ProjectConfig(dbt_project_path=project_path, manifest_path=manifest_path),
+            execution_config=ExecutionConfig(dbt_project_path=project_path),
+            render_config=RenderConfig(load_method=LoadMode.DBT_MANIFEST, selector=selector),
+        )
+        dbt_graph.load_from_dbt_manifest()
+        return set(dbt_graph.filtered_nodes)
+
+    nodes = load("staging")
+    without_tests = {node_id for node_id in nodes if not node_id.startswith("test.")}
+    assert without_tests < nodes
+
+    if expected_message:
+        assert load("with_exclude") == without_tests
+        with pytest.raises(CosmosValueError, match=expected_message):
+            load("with_operator")
+    else:
+        assert load("with_exclude") == nodes
+        assert load("with_operator") == nodes
 
 
 def test_load_via_manifest_with_selectors():
@@ -3304,7 +3354,7 @@ def test_save_yaml_selectors_cache(mock_variable_set, mock_datetime, tmp_dbt_pro
     hash_dir, hash_selectors, hash_impl = version.split(",")
 
     assert hash_selectors == "43303af03e84e3b51fbfcf598261fae4"
-    assert hash_impl == "3f18225fc9747dd084c7a4c811c804fa"
+    assert hash_impl == "d5b43d79383812fe7e5c8a775abc2a31"
 
     if sys.platform == "darwin":
         # macOS has historically produced a different directory hash than Linux; the hash below is the

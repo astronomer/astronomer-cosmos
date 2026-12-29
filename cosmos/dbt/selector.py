@@ -902,6 +902,21 @@ def retrieve_by_label(statement_list: list[str], label: str) -> set[str]:
     return label_values
 
 
+def remove_ignored_selector_reference_keys(definition: Any) -> Any:
+    """
+    Return a copy of a YAML selector definition in which references to other selectors only have ``method`` and ``value``.
+
+    dbt 1.11 and older ignore the other keys of a reference, such as ``exclude`` and ``children``.
+    """
+    if isinstance(definition, list):
+        return [remove_ignored_selector_reference_keys(item) for item in definition]
+    if not isinstance(definition, dict):
+        return definition
+    if definition.get("method") == "selector":
+        return {key: value for key, value in definition.items() if key in ("method", "value")}
+    return {key: remove_ignored_selector_reference_keys(value) for key, value in definition.items()}
+
+
 class YamlSelectors:
     """
     Parses and manages dbt YAML selector definitions from the manifest.
@@ -1201,9 +1216,12 @@ class YamlSelectors:
         errors.extend(definition_errors)
 
         for exclusion in exclusions:
-            excl, _, parse_errors = cls._parse_from_definition(exclusion, cache=cache)
+            excl, nested_exclude, parse_errors = cls._parse_from_definition(exclusion, cache=cache)
             exclude.extend(excl)
             errors.extend(parse_errors)
+            if nested_exclude:
+                # dbt keeps these nodes, but a list of statements to exclude cannot express that.
+                errors.append(f"An item of 'exclude' cannot have its own 'exclude': {exclusion}")
 
         return (exclude, errors)
 
@@ -1369,15 +1387,15 @@ class YamlSelectors:
             if sel_def not in cache:
                 errors.append(f"Existing selector definition for {sel_def} not found.")
                 return ([], [], errors)
-            include, exclude, errors = cache[sel_def]
+            include, exclude, reference_errors = cache[sel_def]
+            errors = [f"In referenced selector '{sel_def}': {error}" for error in reference_errors]
             if "exclude" in definition:
                 definition_exclude, excl_errors = cls._parse_exclusions(definition, cache=cache)
-                exclude, errors = exclude + definition_exclude, errors + excl_errors
+                exclude = exclude + definition_exclude
+                errors.extend(excl_errors)
             # dbt applies graph operators to the nodes the other selector selects, which a statement cannot express.
             if any(definition.get(operator) for operator in ("parents", "children", "childrens_parents")):
-                errors = errors + [
-                    f"Graph operators are not supported in a reference to another selector ('{sel_def}')."
-                ]
+                errors.append(f"Graph operators are not supported in a reference to another selector ('{sel_def}').")
             return (include, exclude, errors)
         elif "method" in definition and "value" in definition:
             dct = definition
@@ -1520,6 +1538,7 @@ class YamlSelectors:
             selector_definition = definition["definition"]
 
             select, exclude, parse_errors = cls._parse_from_definition(selector_definition, cache=cache, rootlevel=True)
+            parse_errors = list(dict.fromkeys(parse_errors))  # the same selector can be referenced more than once
 
             result[selector_name] = {
                 "select": select if select else None,

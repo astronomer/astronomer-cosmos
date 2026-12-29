@@ -54,8 +54,6 @@ How to use
 
    .. code-block:: dockerfile
 
-       USER root
-       RUN apt install -y curl
        RUN curl -fsSL https://public.cdn.getdbt.com/fs/install/install.sh | sh -s -- --update
 
 3. Update your ``DbtDag`` or ``DbtTaskGroup`` to use the dbt Fusion binary

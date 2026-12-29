@@ -12,11 +12,17 @@ Breaking Changes
 Behaviour Changes
 
 * When Cosmos applies the selection itself (``LoadMode.DBT_MANIFEST`` and ``LoadMode.CUSTOM``), a statement with commas now selects only the nodes that match every item, even if the items use the same method, as in dbt. Previously, ``path:models/staging,path:models/marts`` selected the nodes of both folders, and ``config.tags:daily,config.tags:finance`` used only the last tag. **A** ``select`` **that repeats a method can now select fewer nodes, so tasks can disappear from an existing DAG, and an** ``exclude`` **that repeats one can remove fewer nodes, so tasks can appear.** To match any of the values, use separate items, such as ``["path:models/staging", "path:models/marts"]``. Each item now also matches the tests of its nodes, so ``group:finance,resource_type:test`` selects the tests of the models in the group instead of nothing. See #694.
+* ``path:`` selectors now also match a test through any of its parents when Cosmos applies the selection itself (``LoadMode.DBT_MANIFEST`` and ``LoadMode.CUSTOM``), wherever the test is defined. **With** ``LoadMode.DBT_MANIFEST``, **an** ``exclude`` **such as** ``exclude=["path:models/marts/core,resource_type:test"]`` **that used to miss tests defined outside the folder now removes them, so test tasks can disappear and task ids can change in an existing DAG**, for example from ``customers.run`` and ``customers.test`` to a single ``customers_run``. Other combinations with ``path:``, such as ``path:<folder>,tag:<tag>``, can also match more tests. See #3295.
 
 Features
 
 * Accept a Jinja template as the profile mapping ``conn_id``, rendered when each task runs, so the connection can come from a DAG param or ``dag_run.conf``. Supported with ``ExecutionMode.LOCAL``, ``VIRTUALENV`` and ``WATCHER``, and with ``AIRFLOW_ASYNC`` on BigQuery, by @tatiana in #3198
 * Add the ``[cosmos] emit_assets`` Airflow setting (``AIRFLOW__COSMOS__EMIT_ASSETS``), the default for whether Cosmos operators emit Airflow Assets (Datasets in Airflow 2), so emission can be turned off across a whole deployment. Defaults to ``True``, so nothing changes unless it is set, by @vincentpwls in #3238
+
+Bug Fixes
+
+* Under ``LoadMode.DBT_MANIFEST``, ``config.meta.<path>:<value>`` no longer matches a node whose meta value is a scalar before the end of the path, so ``config.meta.owner.team:a`` no longer matches a node with ``meta: {owner: a}``. As a result, ``select`` can drop such a node and ``exclude`` no longer removes it. dbt does not match it either, by @AHKSammich in #3293
+* ``path:`` selectors now select the tests of the models in the path, wherever the tests are defined, as ``dbt ls`` does. Previously, a test defined outside the path was only considered if it came from a file named ``schema.yml`` and had a single parent, and even then the test or its model could be dropped depending on the order of the nodes, by @AHKSammich in #3295
 
 1.16.1 (2026-12-17)
 -------------------

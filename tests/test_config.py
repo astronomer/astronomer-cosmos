@@ -275,6 +275,27 @@ def test_validate_project_missing_no_bundle_hint_on_airflow2():
     assert err_info.value.args[0] == "Could not find dbt_project.yml at /tmp/dbt_project.yml"
 
 
+@pytest.mark.parametrize(
+    "airflow_version, expect_bundle_hint",
+    [
+        (Version("3.0.0"), True),
+        (Version("2.11.0"), False),
+    ],
+)
+def test_validate_project_missing_manifest_explains_how_to_generate_it(airflow_version, expect_bundle_hint):
+    """A missing manifest error says how to generate the file, and keeps the DAG-bundle hint where it applies."""
+    manifest_path = DBT_PROJECTS_ROOT_DIR / "target/does_not_exist.json"
+    project_config = ProjectConfig(dbt_project_path=DBT_PROJECTS_ROOT_DIR, manifest_path=manifest_path)
+    with patch("cosmos.dbt.project.AIRFLOW_VERSION", airflow_version), patch("cosmos.settings.in_astro", False):
+        with pytest.raises(CosmosValueError) as err_info:
+            project_config.validate_project()
+    message = err_info.value.args[0]
+    assert message.startswith(f"Could not find manifest at {manifest_path}. The dbt manifest must exist")
+    assert "`dbt parse` or `dbt compile`" in message
+    assert "appear and disappear between them" in message
+    assert ("Path(__file__).parent" in message) is expect_bundle_hint
+
+
 def test_validate_project_one_of_multiple_models_paths_missing_fails():
     """
     When multiple models_relative_paths are configured, validate_project should fail if any one of them

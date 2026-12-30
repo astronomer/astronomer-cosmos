@@ -94,3 +94,25 @@ def test_extra_gcp_fields(mock_bigquery_conn_extra_gcp: Connection):
         "threads": 1,
     }
     assert profile_mapping.profile == expected
+
+
+def test_execution_project(mock_bigquery_conn: Connection):
+    """execution_project is optional, read from the connection extra and overridden by profile_args."""
+    conn = mock_bigquery_conn
+    profile_mapping = GoogleCloudOauthProfileMapping(conn, {})
+    assert "execution_project" not in profile_mapping.profile
+
+    conn.extra = json.dumps({**conn.extra_dejson, "execution_project": "exec_project"})
+    assert profile_mapping.profile["execution_project"] == "exec_project"
+
+    profile_mapping.profile_args = {"execution_project": "args_project"}
+    assert profile_mapping.profile["execution_project"] == "args_project"
+
+
+def test_execution_project_missing_from_param_mapping(mock_bigquery_conn: Connection):
+    """A subclass may override ``airflow_param_mapping`` without ``execution_project``."""
+
+    class CustomProfileMapping(GoogleCloudOauthProfileMapping):
+        airflow_param_mapping = {"project": "extra.project", "dataset": "extra.dataset"}
+
+    assert "execution_project" not in CustomProfileMapping(mock_bigquery_conn, {}).profile

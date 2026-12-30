@@ -33,6 +33,7 @@ from cosmos import settings
 from cosmos.config import ProfileConfig
 from cosmos.constants import AIRFLOW_VERSION
 from cosmos.dataset import get_dataset_alias_name
+from cosmos.dbt.project import _resolve_profiles_yml_env_var, environ
 from cosmos.exceptions import CosmosValueError
 from cosmos.operators.local import AbstractDbtLocalBase, render_templated_conn_id
 from cosmos.settings import remote_target_path, remote_target_path_conn_id
@@ -216,9 +217,23 @@ class DbtRunAirflowAsyncBigqueryOperator(BigQueryInsertJobOperator, AbstractDbtL
             self.log.info("SQL file download completed in %.2f seconds.", elapsed_time)
             return sql  # type: ignore[no-any-return]
 
+    def _set_project_id_from_profile(self) -> None:
+        """
+        Run the BigQuery job in the ``execution_project`` of the dbt profile, as dbt does.
+
+        A ``project_id`` given by the user takes precedence. Without either, ``BigQueryInsertJobOperator`` uses the
+        project of the Airflow connection.
+        """
+        if self.project_id is None and self.profile_config.profile_mapping is not None:
+            execution_project = self.profile_config.profile_mapping.profile.get("execution_project") or ""
+            # dbt renders ``env_var()`` with the operator ``env`` applied on top of the worker environment
+            with environ(self.env or {}):
+                self.project_id = _resolve_profiles_yml_env_var(execution_project) or None
+
     def execute(self, context: Context, **kwargs: Any) -> None:
         if self.async_context.get("run_id") is None:
             self.async_context["run_id"] = context["run_id"]
+        self._set_project_id_from_profile()
         if settings.enable_setup_async_task:
 
             if settings.upload_sql_to_xcom:
@@ -270,6 +285,9 @@ class DbtRunAirflowAsyncBigqueryOperator(BigQueryInsertJobOperator, AbstractDbtL
         """
         if self.async_context.get("run_id") is None:
             self.async_context["run_id"] = context["run_id"]
+        # Airflow rebuilds the operator after deferral. For OpenLineage, Google provider 18.1.0 and later
+        # look the job up in ``project_id``
+        self._set_project_id_from_profile()
 
         job_id = super().execute_complete(context=context, event=event)
         self.log.info("Configuration is %s", str(self.configuration))

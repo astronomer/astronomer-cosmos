@@ -182,3 +182,16 @@ def test_transform_keyfile_json_missing_secret_key(missing_secret_key: str):
 
     with pytest.raises(CosmosValueError, match=expected_cosmos_error):
         profile_mapping.transform_keyfile_json(keyfile_json)
+
+
+def test_execution_project(mock_bigquery_conn_with_dict: Connection):
+    """execution_project is optional, read from the connection extra and overridden by profile_args."""
+    conn = mock_bigquery_conn_with_dict
+    profile_mapping = GoogleCloudServiceAccountDictProfileMapping(conn, {})
+    assert "execution_project" not in profile_mapping.profile
+
+    conn.extra = json.dumps({**conn.extra_dejson, "execution_project": "exec_project"})
+    assert profile_mapping.profile["execution_project"] == "exec_project"
+
+    profile_mapping.profile_args = {"execution_project": "args_project"}
+    assert profile_mapping.profile["execution_project"] == "args_project"

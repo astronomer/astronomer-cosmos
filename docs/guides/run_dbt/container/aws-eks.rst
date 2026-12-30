@@ -8,6 +8,12 @@ It uses the `EKSPodOperator <https://airflow.apache.org/docs/apache-airflow-prov
 to run the dbt commands. You need to provide the ``cluster_name`` in your operator_args to connect to the AWS EKS cluster.
 
 
+Airflow Assets
+~~~~~~~~~~~~~~
+
+``ExecutionMode.AWS_EKS`` emits per-model Airflow Assets (Datasets in Airflow 2) in both synchronous and deferrable mode, under the same conditions as ``ExecutionMode.KUBERNETES`` (see :ref:`kubernetes-known-limitations`). The URI reflects the manifest and ``ProfileConfig`` Airflow sees, so generate the manifest for the same target, environment variables and project version that the pod image runs.
+
+
 Example DAG
 
 .. code-block:: python

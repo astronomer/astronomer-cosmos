@@ -324,7 +324,8 @@ Execution modes:
 - ``WATCHER``, ``WATCHER_KUBERNETES`` and ``WATCHER_GCP_GKE`` read the keys from the dbt event that reports the node as finished, and the producer passes them to the consumer with the node status. The adapter response is only in a debug-level dbt event, so these events do not have the adapter keys.
 - When a ``WATCHER`` consumer builds its node itself, for example on a retry or after dbt skipped the node for an upstream failure, the build runs like ``LOCAL`` and its event has every key of that build, the adapter keys included. A ``WATCHER_KUBERNETES`` or ``WATCHER_GCP_GKE`` consumer builds it in a pod, so that event has no metadata. A try never emits the same asset twice. When the build itself emits no asset, for example a seed that OpenLineage reports no outputs for, the consumer emits the assets that the producer reported, without metadata. A try emits no event only when the consumer also has no asset URIs from the producer, as before this change: for example a ``WATCHER_KUBERNETES`` or ``WATCHER_GCP_GKE`` consumer whose retry starts after the producer ended, because it then does not read the node status that holds the asset URIs.
 - In ``AIRFLOW_ASYNC``, a model task that runs its SQL as a BigQuery job emits its asset without metadata, because the SQL does not run through dbt. The other tasks, such as seeds and snapshots, run like ``LOCAL`` and their events have the same keys.
-- ``KUBERNETES``, ``DOCKER`` and the other container modes do not emit assets.
+- ``KUBERNETES``, ``AWS_EKS`` and ``GCP_GKE`` emit assets from the manifest relation metadata (see :ref:`kubernetes-known-limitations`). These assets do not carry dbt run metadata.
+- ``DOCKER`` and the other container modes do not emit assets.
 
 Airflow versions:
 

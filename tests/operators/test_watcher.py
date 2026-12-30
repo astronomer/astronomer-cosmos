@@ -46,6 +46,7 @@ from cosmos.operators._watcher.state import (
     safe_xcom_push,
 )
 from cosmos.operators._watcher.triggerer import WatcherEventReason, WatcherTrigger
+from cosmos.operators.local import DbtRunLocalOperator
 from cosmos.operators.watcher import (
     DbtBuildWatcherOperator,
     DbtConsumerWatcherSensor,
@@ -3487,6 +3488,10 @@ def test_dbt_dag_with_watcher_freshness_callback_excludes_model():
     The consumer sensor for the excluded model reads the pre-set XCom and raises
     AirflowSkipException. All other models run normally.
 
+    altered_jaffle_shop sets ``meta.cosmos.profile_config`` on every seed, so under WATCHER
+    ``orders`` runs outside the producer as a concrete operator. That task reads the same pre-set
+    XCom before running dbt and is skipped too.
+
     Pre-loads seeds via a local DbtDag first so that dbt source freshness can query
     raw_orders (which has a freshness block in altered_jaffle_shop).
     """
@@ -3530,7 +3535,9 @@ def test_dbt_dag_with_watcher_freshness_callback_excludes_model():
     assert outcome.state == DagRunState.SUCCESS
 
     tis = {ti.task_id: ti for ti in outcome.get_task_instances()}
-    # orders was returned by the callback → excluded from dbt build → sensor reads "skipped" XCom
+    # Seed profile overrides pull orders out of the producer. Its concrete task still honours the callback.
+    assert isinstance(watcher_dag.task_dict["orders_run"], DbtRunLocalOperator)
+    # orders was returned by the callback → excluded from dbt build → its task reads the "skipped" XCom
     assert tis["orders_run"].state == "skipped"
     # other models are unaffected and succeed
     assert tis["customers_run"].state == "success"

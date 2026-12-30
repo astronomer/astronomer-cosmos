@@ -11,6 +11,7 @@ Breaking Changes
 
 Behaviour Changes
 
+* When Cosmos applies the selection itself (``LoadMode.DBT_MANIFEST`` and ``LoadMode.CUSTOM``), a statement with commas now selects only the nodes that match every item, even if the items use the same method, as in dbt. Previously, ``path:models/staging,path:models/marts`` selected the nodes of both folders, and ``config.tags:daily,config.tags:finance`` used only the last tag. **A** ``select`` **that repeats a method can now select fewer nodes, so tasks can disappear from an existing DAG, and an** ``exclude`` **that repeats one can remove fewer nodes, so tasks can appear.** To match any of the values, use separate items, such as ``["path:models/staging", "path:models/marts"]``. Each item now also matches the tests of its nodes, so ``group:finance,resource_type:test`` selects the tests of the models in the group instead of nothing. See #694.
 * ``path:`` selectors now also match a test through any of its parents when Cosmos applies the selection itself (``LoadMode.DBT_MANIFEST`` and ``LoadMode.CUSTOM``), wherever the test is defined. **With** ``LoadMode.DBT_MANIFEST``, **an** ``exclude`` **such as** ``exclude=["path:models/marts/core,resource_type:test"]`` **that used to miss tests defined outside the folder now removes them, so test tasks can disappear and task ids can change in an existing DAG**, for example from ``customers.run`` and ``customers.test`` to a single ``customers_run``. Other combinations with ``path:``, such as ``path:<folder>,tag:<tag>``, can also match more tests. See #3295.
 
 Features

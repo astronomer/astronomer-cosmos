@@ -36,16 +36,27 @@ dedicated volume mounted on the scheduler and workers. Other projects keep the g
 
     from pathlib import Path
 
-    from cosmos import RenderConfig
+    from cosmos import LoadMode, RenderConfig
 
-    render_config = RenderConfig(cache_identifier="sales", cache_dir=Path("/mnt/dbt-cache"))
+    render_config = RenderConfig(
+        load_method=LoadMode.DBT_LS,
+        cache_identifier="sales",
+        cache_dir=Path("/mnt/dbt-cache"),
+    )
 
 With ``LoadMode.DBT_LS``, DAGs ``daily`` and ``weekly`` share the ``dbt ls`` result under the key
 ``cosmos_cache__sales``. Concurrent parses keep their local files separate under
 ``/mnt/dbt-cache/daily/target/`` and ``/mnt/dbt-cache/weekly/target/``. Cosmos always derives these
 subdirectories from the DAG and task group IDs, even when the cache key is shared.
 
+If two sets of IDs produce the same subdirectory, use different ``cache_dir`` roots. For example,
+the DAG ``orders__daily`` and the task group ``daily`` in the DAG ``orders`` both use ``orders__daily/``.
+Changing ``cache_identifier`` alone leaves that path unchanged.
+
 Identifiers can contain letters, digits, underscores, dots and hyphens. Empty names, ``.`` and ``..`` are invalid.
+Airflow Variable keys allow 250 characters, leaving 236 for an explicit identifier after the
+``cosmos_cache__`` prefix. This limit does not apply to remote cache files.
+
 Cosmos expands a leading ``~`` in ``cache_dir`` and rejects empty or relative paths.
 Neither option enables caching when ``AIRFLOW__COSMOS__ENABLE_CACHE=0`` is set.
 
@@ -60,7 +71,8 @@ Neither option enables caching when ``AIRFLOW__COSMOS__ENABLE_CACHE=0`` is set.
       names when validating the ``dbt ls`` cache. It does not compare the resolved profile contents.
       Different ``profiles.yml`` files or different ``profile_args`` with ``enable_mock_profile=False``
       can produce different node lists even when the names match. Use separate identifiers to avoid
-      rendering another DAG's nodes.
+      rendering another DAG's nodes. If you update the shared profile without changing its name or
+      target name, clear the cached ``dbt ls`` result or switch to a new identifier before the next parse.
     - Keep ``select``, ``exclude``, dbt vars and configured environment variables identical. Differences
       can cause each DAG to rerun ``dbt ls`` and replace the other's entry.
 

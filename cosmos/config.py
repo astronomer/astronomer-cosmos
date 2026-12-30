@@ -82,7 +82,7 @@ class RenderConfig:
     :param airflow_vars_to_purge_dbt_ls_cache: Specify Airflow variables that will affect the LoadMode.DBT_LS cache.
     :param airflow_vars_to_purge_dbt_yaml_selectors_cache: Specify Airflow variables that will affect the parsed manifest YamlSelectors cache.
     :param cache_identifier: Override the cache key for dbt ls and YAML selectors.
-    :param cache_dir: Override the local partial parse cache root. Each DAG or task group keeps its own subdirectory.
+    :param cache_dir: Override the local partial parse cache root. Cosmos derives the subdirectory from the DAG and task group IDs.
     :param normalize_task_id: A callable that takes a dbt node as input and returns the task ID. This allows users to assign a custom node ID separate from the display name.
     :param normalize_task_display_name: A callable that takes a dbt node as input and returns the task display name. This allows users to assign a custom task display name separate from the node ID.
     :param should_detach_multiple_parents_tests: A boolean that allows users to decide whether to run tests with multiple parent dependencies in separate tasks.

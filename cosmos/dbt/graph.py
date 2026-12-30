@@ -17,6 +17,7 @@ from subprocess import PIPE, Popen
 from typing import TYPE_CHECKING, Any
 
 from airflow.models import Variable
+from airflow.models.base import ID_LEN
 
 try:
     import orjson
@@ -69,6 +70,7 @@ from cosmos.dbt.project import (
     remove_dags_folder_from_pythonpath,
 )
 from cosmos.dbt.selector import YamlSelectors, get_nodes_from_subset, select_node_ids, select_nodes
+from cosmos.exceptions import CosmosValueError
 from cosmos.fs import _calculate_file_checksum
 from cosmos.log import get_logger
 
@@ -715,6 +717,16 @@ class DbtGraph:
         logger.debug("Value of `dbt_yaml_selectors_cache_key` for <%s>: %s", self.cache_key, cache_args)
         return cache_args
 
+    @property
+    def _cache_variable_key(self) -> str:
+        """Check explicit identifiers only when the cache uses an Airflow Variable."""
+        if self.render_config.cache_identifier is not None and len(self.cache_key) > ID_LEN:
+            limit = ID_LEN - len(cache.VAR_KEY_CACHE_PREFIX)
+            raise CosmosValueError(
+                f"RenderConfig.cache_identifier must be at most {limit} characters when using Airflow Variables."
+            )
+        return self.cache_key
+
     def _log_concurrent_cache_write(self, cache_name: str) -> None:
         """Log a benign duplicate-key race when concurrently writing the cache Variable.
 
@@ -744,7 +756,7 @@ class DbtGraph:
             from airflow.sdk.exceptions import AirflowRuntimeError
         except ImportError:
             try:
-                Variable.set(self.cache_key, cache_dict, serialize_json=True)
+                Variable.set(self._cache_variable_key, cache_dict, serialize_json=True)
             except IntegrityError:
                 self._log_concurrent_cache_write(cache_name)
             return
@@ -757,7 +769,7 @@ class DbtGraph:
         )
         cache_specific_workaround = "" if is_yaml_cache else ", using LoadMode.DBT_MANIFEST"
         try:
-            Variable.set(self.cache_key, cache_dict, serialize_json=True)
+            Variable.set(self._cache_variable_key, cache_dict, serialize_json=True)
         except IntegrityError:
             self._log_concurrent_cache_write(cache_name)
         except AirflowRuntimeError as e:
@@ -838,7 +850,7 @@ class DbtGraph:
             cache_dict = (
                 self._get_dbt_ls_remote_cache(remote_cache_dir)
                 if remote_cache_dir
-                else Variable.get(self.cache_key, deserialize_json=True)
+                else Variable.get(self._cache_variable_key, deserialize_json=True)
             )
         except tuple(airflow_variable_exceptions):
             return cache_dict
@@ -1245,7 +1257,7 @@ class DbtGraph:
             cache_dict = (
                 self._get_yaml_selectors_remote_cache(remote_cache_dir)
                 if remote_cache_dir
-                else Variable.get(self.cache_key, deserialize_json=True)
+                else Variable.get(self._cache_variable_key, deserialize_json=True)
             )
         except tuple(airflow_variable_exceptions):
             return cache_dict

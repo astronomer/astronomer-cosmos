@@ -15,8 +15,9 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from airflow.models import Variable
+from airflow.models.base import ID_LEN
 
-from cosmos import settings
+from cosmos import cache, settings
 from cosmos.config import CosmosConfigException, ExecutionConfig, ProfileConfig, ProjectConfig, RenderConfig
 from cosmos.constants import (
     _AIRFLOW3_MAJOR_VERSION,
@@ -41,6 +42,7 @@ from cosmos.dbt.graph import (
 )
 from cosmos.dbt.runner import is_dbt_v2
 from cosmos.dbt.selector import YamlSelectors
+from cosmos.exceptions import CosmosValueError
 from cosmos.profiles import PostgresUserPasswordProfileMapping
 
 DBT_PROJECTS_ROOT_DIR = Path(__file__).parent.parent.parent / "dev/dags/dbt"
@@ -3164,6 +3166,61 @@ def test_shared_dbt_ls_cache_checks_profile_and_target(tmp_path, monkeypatch, pr
         writer.save_dbt_ls_cache(SAMPLE_DBT_LS_OUTPUT.read_text())
         variable.get.return_value = variable.set.call_args.args[1]
         assert reader.load_via_dbt_ls_cache() is expected_hit
+
+
+def test_explicit_identifier_respects_airflow_variable_key_limit(tmp_path):
+    limit = ID_LEN - len(cache.VAR_KEY_CACHE_PREFIX)
+
+    def make_graph(identifier):
+        return DbtGraph(
+            project=ProjectConfig(dbt_project_path=tmp_path),
+            render_config=RenderConfig(cache_identifier=identifier),
+            cache_identifier=identifier,
+        )
+
+    with (
+        patch("cosmos.dbt.graph._configure_remote_cache_dir", return_value=None),
+        patch("cosmos.dbt.graph.Variable") as variable,
+    ):
+        graph = make_graph("x" * limit)
+        graph.save_dbt_ls_cache("output")
+        assert len(variable.set.call_args.args[0]) == ID_LEN
+        variable.get.return_value = variable.set.call_args.args[1]
+        assert graph.get_dbt_ls_cache()["dbt_ls"] == "output"
+
+        oversized = make_graph("x" * (limit + 1))
+        for read in (oversized.get_dbt_ls_cache, oversized.get_yaml_selectors_cache):
+            with pytest.raises(CosmosValueError, match=f"cache_identifier.*{limit}"):
+                read()
+        with pytest.raises(CosmosValueError, match=f"cache_identifier.*{limit}"):
+            oversized.save_dbt_ls_cache("output")
+        variable.get.assert_called_once()
+        variable.set.assert_called_once()
+
+
+def test_derived_identifier_still_passes_through_to_airflow(tmp_path):
+    identifier = "x" * (ID_LEN - len(cache.VAR_KEY_CACHE_PREFIX) + 1)
+    graph = DbtGraph(project=ProjectConfig(dbt_project_path=tmp_path), cache_identifier=identifier)
+    with (
+        patch("cosmos.dbt.graph._configure_remote_cache_dir", return_value=None),
+        patch("cosmos.dbt.graph.Variable.get", return_value={}) as get_variable,
+    ):
+        graph.get_dbt_ls_cache()
+        get_variable.assert_called_once_with(cache.create_cache_key(identifier), deserialize_json=True)
+
+
+def test_remote_cache_does_not_apply_airflow_variable_key_limit(tmp_path):
+    identifier = "x" * (ID_LEN - len(cache.VAR_KEY_CACHE_PREFIX) + 1)
+    graph = DbtGraph(
+        project=ProjectConfig(dbt_project_path=tmp_path),
+        render_config=RenderConfig(cache_identifier=identifier),
+        cache_identifier=identifier,
+    )
+    remote_dir = tmp_path / "remote"
+    (remote_dir / graph.cache_key).mkdir(parents=True)
+    with patch("cosmos.dbt.graph._configure_remote_cache_dir", return_value=remote_dir):
+        graph.save_dbt_ls_cache("output")
+        assert graph.get_dbt_ls_cache()["dbt_ls"] == "output"
 
 
 def test_dbt_ls_cache_key_args_sorts_envvars():

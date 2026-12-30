@@ -24,7 +24,7 @@ The ``RenderConfig`` class takes the following arguments:
 - ``env_vars``: (available in v1.2.5, use``ProjectConfig.env_vars`` for v1.3.0 onwards) A dictionary of environment variables for rendering. Only supported when using ``load_method=LoadMode.DBT_LS``.
 - ``dbt_project_path``: Configures the DBT project location accessible on their airflow controller for DAG rendering - Required when using ``load_method=LoadMode.DBT_LS`` or ``load_method=LoadMode.CUSTOM``
 - ``cache_identifier`` overrides the key for ``dbt ls`` and YAML selectors. Share it only across identical dbt configurations. See :ref:`Per-DAG cache settings <render-config-cache>`.
-- ``cache_dir`` overrides the local partial parse cache root. Pass an absolute ``pathlib.Path``. Cosmos keeps a separate subdirectory for each DAG or task group.
+- ``cache_dir`` overrides the local partial parse cache root. Pass an absolute ``pathlib.Path``. Cosmos derives the subdirectory from the DAG and task group IDs.
 - ``airflow_vars_to_purge_dbt_ls_cache``: (new in v1.5) Specify Airflow variables that will affect the ``LoadMode.DBT_LS`` cache. See :ref:`Caching <caching>` for more information.
 - ``airflow_vars_to_purge_dbt_yaml_selectors_cache``: (new in v1.13) Specify Airflow variables that will affect the YAML selectors cache when using selectors with ``LoadMode.DBT_MANIFEST``. See :ref:`Caching <caching>` for more information.
 - ``source_rendering_behavior``: Determines how source nodes are rendered when using cosmos default source node rendering (ALL, NONE, WITH_TESTS_OR_FRESHNESS). Defaults to "NONE" (since Cosmos 1.6). See :ref:`Source Nodes Rendering <managing-sources>` for more information.

@@ -1229,6 +1229,42 @@ def test_dags_share_cache_key_but_keep_separate_partial_parse_files(mock_load, t
     assert weekly.airflow_metadata["dag_id"] == "weekly"
 
 
+def test_dags_reuse_yaml_selectors_with_shared_identifier(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "enable_cache", True)
+    monkeypatch.setattr(settings, "enable_cache_dbt_yaml_selectors", True)
+    config = RenderConfig(
+        load_method=LoadMode.DBT_MANIFEST, selector="staging_models", cache_identifier="sales", cache_dir=tmp_path
+    )
+
+    def make_dag(dag_id):
+        return DbtDag(
+            dag_id=dag_id,
+            start_date=datetime(2024, 1, 1),
+            project_config=ProjectConfig(
+                dbt_project_path=DBT_PROJECTS_PROJ_WITH_DEPS_DIR,
+                manifest_path=SAMPLE_DBT_PROJECT / "manifest_selectors.json",
+                install_dbt_deps=False,
+            ),
+            profile_config=sample_profile_config,
+            render_config=config,
+        )
+
+    with (
+        patch("cosmos.dbt.graph._configure_remote_cache_dir", return_value=None),
+        patch("cosmos.dbt.graph.Variable") as variable,
+    ):
+        variable.get.return_value = {}
+        daily = make_dag("daily")
+        assert variable.set.call_args.args[0] == "cosmos_cache__sales"
+        variable.get.return_value = variable.set.call_args.args[1].copy()
+        with patch.object(DbtGraph, "parse_yaml_selectors") as parse:
+            weekly = make_dag("weekly")
+        variable.get.assert_called_with("cosmos_cache__sales", deserialize_json=True)
+        parse.assert_not_called()
+        variable.set.assert_called_once()
+    assert daily.task_ids and set(daily.task_ids) == set(weekly.task_ids)
+
+
 @patch("cosmos.settings.enable_cache", False)
 @patch("cosmos.config.ProjectConfig.validate_project")
 @patch("cosmos.converter.validate_initial_user_config")

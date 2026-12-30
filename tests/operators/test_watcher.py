@@ -36,6 +36,7 @@ from cosmos.constants import (
 from cosmos.dbt.graph import DbtNode
 from cosmos.dbt.runner import is_dbt_v2
 from cosmos.exceptions import CosmosValueError
+from cosmos.hooks.subprocess import FullOutputSubprocessResult
 from cosmos.operators._watcher.aggregation import TestResultSummary
 from cosmos.operators._watcher.base import store_compiled_sql_for_model
 from cosmos.operators._watcher.state import (
@@ -537,6 +538,45 @@ def test_dbt_producer_watcher_operator_registers_backup_callbacks():
     op2 = DbtProducerWatcherOperator(project_dir=".", profile_config=None, on_retry_callback=_user_cb)
     composed = _norm(op2.on_retry_callback)
     assert _user_cb in composed and _backup_xcom_to_variable in composed
+
+
+def test_dbt_producer_watcher_operator_handle_exception_subprocess_does_not_dump_full_output(caplog):
+    """The producer must not re-log the whole dbt output on failure: each line was already logged by the
+    ``process_log_line`` callback. The failing nodes must still be surfaced in the raised exception."""
+    caplog.set_level(logging.DEBUG)
+    op = DbtProducerWatcherOperator(project_dir=".", profile_config=None)
+    full_output = [
+        json.dumps({"info": {"level": "info", "msg": "1 of 2 START sql table model public.my_model"}}),
+        json.dumps({"info": {"level": "info", "msg": "1 of 2 OK created sql table model public.my_model"}}),
+        "20:30:02  Failure in test not_null_my_model_id (models/schema.yml)",
+        "20:30:02    Got 5 results, configured to fail if != 0",
+    ]
+    result = FullOutputSubprocessResult(exit_code=1, output=full_output[-1], full_output=full_output)
+
+    with pytest.raises(AirflowException) as err_context:
+        op.handle_exception_subprocess(result)
+
+    message = str(err_context.value)
+    assert "non-zero exit code 1" in message
+    assert "not_null_my_model_id" in message
+    assert "Got 5 results, configured to fail if != 0" in message
+    assert not [record for record in caplog.records if record.levelno >= logging.ERROR]
+    assert "START sql table model" not in caplog.text
+
+
+def test_dbt_producer_watcher_operator_handle_exception_subprocess_skip_exit_code():
+    op = DbtProducerWatcherOperator(project_dir=".", profile_config=None, skip_exit_code=99)
+    result = FullOutputSubprocessResult(exit_code=99, output="", full_output=[])
+
+    with pytest.raises(AirflowSkipException, match="exit code 99"):
+        op.handle_exception_subprocess(result)
+
+
+def test_dbt_producer_watcher_operator_handle_exception_subprocess_success():
+    op = DbtProducerWatcherOperator(project_dir=".", profile_config=None)
+    result = FullOutputSubprocessResult(exit_code=0, output="", full_output=["done"])
+
+    assert op.handle_exception_subprocess(result) is None
 
 
 def test_dbt_producer_watcher_operator_preserves_default_args_failure_callback():

@@ -23,6 +23,7 @@ Bug Fixes
 * Under ``LoadMode.DBT_MANIFEST``, ``config.meta.<path>:<value>`` no longer matches a node whose meta value is a scalar before the end of the path, so ``config.meta.owner.team:a`` no longer matches a node with ``meta: {owner: a}``. As a result, ``select`` can drop such a node and ``exclude`` no longer removes it. dbt does not match it either, by @AHKSammich in #3293
 * ``path:`` selectors now select the tests of the models in the path, wherever the tests are defined, as ``dbt ls`` does. Previously, a test defined outside the path was only considered if it came from a file named ``schema.yml`` and had a single parent, and even then the test or its model could be dropped depending on the order of the nodes, by @AHKSammich in #3295
 * Include ``ProfileConfig.profile_name`` and ``ProfileConfig.target_name`` in the ``dbt ls`` cache key, so Cosmos no longer reuses a graph cached for another target. Every existing ``dbt ls`` cache entry is rebuilt once after upgrading, so each DAG runs ``dbt ls`` once, by @aoelvp94 in #3184
+* Fix ``ExecutionMode.AIRFLOW_ASYNC`` model tasks not finding their compiled SQL when the project directory name differs from the ``name`` in ``dbt_project.yml``. The SQL is now looked up by the node's package name, by @neo-bumblebee-ai in #3279
 
 1.16.1 (2026-12-17)
 -------------------

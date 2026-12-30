@@ -22,6 +22,9 @@ _QUERY_TAG_RE = re.compile(
     r"alter\s+session\s+set\s+query_tag\s*=\s*(?:'(?P<sq>(?:\\'|[^'])*)'|\"(?P<dq>(?:\\\"|[^\"])*)\")",
     re.IGNORECASE,
 )
+# Session directives that can sit between a query_tag set and model work (USE WAREHOUSE,
+# other ALTER SESSION). Not treated as "model work" for query_tag selection.
+_SESSION_OR_EMPTY_STMT_RE = re.compile(r"^(?:alter\s+session|use)\b", re.IGNORECASE)
 
 try:
     from airflow.providers.snowflake.operators.snowflake import SnowflakeSqlApiOperator
@@ -602,16 +605,50 @@ def _configure_snowflake_async_op_args(async_op_obj: Any, **kwargs: Any) -> Any:
     return async_op_obj
 
 
-def _extract_query_tag_from_sql(sql: str) -> str | None:
-    """Return the last ``ALTER SESSION SET query_tag`` value in ``sql``, if any."""
-    matches = list(_QUERY_TAG_RE.finditer(sql or ""))
-    if not matches:
-        return None
-    groups = matches[-1].groupdict()
+def _query_tag_value_from_match(match: re.Match[str]) -> str | None:
+    groups = match.groupdict()
     raw = groups.get("sq") if groups.get("sq") is not None else groups.get("dq")
     if raw is None:
         return None
     return raw.replace("\\'", "'").replace('\\"', '"')
+
+
+def _span_has_model_work(span: str) -> bool:
+    """True when ``span`` contains SQL beyond session directives / comments."""
+    cleaned = re.sub(r"/\*.*?\*/", " ", span, flags=re.DOTALL)
+    cleaned = re.sub(r"--[^\n]*", " ", cleaned)
+    for part in cleaned.split(";"):
+        statement = " ".join(part.split())
+        if not statement:
+            continue
+        if _SESSION_OR_EMPTY_STMT_RE.match(statement):
+            continue
+        return True
+    return False
+
+
+def _extract_query_tag_from_sql(sql: str) -> str | None:
+    """Return the query_tag in effect while model work runs.
+
+    dbt's real order is ``set model_tag`` → work → ``set profile_tag`` (restore from
+    ``unset_query_tag``). The SQL API accepts one ``parameters.query_tag`` per request,
+    so we must not pick the trailing restore. Prefer the last tag that still has
+    non-session SQL after it (covers custom ``set_query_tag`` macros that retag
+    mid-model before more work).
+    """
+    matches = list(_QUERY_TAG_RE.finditer(sql or ""))
+    if not matches:
+        return None
+    work_tag: str | None = None
+    for index, match in enumerate(matches):
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(sql)
+        tag = _query_tag_value_from_match(match)
+        if tag is not None and _span_has_model_work(sql[match.end() : end]):
+            work_tag = tag
+    if work_tag is not None:
+        return work_tag
+    # Session-only SQL (no work after any tag): keep the first set, not a trailing restore.
+    return _query_tag_value_from_match(matches[0])
 
 
 def _parse_relation_from_sql(sql: str) -> dict[str, str]:

@@ -1156,6 +1156,36 @@ def test_extract_query_tag_from_sql():
     assert _extract_query_tag_from_sql("select 1") is None
 
 
+def test_extract_query_tag_prefers_tag_in_effect_during_model_work():
+    """dbt sets the model tag, runs work, then restores the profile tag via unset_query_tag."""
+    from cosmos.operators._asynchronous.snowflake import _extract_query_tag_from_sql
+
+    # Statement order captured from dbt-snowflake when both profile and model query_tag are set.
+    sql = """
+alter session set query_tag = 'model_tag';
+use warehouse COMPUTE_WH;
+create or replace table analytics.cosmos.m_tag as (
+    select 1 as id
+);
+alter session set query_tag = 'profile_tag';
+"""
+    assert _extract_query_tag_from_sql(sql) == "model_tag"
+
+
+def test_extract_query_tag_custom_macro_retag_before_more_work():
+    """A custom set_query_tag that retags before more work should use the later work tag."""
+    from cosmos.operators._asynchronous.snowflake import _extract_query_tag_from_sql
+
+    sql = """
+alter session set query_tag = 'phase_a';
+insert into audit values ('a');
+alter session set query_tag = 'phase_b';
+create or replace table m as select 1 as id;
+alter session set query_tag = 'profile_tag';
+"""
+    assert _extract_query_tag_from_sql(sql) == "phase_b"
+
+
 def test_setup_mock_flush_rewrites_single_captured_statement(tmp_path):
     """A single captured write that differs from dbt's stored run SQL must be kept."""
     pytest.importorskip("dbt.adapters.snowflake")

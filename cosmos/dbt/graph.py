@@ -17,6 +17,7 @@ from subprocess import PIPE, Popen
 from typing import TYPE_CHECKING, Any
 
 from airflow.models import Variable
+from packaging.version import InvalidVersion, Version
 
 try:
     import orjson
@@ -68,7 +69,13 @@ from cosmos.dbt.project import (
     has_non_empty_dependencies_file,
     remove_dags_folder_from_pythonpath,
 )
-from cosmos.dbt.selector import YamlSelectors, get_nodes_from_subset, select_node_ids, select_nodes
+from cosmos.dbt.selector import (
+    YamlSelectors,
+    get_nodes_from_subset,
+    remove_ignored_selector_reference_keys,
+    select_node_ids,
+    select_nodes,
+)
 from cosmos.fs import _calculate_file_checksum
 from cosmos.log import get_logger
 
@@ -485,6 +492,19 @@ def parse_dbt_ls_output(project_path: Path | None, ls_stdout: str) -> dict[str, 
                 nodes[node.unique_id] = node
                 logger.debug("Parsed dbt resource `%s` of type `%s`", node.unique_id, node.resource_type)
     return nodes
+
+
+def _ignores_keys_of_selector_references(manifest: dict[str, Any]) -> bool:
+    """
+    Check if the manifest comes from dbt 1.11 or older, which ignore ``exclude`` and graph operators next to
+    ``method: selector``. A manifest without a valid version is treated like one from a newer dbt.
+    """
+    metadata = manifest.get("metadata")
+    try:
+        version = Version(metadata["dbt_version"])  # type: ignore[index]
+    except (InvalidVersion, KeyError, TypeError):
+        return False
+    return version.release[:2] < (1, 12)  # unlike a comparison of versions, 1.12.0b1 counts as 1.12
 
 
 def _build_dbt_node_from_manifest_resource(
@@ -1407,6 +1427,9 @@ class DbtGraph:
                 if TYPE_CHECKING:
                     assert self.project.manifest_path is not None  # pragma: no cover
                 raise CosmosLoadDbtException(f"Selectors not found in manifest file `{self.project.manifest_path}`")
+
+            if _ignores_keys_of_selector_references(manifest):
+                selector_definitions = remove_ignored_selector_reference_keys(selector_definitions)
 
             yaml_selectors = self.load_parsed_selectors(selector_definitions)
             selections = yaml_selectors.get_parsed(self.render_config.selector)

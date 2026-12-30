@@ -274,9 +274,13 @@ Cosmos distinguishes between two types of errors when parsing YAML selectors:
 
   - Unsupported selector methods (e.g., ``method: "state"``, ``method: "package"``)
   - Invalid graph operator configurations (e.g., non-integer depth values)
+  - Graph operators in a reference to another selector (e.g., ``method: "selector"`` with ``children: true``), with a manifest from dbt 1.12 or later
+  - An ``exclude`` inside another ``exclude``, including the one of a selector that is itself excluded
+  - References to a selector that is defined later, or with a wildcard (e.g., ``value: "nightly_*"``), although dbt 1.12 accepts them
   - Invalid selector logic (e.g., multiple root keys in a definition)
 
   These errors are collected during parsing but only raised when you attempt to retrieve the selector using ``get_parsed(selector_name)``.
   This allows the manifest to be loaded successfully even if some selectors have definition errors, enabling you to work with valid selectors while debugging invalid ones.
 
 If a selector has multiple definition errors, they will all be reported together in a formatted error message when accessing the selector.
+This includes the errors of the selectors that it refers to with ``method: selector``, which start with the name of the selector they come from.

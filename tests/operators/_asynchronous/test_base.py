@@ -183,6 +183,37 @@ def test_setup_run_subprocess_writes_mock_script_module(tmp_path, mock_super_run
     mock_super_run_subprocess.assert_called_once()
 
 
+def test_setup_run_subprocess_mock_script_injection_is_idempotent(tmp_path, mock_super_run_subprocess):
+    """Reusing virtualenv_dir must not stack duplicate install() lines on the dbt entrypoint."""
+    dbt_bin = tmp_path / "dbt"
+    dbt_bin.write_text("#!/usr/bin/env python\nprint('dbt')\n", encoding="utf-8")
+    py_bin = tmp_path / "python"
+    py_bin.write_text("", encoding="utf-8")
+
+    mock_module = MagicMock()
+    mock_module._SNOWFLAKE_SETUP_ASYNC_MOCK_SCRIPT = "def install():\n    pass\n"
+
+    profile_config = MagicMock(spec=ProfileConfig)
+    profile_config.get_profile_type.return_value = "snowflake"
+    op = SetupAsyncOperator(
+        task_id="test_task",
+        project_dir="/tmp",
+        profile_config=profile_config,
+    )
+    op._py_bin = str(py_bin)
+
+    inject_line = (
+        "import _cosmos_snowflake_setup_async_mock as _cosmos_setup_async_mock; _cosmos_setup_async_mock.install()\n"
+    )
+    with patch("cosmos.operators._asynchronous.importlib.import_module", return_value=mock_module):
+        op.run_subprocess(["dbt", "run"], {}, "/tmp")
+        op.run_subprocess(["dbt", "run"], {}, "/tmp")
+
+    dbt_contents = dbt_bin.read_text(encoding="utf-8")
+    assert dbt_contents.count(inject_line) == 1
+    assert mock_super_run_subprocess.call_count == 2
+
+
 def test_setup_execute(mock_operator_params):
     op = SetupAsyncOperator(**mock_operator_params)
 

@@ -160,8 +160,10 @@ For Snowflake:
 
 **Snowflake** — use a Snowflake Airflow connection that the SQL API can authenticate
 (key-pair JWT or OAuth; password alone is not enough for the SQL API).
-``ProfileMapping`` still maps password or key-pair connections for the setup/compile step.
-See also ``dev/dags/example_snowflake_async.py``:
+Use ``SnowflakePrivateKeyPemProfileMapping`` when the connection Extra has
+``private_key_content``, or ``SnowflakePrivateKeyFilePemProfileMapping`` when it
+has ``private_key_file``. See also ``dev/dags/example_snowflake_async.py``.
+CI sets ``DBT_ADAPTER_VERSION`` from the dbt matrix; the default below is for local runs:
 
 .. code-block:: python
 
@@ -169,12 +171,20 @@ See also ``dev/dags/example_snowflake_async.py``:
     from datetime import datetime
     from pathlib import Path
 
-    from cosmos import DbtDag, ExecutionConfig, ExecutionMode, ProfileConfig, ProjectConfig
+    from cosmos import (
+        DbtDag,
+        ExecutionConfig,
+        ExecutionMode,
+        ProfileConfig,
+        ProjectConfig,
+        RenderConfig,
+    )
+    from cosmos.constants import TestBehavior
     from cosmos.profiles import SnowflakePrivateKeyPemProfileMapping
 
     DEFAULT_DBT_ROOT_PATH = Path(__file__).resolve().parent / "dbt"
     DBT_ROOT_PATH = Path(os.getenv("DBT_ROOT_PATH", DEFAULT_DBT_ROOT_PATH))
-    DBT_ADAPTER_VERSION = os.getenv("DBT_ADAPTER_VERSION", "1.9")
+    DBT_ADAPTER_VERSION = os.getenv("DBT_ADAPTER_VERSION", "1.12.6")
 
     cosmos_async_snowflake_dag = DbtDag(
         project_config=ProjectConfig(DBT_ROOT_PATH / "snowflake_async"),
@@ -195,14 +205,15 @@ See also ``dev/dags/example_snowflake_async.py``:
             execution_mode=ExecutionMode.AIRFLOW_ASYNC,
             async_py_requirements=[f"dbt-snowflake=={DBT_ADAPTER_VERSION}"],
         ),
+        render_config=RenderConfig(test_behavior=TestBehavior.AFTER_EACH),
         schedule=None,
         start_date=datetime(2025, 1, 1),
         catchup=False,
         dag_id="cosmos_async_snowflake_dag",
         operator_args={
             "install_deps": True,
-            "full_refresh": True,
-            "virtualenv_dir": "dbt_venv",
+            # Prefer an absolute virtualenv_dir when reusing a venv; relative paths resolve
+            # from the worker cwd while dbt runs under a temp project directory.
             # Optional: exact MULTI_STATEMENT_COUNT (default 0 = variable / multi-statement OK)
             # "statement_count": 0,
         },
@@ -258,9 +269,11 @@ This will:
     }
 
 **Snowflake** — create a Snowflake connection that the SQL API accepts. Prefer
-key-pair auth (``private_key_content`` or ``private_key_file`` in the connection
-Extra). Password alone is enough for the setup/compile path through dbt, but not
-for the deferrable ``SnowflakeSqlApiOperator`` model tasks.
+key-pair auth in the connection Extra: ``private_key_content`` with
+``SnowflakePrivateKeyPemProfileMapping``, or ``private_key_file`` with
+``SnowflakePrivateKeyFilePemProfileMapping``. Password alone is enough for the
+setup/compile path through dbt, but not for the deferrable
+``SnowflakeSqlApiOperator`` model tasks.
 
 
 7. Execute the DAG
@@ -306,7 +319,7 @@ Limitations
 
 5. **async_py_requirements parameter required**: If you're using the default approach of having a setup task, you must specify the necessary dbt adapter Python requirements based on your profile type for the async execution mode in the ``ExecutionConfig`` of your ``DbtDag`` or ``DbtTaskGroup``. The example DAG below provides guidance on this.
 
-6. **Creation of new isolated virtual environment for each task run**: By default, the ``SetupAsyncOperator`` creates and executes within a new isolated virtual environment for each task run, which can cause performance issues. To reuse an existing virtual environment, use the ``virtualenv_dir`` parameter within the ``operator_args`` of the ``DbtDag``. We have observed that for ``dbt-bigquery``, the ``SetupAsyncOperator`` executes approximately 30% faster when reusing an existing virtual environment, particularly for transformations that take around 10 minutes to complete.
+6. **Creation of new isolated virtual environment for each task run**: By default, the ``SetupAsyncOperator`` creates and executes within a new isolated virtual environment for each task run, which can cause performance issues. To reuse an existing virtual environment, use the ``virtualenv_dir`` parameter within the ``operator_args`` of the ``DbtDag``. Pass an **absolute** path: a relative ``virtualenv_dir`` is resolved from the worker's current working directory, while dbt runs under a temporary project directory, so the reused ``dbt`` binary may not be found. We have observed that for ``dbt-bigquery``, the ``SetupAsyncOperator`` executes approximately 30% faster when reusing an existing virtual environment, particularly for transformations that take around 10 minutes to complete.
 
 7. **Performance degradation when uploading to remote object location**: Even though it is possible to upload the SQL files to a remote object location by setting environment variables, it is slow. We observed that this introduces a significant overhead in the execution time (500s for 129 models).
 
@@ -316,10 +329,12 @@ Limitations
 
 10. **Incremental models (Snowflake)**: Table, view, and incremental models are supported when the incremental strategy is ``merge`` (including ``tmp_relation_type`` ``table`` or ``transient``), ``delete+insert``, ``append``, or ``insert_overwrite``, and ``on_schema_change`` is the default ``ignore``. Setup async sends read-only metadata statements to Snowflake so incremental reruns compile as incremental, and it records the full multi-statement run SQL (temporary relation, transaction, merge or equivalent, cleanup, and model pre-/post-hooks) for the SQL API. The following are rejected with a clear error during setup: ``incremental_strategy='microbatch'``, ``on_schema_change`` values other than ``ignore``, and materializations other than ``table``, ``view``, and ``incremental``.
 
-11. **Multi-statement SQL (Snowflake)**: The Snowflake SQL API accepts multiple statements in one request when ``MULTI_STATEMENT_COUNT`` is set. Cosmos defaults ``statement_count=0`` (variable count), so multi-statement compiled SQL can run in a single deferrable task. You can pass an exact ``statement_count`` via ``operator_args`` when preferred. Some SQL API commands remain unsupported (for example ``PUT`` / ``GET`` / certain ``CALL`` forms); see the Snowflake SQL API docs.
+11. **Schema creation (Snowflake)**: Setup async does not run ``CREATE SCHEMA`` / ``CREATE DATABASE`` against the warehouse (those statements are mocked like other writes). Cosmos captures them during setup and prepends them to each model's compiled SQL so the deferrable SQL API task can create a missing target schema. Prefer including seeds or another local task that creates the schema when that fits your project; the prepended DDL covers projects that only have async model tasks.
 
-12. **Snowflake SQL API authentication**: ``SnowflakeSqlApiOperator`` authenticates with key-pair JWT or OAuth (not username/password alone). Use a key-pair (or OAuth) Airflow Snowflake connection for the deferrable run tasks. Password-based ``ProfileMapping`` still works for the setup/compile path that talks to Snowflake through dbt.
+12. **Multi-statement SQL (Snowflake)**: The Snowflake SQL API accepts multiple statements in one request when ``MULTI_STATEMENT_COUNT`` is set. Cosmos defaults ``statement_count=0`` (variable count), so multi-statement compiled SQL can run in a single deferrable task. You can pass an exact ``statement_count`` via ``operator_args`` when preferred. Some SQL API commands remain unsupported (for example ``PUT`` / ``GET`` / certain ``CALL`` forms); see the Snowflake SQL API docs.
 
-13. **Project directory name must match the dbt project name**: The model tasks look for the SQL compiled by the ``SetupAsyncOperator`` under the name of the dbt project directory, while dbt writes it under the ``name`` in ``dbt_project.yml``. When the two differ, the model tasks fail to find the SQL, as described in the issue `#3218 <https://github.com/astronomer/astronomer-cosmos/issues/3218>`_. Until this is fixed, name the dbt project directory after the ``name`` in ``dbt_project.yml``.
+13. **Snowflake SQL API authentication**: ``SnowflakeSqlApiOperator`` authenticates with key-pair JWT or OAuth (not username/password alone). Use a key-pair (or OAuth) Airflow Snowflake connection for the deferrable run tasks. Match the profile mapping to the Extra field: ``SnowflakePrivateKeyPemProfileMapping`` for ``private_key_content``, ``SnowflakePrivateKeyFilePemProfileMapping`` for ``private_key_file``. Password-based ``ProfileMapping`` still works for the setup/compile path that talks to Snowflake through dbt.
+
+14. **Project directory name must match the dbt project name**: The model tasks look for the SQL compiled by the ``SetupAsyncOperator`` under the name of the dbt project directory, while dbt writes it under the ``name`` in ``dbt_project.yml``. When the two differ, the model tasks fail to find the SQL, as described in the issue `#3218 <https://github.com/astronomer/astronomer-cosmos/issues/3218>`_. Until this is fixed, name the dbt project directory after the ``name`` in ``dbt_project.yml``.
 
 For a comparison between different Cosmos execution modes, please, check the :ref:`execution-modes-comparison` section.

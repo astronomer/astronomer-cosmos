@@ -606,6 +606,19 @@ def test_setup_mock_classifies_writes_as_not_read_only(snowflake_setup_mock_ns, 
     assert snowflake_setup_mock_ns["is_read_only"](sql) is False
 
 
+@pytest.mark.parametrize(
+    "sql, expected",
+    [
+        ("create schema if not exists ANALYTICS.COSMOS", True),
+        ("CREATE DATABASE FOO", True),
+        ("create table x as select 1", False),
+        ("create or replace temporary view x as select 1", False),
+    ],
+)
+def test_setup_mock_detects_schema_ddl(snowflake_setup_mock_ns, sql, expected):
+    assert snowflake_setup_mock_ns["is_schema_ddl"](sql) is expected
+
+
 def _model(unique_id: str, materialization: str, config: dict[str, Any] | None = None) -> MagicMock:
     model = MagicMock()
     model.unique_id = unique_id
@@ -695,3 +708,60 @@ def test_setup_mock_does_not_execute_writes(sql):
     assert recorded == []
     assert response._message == "mock_snowflake_adapter_response" or "mock" in str(response)
     assert len(table) == 0
+
+
+def test_setup_mock_prepends_schema_ddl_to_run_sql(tmp_path):
+    """CREATE SCHEMA mocked during setup is prepended to each model run file on flush."""
+    pytest.importorskip("dbt.adapters.snowflake")
+    from dbt.adapters.snowflake.connections import SnowflakeConnectionManager
+    from dbt.contracts.graph.nodes import ParsedNode
+    from dbt.task.run import ModelRunner
+
+    run_sql = tmp_path / "run" / "events.sql"
+    run_sql.parent.mkdir(parents=True)
+    run_sql.write_text("create or replace table events as select 1 as id;\n", encoding="utf-8")
+
+    namespace = _load_snowflake_setup_async_mock_namespace()
+
+    def fake_connection_execute(self, sql, auto_begin=False, fetch=None, limit=None):
+        return ("real_response", "real_table")
+
+    def fake_model_runner_execute(self, model, adapter):
+        # Runs under the install() wrapper, so model unique_id is on the thread-local.
+        SnowflakeConnectionManager.execute(self, "create or replace table events as select 1 as id")
+
+    def fake_write_node(self, project_root, compiled_path, compiled_code):
+        return None
+
+    original_execute = SnowflakeConnectionManager.execute
+    original_model_runner = ModelRunner.execute
+    original_write_node = ParsedNode.write_node
+    SnowflakeConnectionManager.execute = fake_connection_execute
+    ModelRunner.execute = fake_model_runner_execute
+    ParsedNode.write_node = fake_write_node
+    try:
+        namespace["install"]()
+
+        # Outside ModelRunner: still capture schema DDL for later prepend.
+        SnowflakeConnectionManager.execute(object(), "create schema if not exists ANALYTICS.COSMOS")
+
+        model = MagicMock()
+        model.unique_id = "model.snowflake_async.events"
+        model.get_materialization.return_value = "table"
+        model.config = {}
+        ModelRunner.execute(MagicMock(), model, MagicMock())
+
+        node = MagicMock()
+        node.unique_id = "model.snowflake_async.events"
+        ParsedNode.write_node(node, str(tmp_path), "run/events.sql", "unused")
+
+        namespace["_flush_run_sql"]()
+    finally:
+        SnowflakeConnectionManager.execute = original_execute
+        ModelRunner.execute = original_model_runner
+        ParsedNode.write_node = original_write_node
+
+    rewritten = run_sql.read_text(encoding="utf-8").lower()
+    assert "create schema if not exists analytics.cosmos" in rewritten
+    assert "create or replace table events" in rewritten
+    assert rewritten.index("create schema") < rewritten.index("create or replace table")

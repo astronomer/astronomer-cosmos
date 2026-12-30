@@ -71,6 +71,8 @@ _WRITE_KEYWORDS = re.compile(
     r"grant|revoke|call|execute|begin|commit|rollback)\b"
 )
 
+_installed = False
+
 
 def strip_comments(sql: str) -> str:
     sql = re.sub(r"/\*.*?\*/", " ", sql, flags=re.DOTALL)
@@ -89,6 +91,19 @@ def is_read_only(sql: str) -> bool:
         # A CTE can precede INSERT / MERGE / UPDATE / DELETE; only a plain SELECT is read-only.
         return _WRITE_KEYWORDS.search(statement) is None
     return statement.startswith(_READ_ONLY_STARTS)
+
+
+def is_schema_ddl(sql: str) -> bool:
+    """Return True for CREATE SCHEMA / CREATE DATABASE statements mocked during setup."""
+    statement = strip_comments(sql).lstrip("( ")
+    return statement.startswith("create schema") or statement.startswith("create database")
+
+
+def _ensure_semicolon(sql: str) -> str:
+    statement = sql.strip()
+    if statement and not statement.endswith(";"):
+        statement += ";"
+    return statement
 
 
 def _config_value(config: object, key: str, default: object = None) -> object:
@@ -153,6 +168,11 @@ def reject_unsupported_model(model: object) -> None:
 
 def install() -> None:
     """Patch dbt-snowflake so setup async compiles SQL without running model writes."""
+    global _installed
+    if _installed:
+        return
+    _installed = True
+
     import agate
     from dbt.adapters.snowflake.connections import SnowflakeConnectionManager
     from dbt.contracts.graph.nodes import ParsedNode
@@ -172,6 +192,8 @@ def install() -> None:
     lock = threading.Lock()
     writes_by_model: dict[str, list[str]] = {}
     run_path_by_model: dict[str, str] = {}
+    schema_ddls: list[str] = []
+    schema_ddl_keys: set[str] = set()
 
     original_execute = SnowflakeConnectionManager.execute
     original_model_runner_execute = ModelRunner.execute
@@ -191,10 +213,20 @@ def install() -> None:
             "mock_snowflake_adapter_response" in str(response)
         )
         if mocked:
+            sql_text = str(sql)
+            # CREATE SCHEMA often runs outside ModelRunner; capture it globally and
+            # prepend it to each model run file so the SQL API creates the schema
+            # without setup performing warehouse writes.
+            if is_schema_ddl(sql_text):
+                key = strip_comments(sql_text)
+                with lock:
+                    if key not in schema_ddl_keys:
+                        schema_ddl_keys.add(key)
+                        schema_ddls.append(sql_text)
             unique_id = getattr(tls, "model_unique_id", None)
             if isinstance(unique_id, str) and unique_id.startswith("model."):
                 with lock:
-                    writes_by_model.setdefault(unique_id, []).append(str(sql))
+                    writes_by_model.setdefault(unique_id, []).append(sql_text)
         return result
 
     def model_runner_execute(self, model, adapter):  # type: ignore[no-untyped-def]
@@ -219,6 +251,7 @@ def install() -> None:
     def flush() -> None:
         with lock:
             items = list(run_path_by_model.items())
+            schema_statements = list(schema_ddls)
         for unique_id, path in items:
             statements = writes_by_model.get(unique_id, [])
             stored = Path(path).read_text(encoding="utf-8") if Path(path).exists() else ""
@@ -229,19 +262,32 @@ def install() -> None:
                     f"Cosmos setup async could not capture the full SQL for {unique_id}: the stored statement "
                     "references a __dbt_tmp relation, but the statement that creates it was not recorded."
                 )
-            if len(statements) <= 1:
+
+            model_keys = {strip_comments(statement) for statement in statements}
+            prefix = [
+                _ensure_semicolon(ddl)
+                for ddl in schema_statements
+                if strip_comments(ddl) not in model_keys
+            ]
+
+            if len(statements) > 1:
+                parts = prefix + [_ensure_semicolon(statement) for statement in statements]
+            elif prefix:
+                if statements:
+                    body = _ensure_semicolon(statements[0])
+                else:
+                    body = stored.strip()
+                    if body and not body.endswith(";"):
+                        body += ";"
+                parts = prefix + ([body] if body else [])
+            else:
                 continue
-            parts = []
-            for statement in statements:
-                statement = statement.strip()
-                if not statement.endswith(";"):
-                    statement += ";"
-                parts.append(statement)
             Path(path).write_text("\n\n".join(parts) + "\n", encoding="utf-8")
 
     SnowflakeConnectionManager.execute = execute
     ModelRunner.execute = model_runner_execute
     ParsedNode.write_node = write_node
+    globals()["_flush_run_sql"] = flush
     atexit.register(flush)
 '''
 

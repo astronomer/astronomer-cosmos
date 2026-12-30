@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import base64
+import inspect
+import json
+import re
 import time
 import zlib
 from collections.abc import Iterable, Sequence
@@ -10,6 +13,15 @@ from typing import TYPE_CHECKING, Any
 import jinja2
 
 from cosmos.operators.base import _sanitize_xcom_key, resolve_templated_bool
+
+# Marker written by the setup-async mock into flushed run SQL (must stay in sync
+# with ``_COSMOS_ASYNC_RELATION_PREFIX`` inside ``_SNOWFLAKE_SETUP_ASYNC_MOCK_SCRIPT``).
+_COSMOS_ASYNC_RELATION_PREFIX = "-- cosmos_async_relation:"
+_MOCK_PROFILE_SENTINEL = "mock_value"
+_QUERY_TAG_RE = re.compile(
+    r"alter\s+session\s+set\s+query_tag\s*=\s*(?:'(?P<sq>(?:\\'|[^'])*)'|\"(?P<dq>(?:\\\"|[^\"])*)\")",
+    re.IGNORECASE,
+)
 
 try:
     from airflow.providers.snowflake.operators.snowflake import SnowflakeSqlApiOperator
@@ -56,6 +68,7 @@ _SNOWFLAKE_SETUP_ASYNC_MOCK_SCRIPT = r'''
 from __future__ import annotations
 
 import atexit
+import json
 import re
 import threading
 from pathlib import Path
@@ -63,6 +76,9 @@ from pathlib import Path
 _SUPPORTED_MATERIALIZATIONS = frozenset({"table", "view", "incremental"})
 _SUPPORTED_INCREMENTAL_STRATEGIES = frozenset({"merge", "delete+insert", "append", "insert_overwrite"})
 _DEFAULT_ON_SCHEMA_CHANGE = "ignore"
+# Written into flushed run SQL so async model tasks can emit Asset URIs without
+# relying on ``dbt ls`` (which uses mock_value for connection-sourced fields).
+_COSMOS_ASYNC_RELATION_PREFIX = "-- cosmos_async_relation:"
 
 _METADATA_STARTS = ("show", "describe", "desc", "select", "explain", "list", "ls")
 _SESSION_STARTS = ("use", "alter session")
@@ -376,6 +392,7 @@ def install() -> None:
     lock = threading.Lock()
     writes_by_model: dict[str, list[str]] = {}
     run_path_by_model: dict[str, str] = {}
+    relation_by_model: dict[str, dict[str, str]] = {}
     schema_ddls: list[str] = []
     schema_ddl_keys: set[str] = set()
     flushed = {"done": False}
@@ -387,6 +404,18 @@ def install() -> None:
     def _under_model() -> bool:
         unique_id = getattr(tls, "model_unique_id", None)
         return isinstance(unique_id, str) and unique_id.startswith("model.")
+
+    def _relation_identity(model) -> dict[str, str]:  # type: ignore[no-untyped-def]
+        """Capture the resolved relation while setup uses the real profile."""
+        identity: dict[str, str] = {}
+        for field in ("database", "schema", "alias"):
+            value = getattr(model, field, None)
+            if value is None:
+                continue
+            text = str(value).strip()
+            if text and text != "mock_value":
+                identity[field] = text
+        return identity
 
     def _should_send_to_snowflake(sql_text: str) -> bool:
         """Pass through only statements that must hit Snowflake during setup.
@@ -434,8 +463,14 @@ def install() -> None:
 
     def model_runner_execute(self, model, adapter):  # type: ignore[no-untyped-def]
         reject_unsupported_model(model)
+        unique_id = getattr(model, "unique_id", None)
+        if isinstance(unique_id, str) and unique_id.startswith("model."):
+            identity = _relation_identity(model)
+            if identity:
+                with lock:
+                    relation_by_model[unique_id] = identity
         previous = getattr(tls, "model_unique_id", None)
-        tls.model_unique_id = getattr(model, "unique_id", None)
+        tls.model_unique_id = unique_id
         try:
             return original_model_runner_execute(self, model, adapter)
         finally:
@@ -455,6 +490,7 @@ def install() -> None:
         with lock:
             items = list(run_path_by_model.items())
             schema_statements = list(schema_ddls)
+            relations = dict(relation_by_model)
         for unique_id, path in items:
             path_obj = Path(path)
             # Skip when the temporary project was already removed (atexit after
@@ -477,6 +513,9 @@ def install() -> None:
                 for ddl in schema_statements
                 if strip_comments(ddl) not in model_keys
             ]
+            relation = relations.get(unique_id)
+            if relation:
+                prefix = [f"{_COSMOS_ASYNC_RELATION_PREFIX} {json.dumps(relation, sort_keys=True)}"] + prefix
 
             if statements:
                 # Prefer captured statements (hooks, session directives, multi-statement
@@ -488,6 +527,9 @@ def install() -> None:
                 body = stored.strip()
                 if body and not body.endswith(";"):
                     body += ";"
+                # Drop a prior relation marker from dbt's stored SQL if we rewrite.
+                if body.startswith(_COSMOS_ASYNC_RELATION_PREFIX):
+                    body = "\n".join(body.splitlines()[1:]).lstrip()
                 parts = prefix + ([body] if body else [])
                 if parts:
                     path_obj.write_text("\n\n".join(parts) + "\n", encoding="utf-8")
@@ -560,6 +602,54 @@ def _configure_snowflake_async_op_args(async_op_obj: Any, **kwargs: Any) -> Any:
     return async_op_obj
 
 
+def _extract_query_tag_from_sql(sql: str) -> str | None:
+    """Return the last ``ALTER SESSION SET query_tag`` value in ``sql``, if any."""
+    matches = list(_QUERY_TAG_RE.finditer(sql or ""))
+    if not matches:
+        return None
+    groups = matches[-1].groupdict()
+    raw = groups.get("sq") if groups.get("sq") is not None else groups.get("dq")
+    if raw is None:
+        return None
+    return raw.replace("\\'", "'").replace('\\"', '"')
+
+
+def _parse_relation_from_sql(sql: str) -> dict[str, str]:
+    """Parse the setup-async relation marker from flushed run SQL."""
+    for line in (sql or "").splitlines():
+        stripped = line.strip()
+        if not stripped.startswith(_COSMOS_ASYNC_RELATION_PREFIX):
+            continue
+        payload = stripped[len(_COSMOS_ASYNC_RELATION_PREFIX) :].strip()
+        try:
+            data = json.loads(payload)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(data, dict):
+            continue
+        relation: dict[str, str] = {}
+        for key in ("database", "schema", "alias"):
+            value = data.get(key)
+            if value is None:
+                continue
+            text = str(value).strip()
+            if text and text != _MOCK_PROFILE_SENTINEL:
+                relation[key] = text
+        return relation
+    return {}
+
+
+def _non_mock_text(*candidates: Any) -> str:
+    """First non-empty candidate that is not the Cosmos mock-profile sentinel."""
+    for candidate in candidates:
+        if candidate is None:
+            continue
+        text = str(candidate).strip()
+        if text and text != _MOCK_PROFILE_SENTINEL:
+            return text
+    return ""
+
+
 class DbtRunAirflowAsyncSnowflakeOperator(SnowflakeSqlApiOperator, AbstractDbtLocalBase):  # type: ignore[misc]
 
     template_fields: Sequence[str] = (
@@ -630,14 +720,18 @@ class DbtRunAirflowAsyncSnowflakeOperator(SnowflakeSqlApiOperator, AbstractDbtLo
         # Callers can pass an exact count via operator_args when they prefer.
         statement_count = kwargs.pop("statement_count", 0)
 
-        # Carry the profile-level query_tag into the SQL API session. Per-model
-        # ``query_tag`` / ``snowflake_warehouse`` are replayed from captured SQL
-        # (ALTER SESSION / USE WAREHOUSE) when present.
+        # Profile-level query_tag is kept on session_parameters for connection-level
+        # tooling, but the Snowflake SQL API hook always sends
+        # ``parameters.query_tag`` (default ``""``), which overrides session tags.
+        # ``execute`` / ``submit_job`` therefore pass the effective tag into
+        # ``execute_query``. Per-model tags come from captured ALTER SESSION SQL.
         session_parameters = kwargs.pop("session_parameters", None)
-        if session_parameters is None:
-            profile_query_tag = profile.get("query_tag")
-            if profile_query_tag is not None and str(profile_query_tag) != "":
-                session_parameters = {"QUERY_TAG": str(profile_query_tag)}
+        profile_query_tag = profile.get("query_tag")
+        if session_parameters is None and profile_query_tag is not None and str(profile_query_tag) != "":
+            session_parameters = {"QUERY_TAG": str(profile_query_tag)}
+        self._profile_query_tag = (
+            str(profile_query_tag) if profile_query_tag is not None and str(profile_query_tag) != "" else ""
+        )
 
         if kwargs.pop("deferrable", True) is False:
             self.log.warning(
@@ -738,6 +832,88 @@ class DbtRunAirflowAsyncSnowflakeOperator(SnowflakeSqlApiOperator, AbstractDbtLo
             self.log.info("SQL file download completed in %.2f seconds.", elapsed_time)
             return sql  # type: ignore[no-any-return]
 
+    def _effective_query_tag(self) -> str:
+        """Resolve the SQL API ``parameters.query_tag`` for this model task.
+
+        apache-airflow-providers-snowflake (5.3+ through current) always includes
+        ``parameters.query_tag`` on every SQL API request, defaulting to ``""``.
+        That empty value overrides ``ALTER SESSION SET query_tag`` inside the
+        multi-statement body and any connection ``session_parameters``. Pass the
+        real tag through ``SnowflakeSqlApiHook.execute_query`` instead.
+        """
+        from_sql = _extract_query_tag_from_sql(str(self.sql or ""))
+        if from_sql is not None:
+            return from_sql
+        session_parameters = getattr(self, "session_parameters", None)
+        if session_parameters is None:
+            hook_params = getattr(self, "hook_params", None) or {}
+            session_parameters = hook_params.get("session_parameters")
+        if isinstance(session_parameters, dict):
+            for key in ("QUERY_TAG", "query_tag"):
+                value = session_parameters.get(key)
+                if value is not None and str(value) != "":
+                    return str(value)
+        return getattr(self, "_profile_query_tag", "") or ""
+
+    def _call_execute_query(self) -> list[str]:
+        """Invoke the SQL API hook with the effective query_tag across provider versions."""
+        hook = self._hook
+        tag = self._effective_query_tag()
+        params = inspect.signature(hook.execute_query).parameters
+        kwargs: dict[str, Any] = {
+            "sql": self.sql,
+            "statement_count": self.statement_count,
+        }
+        if "query_tag" in params:
+            kwargs["query_tag"] = tag
+        if "bindings" in params:
+            kwargs["bindings"] = self.bindings
+        if "timeout" in params and getattr(self, "timeout", None) is not None:
+            kwargs["timeout"] = self.timeout
+        return hook.execute_query(**kwargs)  # type: ignore[no-any-return]
+
+    def _ensure_query_tag_on_hook(self) -> None:
+        """Patch the hook so parent ``execute`` / ``submit_job`` also send the tag."""
+        hook = self._hook
+        tag = self._effective_query_tag()
+        # Store flags on ``hook.__dict__`` so MagicMock hooks in unit tests do not
+        # treat missing attributes as truthy and skip the patch.
+        hook.__dict__["_cosmos_sql_api_query_tag"] = tag
+        if hook.__dict__.get("_cosmos_query_tag_patch") is True:
+            return
+
+        original = hook.execute_query
+
+        def execute_query(
+            sql: str, statement_count: int, query_tag: str = "", bindings: Any = None, **kwargs: Any
+        ) -> Any:
+            effective = hook.__dict__.get("_cosmos_sql_api_query_tag", query_tag)
+            params = inspect.signature(original).parameters
+            call_kwargs: dict[str, Any] = {}
+            if "bindings" in params:
+                call_kwargs["bindings"] = bindings if bindings is not None else kwargs.get("bindings")
+            if "timeout" in params:
+                if "timeout" in kwargs:
+                    call_kwargs["timeout"] = kwargs["timeout"]
+                elif getattr(self, "timeout", None) is not None:
+                    call_kwargs["timeout"] = self.timeout
+            if "query_tag" in params:
+                return original(sql, statement_count, query_tag=effective or "", **call_kwargs)
+            return original(sql, statement_count, **call_kwargs)
+
+        hook.execute_query = execute_query
+        hook.__dict__["_cosmos_query_tag_patch"] = True
+
+    def submit_job(self, context: Context) -> Any:
+        """Submit SQL via the SQL API with the resolved query_tag."""
+        self.log.info("Executing: %s", self.sql)
+        self._ensure_query_tag_on_hook()
+        self.query_ids = self._call_execute_query()
+        if not self.query_ids:
+            raise RuntimeError("No Snowflake SQL API query IDs returned")
+        self.log.info("List of query ids %s", self.query_ids)
+        return self.query_ids
+
     def execute(self, context: Context, **kwargs: Any) -> None:
         if not settings.enable_setup_async_task:
             raise CosmosValueError(
@@ -754,6 +930,9 @@ class DbtRunAirflowAsyncSnowflakeOperator(SnowflakeSqlApiOperator, AbstractDbtLo
             sql_query = self.get_remote_sql()
 
         self.sql = sql_query
+        # Parent ``SnowflakeSqlApiOperator.execute`` calls ``execute_query`` without
+        # ``query_tag``, so the provider defaults to ``""`` and clears the tag.
+        self._ensure_query_tag_on_hook()
         super().execute(context=context)
         self._store_template_fields(context=context)
         if resolve_templated_bool(self.emit_datasets):
@@ -811,12 +990,32 @@ class DbtRunAirflowAsyncSnowflakeOperator(SnowflakeSqlApiOperator, AbstractDbtLo
     def _register_event(self, context: Context) -> None:
         dbt_node_config = self.async_context.get("dbt_node_config", {})
         unique_id = dbt_node_config.get("unique_id", f"unknown_model_{self.task_id}")
-        # Prefer the node's resolved relation (LOCAL / OpenLineage parity): database,
-        # schema, and alias from the dbt graph when present.
-        table_name = dbt_node_config.get("alias") or dbt_node_config.get("name") or unique_id.split(".")[-1]
+        config = dbt_node_config.get("config") or {}
+        # Prefer the relation identity captured during setup (real profile), then
+        # non-mock graph/config values, then the operator's real profile fields.
+        # ``dbt ls`` with the default mock profile fills connection-sourced
+        # database/schema with ``mock_value``; those must not enter Asset URIs.
+        relation = _parse_relation_from_sql(str(self.sql or self.compiled_sql or ""))
+        table_name = _non_mock_text(
+            relation.get("alias"),
+            dbt_node_config.get("alias"),
+            config.get("alias"),
+            dbt_node_config.get("name"),
+            unique_id.split(".")[-1],
+        )
         account = getattr(self, "account", "") or ""
-        database = dbt_node_config.get("database") or self.database or ""
-        schema = dbt_node_config.get("schema") or self.schema or ""
+        database = _non_mock_text(
+            relation.get("database"),
+            dbt_node_config.get("database"),
+            config.get("database"),
+            self.database,
+        )
+        schema = _non_mock_text(
+            relation.get("schema"),
+            dbt_node_config.get("schema"),
+            config.get("schema"),
+            self.schema,
+        )
 
         # Snowflake provider Asset sanitizer requires
         # ``snowflake://{account}/{database}/{schema}/{table}`` (Airflow 3+).

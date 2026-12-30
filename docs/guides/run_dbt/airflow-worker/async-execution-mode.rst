@@ -41,13 +41,16 @@ Snowflake support at a glance
 - Model pre-/post-hooks (including multi-statement hooks), grants,
   ``copy_grants``, enforced contracts, custom schemas, SQL with comments or
   semicolons inside string literals
-- Per-model ``snowflake_warehouse`` and ``query_tag`` (replayed on the SQL API
-  session via captured ``USE WAREHOUSE`` / ``ALTER SESSION``)
-- Profile-level ``query_tag`` (passed as SQL API ``session_parameters``)
+- Per-model ``snowflake_warehouse`` (replayed via captured ``USE WAREHOUSE``)
+- Per-model and profile-level ``query_tag`` (passed as the SQL API request
+  ``parameters.query_tag``; the Snowflake provider defaults that field to
+  ``""``, which would otherwise clear tags set only via ``ALTER SESSION`` or
+  ``session_parameters``)
 - Remote SQL storage (``AIRFLOW__COSMOS__REMOTE_TARGET_PATH``) and XCom
 - Key-pair JWT authentication for the SQL API
 - Airflow Assets / Datasets after async SQL completes (URI uses the model's
-  resolved database, schema, and alias)
+  resolved database, schema, and alias captured during setup against the real
+  profile, so mock-profile ``dbt ls`` does not emit ``mock_value``)
 
 **Unsupported (fail with a clear error during setup or execute)**
 
@@ -66,10 +69,12 @@ Session-only project hooks (for example ``USE`` or ``ALTER SESSION`` with no
 writes) are not rejected; they run only in the setup session and are not
 replayed on model tasks. Session statements inside **model** hooks (and dbt's
 own ``snowflake_warehouse`` / ``query_tag`` directives) are captured with the
-model SQL and replayed on the SQL API. Other profile session settings beyond
-``query_tag`` are not applied to SQL API sessions. Ephemeral models are rendered
-as ``EmptyOperator`` no-ops by default (same as other execution modes) and are
-not sent through the SQL API; downstream models that inline them still work.
+model SQL: warehouse changes are replayed as SQL, while ``query_tag`` is applied
+through the SQL API ``parameters.query_tag`` field (see support list above).
+Other profile session settings beyond ``query_tag`` are not applied to SQL API
+sessions. Ephemeral models are rendered as ``EmptyOperator`` no-ops by default
+(same as other execution modes) and are not sent through the SQL API; downstream
+models that inline them still work.
 
 **Tested versions (live smoke)**
 
@@ -383,7 +388,7 @@ Limitations
 
 9. **Incremental models (BigQuery)**: Incremental models using the ``merge`` or ``insert_overwrite`` strategy are not supported on BigQuery. Use ``ExecutionMode.LOCAL`` for those models.
 
-10. **Snowflake setup async**: Setup mocks warehouse writes and records multi-statement run SQL (temporary relation, transaction, merge or equivalent, cleanup, model hooks, and per-model ``USE WAREHOUSE`` / ``query_tag`` session directives) for the SQL API. It sends read-only metadata statements so incremental reruns compile as incremental. Multi-statement strings are classified per statement, so a hook that starts with ``USE`` or ``SELECT`` and then writes is mocked rather than sent to Snowflake during setup. ``CREATE SCHEMA`` statements are captured and prepended to each model's SQL; prefer seeds or another local task that creates the schema when that fits your project. Unsupported configs listed under "Snowflake support at a glance" fail clearly during setup or execute.
+10. **Snowflake setup async**: Setup mocks warehouse writes and records multi-statement run SQL (temporary relation, transaction, merge or equivalent, cleanup, model hooks, and per-model ``USE WAREHOUSE`` / ``query_tag`` session directives) for the SQL API. It also records each model's resolved database, schema, and alias (from the real profile used at setup) into the flushed run SQL so Asset URIs stay correct under mock-profile ``dbt ls``. It sends read-only metadata statements so incremental reruns compile as incremental. Multi-statement strings are classified per statement, so a hook that starts with ``USE`` or ``SELECT`` and then writes is mocked rather than sent to Snowflake during setup. ``CREATE SCHEMA`` statements are captured and prepended to each model's SQL; prefer seeds or another local task that creates the schema when that fits your project. Unsupported configs listed under "Snowflake support at a glance" fail clearly during setup or execute.
 
 11. **Multi-statement SQL (Snowflake)**: Cosmos defaults ``statement_count=0`` (variable ``MULTI_STATEMENT_COUNT``) so multi-statement compiled SQL can run in one deferrable task. You can pass an exact ``statement_count`` via ``operator_args``. Some SQL API commands remain unsupported (for example ``PUT`` / ``GET`` / certain ``CALL`` forms); see the Snowflake SQL API docs.
 

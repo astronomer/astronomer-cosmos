@@ -3162,9 +3162,6 @@ DBT_LS_OUTPUT_ARGS_WITH_KEYS = [
     "config",
     "freshness",
     "fqn",
-    "database",
-    "schema",
-    "alias",
 ]
 DBT_LS_OUTPUT_ARGS_WITHOUT_KEYS = ["--output", "json"]
 

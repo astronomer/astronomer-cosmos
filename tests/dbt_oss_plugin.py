@@ -77,7 +77,7 @@ def _use_bigquery_in_place_of_postgres() -> None:
         def profile(self):
             # BigQuery has no schema: the dataset is used instead. The caller's `schema` stays in `profile_args` so the
             # tests that read it still see it, but it never reaches the dbt profile. The dataset is read here, not in
-            # __init__, because the DAGs are parsed before the per-test dataset is set.
+            # __init__, because a DAG file may be parsed in one test and its DagBag reused in another.
             profile = {key: value for key, value in super().profile.items() if key != "schema"}
             profile["dataset"] = os.environ["COSMOS_TEST_BIGQUERY_DATASET"]
             return profile

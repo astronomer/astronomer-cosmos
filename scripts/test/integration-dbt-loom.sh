@@ -42,11 +42,10 @@ airflow db migrate
 
 # Run the cross-project example DAGs that exercise dbt-loom: the manifest-based
 # DAG, the dbt ls-based DAG, and the bidirectional manifest-based DAG. Each is run
-# in its own invocation because TEST_SINGLE_DAG makes test_example_dags.py build a
-# DagBag containing only the named DAG (see get_dag_bag_single_dag). Without it,
-# collection loads every example DAG and asserts no import errors, which fails
-# here because other DAGs need secrets this job doesn't provide (e.g.
-# DATABRICKS_CLUSTER_ID, S3 access).
+# in its own invocation because TEST_SINGLE_DAG limits test_example_dags.py to the
+# DAGs of the named file (see get_dag_files), so the other example DAGs, which need
+# secrets this job doesn't provide (e.g. DATABRICKS_CLUSTER_ID, S3 access), are
+# never selected.
 export TEST_SINGLE_DAG="cross_project_manifest_dag.py"
 pytest -vv \
     --cov=cosmos \

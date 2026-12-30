@@ -4,12 +4,17 @@ from unittest.mock import Mock, patch
 
 import pytest
 from airflow import __version__ as airflow_version
+from airflow.models import import_all_models
 from airflow.models.connection import Connection
 from airflow.models.taskinstance import TaskInstance
 from packaging.version import Version
 
 from cosmos.constants import AIRFLOW_VERSION
 from cosmos.log import CosmosRichLogger
+
+# A test wrapped in patch.dict(sys.modules, ...) drops every module first imported inside it. An ORM model
+# dropped that way fails to import again ("Table ... is already defined"), so register all models up front.
+import_all_models()
 
 
 @pytest.fixture(autouse=True, scope="session")

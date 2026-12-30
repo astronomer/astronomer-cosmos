@@ -905,3 +905,87 @@ def test_register_dataset_on_task_adds_outlet_extras():
         (with_extra.uri, {"dbt_rows_affected": 100}),
         (without_extra.uri, {}),
     ]
+
+
+def test_compute_node_outlet_uris_from_relation(tmp_path):
+    from cosmos.config import ProfileConfig
+    from cosmos.dataset import compute_node_outlet_uris
+
+    profiles_yml = tmp_path / "profiles.yml"
+    profiles_yml.write_text(
+        "jaffle_shop:\n  outputs:\n    dev:\n      type: postgres\n      host: db.local\n      port: 5432\n"
+    )
+    profile_config = ProfileConfig(
+        profile_name="jaffle_shop",
+        target_name="dev",
+        profiles_yml_filepath=profiles_yml,
+    )
+
+    uris = compute_node_outlet_uris(
+        profile_config=profile_config,
+        resource_type="model",
+        unique_id="model.jaffle_shop.orders",
+        database="analytics",
+        schema="public",
+        alias="orders_v1",
+    )
+    expected = [construct_dataset_uri("postgres://db.local:5432", "analytics.public.orders_v1")]
+    assert uris == expected
+
+
+def test_compute_node_outlet_uris_falls_back_to_manifest(tmp_path):
+    import json
+
+    from cosmos.config import ProfileConfig
+    from cosmos.dataset import compute_node_outlet_uris
+
+    profiles_yml = tmp_path / "profiles.yml"
+    profiles_yml.write_text(
+        "jaffle_shop:\n  outputs:\n    dev:\n      type: postgres\n      host: db.local\n      port: 5432\n"
+    )
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "nodes": {
+                    "model.jaffle_shop.customers": {
+                        "resource_type": "model",
+                        "database": "postgres",
+                        "schema": "public",
+                        "alias": "customers",
+                    }
+                }
+            }
+        )
+    )
+    profile_config = ProfileConfig(
+        profile_name="jaffle_shop",
+        target_name="dev",
+        profiles_yml_filepath=profiles_yml,
+    )
+
+    uris = compute_node_outlet_uris(
+        profile_config=profile_config,
+        resource_type="model",
+        unique_id="model.jaffle_shop.customers",
+        manifest_filepath=manifest,
+    )
+    assert uris == [construct_dataset_uri("postgres://db.local:5432", "postgres.public.customers")]
+
+
+def test_compute_node_outlet_uris_skips_non_emitting_and_missing_profile():
+    from cosmos.dataset import compute_node_outlet_uris
+
+    assert (
+        compute_node_outlet_uris(profile_config=None, resource_type="model", database="d", schema="s", alias="a") == []
+    )
+    assert (
+        compute_node_outlet_uris(
+            profile_config=MagicMock(),
+            resource_type="test",
+            database="d",
+            schema="s",
+            alias="a",
+        )
+        == []
+    )

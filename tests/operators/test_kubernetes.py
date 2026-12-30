@@ -29,6 +29,7 @@ from cosmos.operators.kubernetes import (
     DbtRunKubernetesOperator,
     DbtRunOperationKubernetesOperator,
     DbtSeedKubernetesOperator,
+    DbtSnapshotKubernetesOperator,
     DbtSourceKubernetesOperator,
     DbtTestKubernetesOperator,
 )
@@ -1048,3 +1049,242 @@ def test_dbt_docs_s3_kubernetes_operator_upload_script_uploads_target_tree(tmp_p
             "ExtraArgs": None,
         },
     ]
+
+
+def _make_postgres_profile_config(tmp_path: Path) -> ProfileConfig:
+    profiles_yml = tmp_path / "profiles.yml"
+    profiles_yml.write_text(
+        "jaffle_shop:\n"
+        "  outputs:\n"
+        "    dev:\n"
+        "      type: postgres\n"
+        "      host: pg.example.internal\n"
+        "      port: 5432\n"
+    )
+    return ProfileConfig(
+        profile_name="jaffle_shop",
+        target_name="dev",
+        profiles_yml_filepath=profiles_yml,
+    )
+
+
+@pytest.mark.parametrize(
+    "operator_cls,resource_type,unique_id,alias",
+    [
+        (DbtRunKubernetesOperator, "model", "model.jaffle_shop.customers", "customers"),
+        (DbtBuildKubernetesOperator, "model", "model.jaffle_shop.orders", "orders_v2"),
+        (DbtSeedKubernetesOperator, "seed", "seed.jaffle_shop.raw_customers", "raw_customers"),
+        (DbtSnapshotKubernetesOperator, "snapshot", "snapshot.jaffle_shop.orders_snap", "orders_snap"),
+    ],
+)
+@patch("cosmos.operators._k8s_common.KubernetesPodOperator.execute", return_value=None)
+@patch("cosmos.dataset.register_dataset_on_task")
+def test_k8s_operators_emit_datasets_from_node_relation(
+    mock_register, mock_pod_execute, tmp_path, operator_cls, resource_type, unique_id, alias
+):
+    from cosmos.dataset import construct_dataset_uri
+
+    profile_config = _make_postgres_profile_config(tmp_path)
+    op = operator_cls(
+        task_id="my_task",
+        project_dir="my/dir",
+        image="my-image",
+        profile_config=profile_config,
+        extra_context={
+            "dbt_node_config": {"unique_id": unique_id, "resource_type": resource_type},
+            "dbt_node_relation": {"database": "postgres", "schema": "public", "alias": alias},
+        },
+    )
+    context = {"ti": MagicMock()}
+    op.execute(context=context)
+
+    mock_pod_execute.assert_called_once()
+    mock_register.assert_called_once()
+    _, _, outlets, passed_ctx = mock_register.call_args.args
+    expected_uri = construct_dataset_uri("postgres://pg.example.internal:5432", f"postgres.public.{alias}")
+    assert [o.uri for o in outlets] == [expected_uri]
+    assert passed_ctx is context
+
+
+@patch("cosmos.operators._k8s_common.KubernetesPodOperator.execute", return_value=None)
+@patch("cosmos.dataset.register_dataset_on_task")
+def test_k8s_operator_emits_datasets_from_manifest_fallback(mock_register, mock_pod_execute, tmp_path):
+    from cosmos.dataset import construct_dataset_uri
+
+    profile_config = _make_postgres_profile_config(tmp_path)
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "nodes": {
+                    "model.jaffle_shop.customers": {
+                        "resource_type": "model",
+                        "database": "postgres",
+                        "schema": "public",
+                        "alias": "customers",
+                    }
+                }
+            }
+        )
+    )
+    op = DbtRunKubernetesOperator(
+        task_id="customers_run",
+        project_dir="my/dir",
+        image="my-image",
+        profile_config=profile_config,
+        manifest_filepath=manifest,
+        extra_context={"dbt_node_config": {"unique_id": "model.jaffle_shop.customers", "resource_type": "model"}},
+    )
+    op.execute(context={"ti": MagicMock()})
+
+    mock_register.assert_called_once()
+    _, _, outlets, _ = mock_register.call_args.args
+    expected_uri = construct_dataset_uri("postgres://pg.example.internal:5432", "postgres.public.customers")
+    assert [o.uri for o in outlets] == [expected_uri]
+
+
+@pytest.mark.parametrize("emit_value", [False, "false", "0"])
+@patch("cosmos.operators._k8s_common.KubernetesPodOperator.execute", return_value=None)
+@patch("cosmos.dataset.register_dataset_on_task")
+def test_k8s_operator_skips_datasets_when_emit_datasets_false(mock_register, mock_pod_execute, tmp_path, emit_value):
+    op = DbtRunKubernetesOperator(
+        task_id="customers_run",
+        project_dir="my/dir",
+        image="my-image",
+        profile_config=_make_postgres_profile_config(tmp_path),
+        emit_datasets=emit_value,
+        extra_context={
+            "dbt_node_config": {"unique_id": "model.jaffle_shop.customers", "resource_type": "model"},
+            "dbt_node_relation": {"database": "postgres", "schema": "public", "alias": "customers"},
+        },
+    )
+    op.execute(context={"ti": MagicMock()})
+    mock_register.assert_not_called()
+
+
+@patch("cosmos.operators._k8s_common.KubernetesPodOperator.execute", side_effect=RuntimeError("pod failed"))
+@patch("cosmos.dataset.register_dataset_on_task")
+def test_k8s_operator_does_not_emit_datasets_on_pod_failure(mock_register, mock_pod_execute, tmp_path):
+    op = DbtRunKubernetesOperator(
+        task_id="customers_run",
+        project_dir="my/dir",
+        image="my-image",
+        profile_config=_make_postgres_profile_config(tmp_path),
+        extra_context={
+            "dbt_node_config": {"unique_id": "model.jaffle_shop.customers", "resource_type": "model"},
+            "dbt_node_relation": {"database": "postgres", "schema": "public", "alias": "customers"},
+        },
+    )
+    with pytest.raises(RuntimeError, match="pod failed"):
+        op.execute(context={"ti": MagicMock()})
+    mock_register.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "operator_cls", [DbtTestKubernetesOperator, DbtSourceKubernetesOperator, DbtLSKubernetesOperator]
+)
+@patch("cosmos.operators._k8s_common.KubernetesPodOperator.execute", return_value=None)
+@patch("cosmos.dataset.register_dataset_on_task")
+def test_non_emitting_k8s_operators_do_not_emit_datasets(mock_register, mock_pod_execute, tmp_path, operator_cls):
+    op = operator_cls(
+        task_id="non_emitting_task",
+        project_dir="my/dir",
+        image="my-image",
+        profile_config=_make_postgres_profile_config(tmp_path),
+        extra_context={
+            "dbt_node_config": {"unique_id": "model.jaffle_shop.customers", "resource_type": "model"},
+            "dbt_node_relation": {"database": "postgres", "schema": "public", "alias": "customers"},
+        },
+    )
+    op.execute(context={"ti": MagicMock()})
+    mock_register.assert_not_called()
+
+
+@patch(
+    "airflow.providers.cncf.kubernetes.operators.pod.KubernetesPodOperator.trigger_reentry", return_value={"ok": True}
+)
+@patch("cosmos.dataset.register_dataset_on_task")
+def test_k8s_operator_emits_datasets_on_deferrable_trigger_reentry(mock_register, mock_super_reentry, tmp_path):
+    from cosmos.dataset import construct_dataset_uri
+
+    op = DbtRunKubernetesOperator(
+        task_id="customers_run",
+        project_dir="my/dir",
+        image="my-image",
+        deferrable=True,
+        profile_config=_make_postgres_profile_config(tmp_path),
+        extra_context={
+            "dbt_node_config": {"unique_id": "model.jaffle_shop.customers", "resource_type": "model"},
+            "dbt_node_relation": {"database": "postgres", "schema": "public", "alias": "customers"},
+        },
+    )
+    context = {"ti": MagicMock()}
+    res = op.trigger_reentry(context=context, event={"status": "success"})
+    assert res == {"ok": True}
+    mock_super_reentry.assert_called_once()
+    mock_register.assert_called_once()
+    _, _, outlets, _ = mock_register.call_args.args
+    assert [o.uri for o in outlets] == [
+        construct_dataset_uri("postgres://pg.example.internal:5432", "postgres.public.customers")
+    ]
+
+
+@patch("cosmos.settings.enable_uri_xcom", True)
+@patch("cosmos.operators._k8s_common.KubernetesPodOperator.execute", return_value=None)
+@patch("cosmos.dataset.register_dataset_on_task")
+def test_k8s_operator_pushes_uri_xcom_when_enabled(mock_register, mock_pod_execute, tmp_path):
+    from cosmos.dataset import construct_dataset_uri
+
+    ti = MagicMock()
+    op = DbtRunKubernetesOperator(
+        task_id="customers_run",
+        project_dir="my/dir",
+        image="my-image",
+        profile_config=_make_postgres_profile_config(tmp_path),
+        extra_context={
+            "dbt_node_config": {"unique_id": "model.jaffle_shop.customers", "resource_type": "model"},
+            "dbt_node_relation": {"database": "postgres", "schema": "public", "alias": "customers"},
+        },
+    )
+    op.execute(context={"ti": ti})
+    expected = [construct_dataset_uri("postgres://pg.example.internal:5432", "postgres.public.customers")]
+    ti.xcom_push.assert_called_once_with(key="uri", value=expected)
+
+
+def test_k8s_dbt_dag_manifest_populates_node_relation_and_matches_compute_model_outlet_uris(tmp_path):
+    from cosmos import DbtDag, ExecutionConfig, ExecutionMode, LoadMode, ProjectConfig, RenderConfig
+    from cosmos.dataset import compute_model_outlet_uris, compute_node_outlet_uris
+
+    sample_manifest = Path(__file__).parent.parent / "sample" / "manifest.json"
+    profile_config = _make_postgres_profile_config(tmp_path)
+
+    dag = DbtDag(
+        dag_id="test_k8s_assets_manifest_dag",
+        start_date=datetime(2024, 1, 1),
+        project_config=ProjectConfig(manifest_path=sample_manifest, project_name="jaffle_shop"),
+        profile_config=profile_config,
+        execution_config=ExecutionConfig(execution_mode=ExecutionMode.KUBERNETES, dbt_project_path="/app/jaffle_shop"),
+        render_config=RenderConfig(load_method=LoadMode.DBT_MANIFEST),
+        operator_args={"image": "my-image"},
+    )
+
+    expected_map = compute_model_outlet_uris(sample_manifest, "postgres://pg.example.internal:5432")
+    customer_tasks = [
+        t
+        for t in dag.tasks
+        if isinstance(t, DbtRunKubernetesOperator)
+        and t.extra_context.get("dbt_node_config", {}).get("unique_id") == "model.jaffle_shop.customers"
+    ]
+    assert len(customer_tasks) == 1
+    run_task = customer_tasks[0]
+    relation = run_task.extra_context["dbt_node_relation"]
+    node_cfg = run_task.extra_context["dbt_node_config"]
+    uris = compute_node_outlet_uris(
+        profile_config=run_task.profile_config,
+        resource_type=node_cfg["resource_type"],
+        unique_id=node_cfg["unique_id"],
+        database=relation["database"],
+        schema=relation["schema"],
+        alias=relation["alias"],
+    )
+    assert uris == expected_map["model.jaffle_shop.customers"]

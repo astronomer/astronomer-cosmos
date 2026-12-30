@@ -377,6 +377,64 @@ def compute_model_outlet_uris(manifest_path: str | Path | ObjectStoragePath, nam
     return result
 
 
+def compute_node_outlet_uris(
+    *,
+    profile_config: ProfileConfig | None,
+    resource_type: str | None = None,
+    unique_id: str | None = None,
+    database: str | None = None,
+    schema: str | None = None,
+    alias: str | None = None,
+    manifest_filepath: str | Path | ObjectStoragePath | None = None,
+) -> list[str]:
+    """Compute Airflow Asset/Dataset outlet URIs for a single dbt node."""
+    if resource_type is not None and resource_type not in _DATASET_EMITTING_RESOURCE_TYPES:
+        return []
+    if profile_config is None:
+        return []
+
+    namespace = get_dataset_namespace(profile_config)
+    if not namespace:
+        return []
+
+    if database and schema and alias:
+        return [construct_dataset_uri(namespace, f"{database}.{schema}.{alias}")]
+
+    if manifest_filepath and unique_id:
+        return compute_model_outlet_uris(manifest_filepath, namespace).get(unique_id, [])
+
+    logger.debug(
+        "Skipping dataset emission for node '%s': relation metadata and manifest_filepath are unavailable.",
+        unique_id,
+    )
+    return []
+
+
+def build_airflow2_dataset_alias_outlets(
+    dag: Any,
+    task_group: Any,
+    task_id: str,
+    existing_outlets: list[Any] | None = None,
+) -> list[Any]:
+    """Build Airflow 2 DatasetAlias outlets preserving user-supplied outlets."""
+    from airflow.datasets import Dataset, DatasetAlias
+    from airflow.models.dataset import DatasetAliasModel
+
+    outlets: list[DatasetAlias] = []
+    for outlet in existing_outlets or []:
+        if isinstance(outlet, DatasetAlias):
+            outlets.append(outlet)
+        elif isinstance(outlet, Dataset):
+            outlets.append(DatasetAlias(name=outlet.uri))
+        elif isinstance(outlet, DatasetAliasModel):
+            outlets.append(DatasetAlias(name=outlet.name))
+        else:
+            logger.warning("Unknown outlet type %s", outlet)
+
+    outlets.append(DatasetAlias(name=get_dataset_alias_name(dag, task_group, task_id)))
+    return outlets
+
+
 # Keys of a dbt ``adapter_response`` copied to the asset event ``extra``. Adapters report different subsets.
 _ADAPTER_RESPONSE_EXTRA_KEYS = {
     "_message": "dbt_adapter_message",

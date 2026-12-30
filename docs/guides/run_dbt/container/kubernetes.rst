@@ -251,7 +251,7 @@ Known limitations
 The Kubernetes execution mode has the following limitations:
 
 - Does not emit OpenLineage events (there is an `open ticket #496 <https://github.com/astronomer/astronomer-cosmos/issues/496>`__ to address this)
-- Does not emit Airflow datasets, assets, and dataset aliases (there is an `open ticket #2329 <https://github.com/astronomer/astronomer-cosmos/issues/2329>`__ to address this)
+- Per-model Airflow Assets (Datasets in Airflow 2) are emitted after a model, seed, snapshot, or semantic metric view pod succeeds (including ``deferrable=True``) when ``emit_datasets=True`` (the default, controlled by :ref:`emit_assets`), a ``ProfileConfig`` with a supported adapter namespace is supplied, and relation metadata is available from ``LoadMode.DBT_MANIFEST`` (or ``ProjectConfig.manifest_path``). Disable per DAG/TaskGroup with ``RenderConfig(emit_datasets=False)`` or ``operator_args={"emit_datasets": False}``.
 - Does not handle installing dbt deps for users (there is an `open ticket #679 <https://github.com/astronomer/astronomer-cosmos/issues/679>`__ to address this)
 - Does not support :ref:`ProfileMapping <use-profile-mapping>` (there is an `open ticket #749 <https://github.com/astronomer/astronomer-cosmos/issues/749>`__ to address this)
 - Does not support :ref:`callbacks` (there is an `open ticket #1575 <https://github.com/astronomer/astronomer-cosmos/issues/1575>`__ to address this)

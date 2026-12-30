@@ -414,6 +414,12 @@ def create_task_metadata(  # noqa: C901
             "dbt_dag_task_group_identifier": dbt_dag_task_group_identifier,
             "package_name": node.package_name,
         }
+        if node.database and node.schema and node.alias:
+            extra_context["dbt_node_relation"] = {
+                "database": node.database,
+                "schema": node.schema,
+                "alias": node.alias,
+            }
         resource_suffix_map = {
             TestBehavior.BUILD: "build",
             DbtResourceType.MODEL: "run",

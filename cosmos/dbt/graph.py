@@ -142,6 +142,9 @@ class DbtNode:
     has_non_detached_test: bool = False
     downstream: list[str] = field(default_factory=lambda: [])
     fqn: list[str] | None = None
+    database: str | None = None
+    schema: str | None = None
+    alias: str | None = None
 
     @property
     def file_path(self) -> Path:
@@ -478,6 +481,12 @@ def parse_dbt_ls_output(project_path: Path | None, ls_stdout: str) -> dict[str, 
                         else False
                     ),
                     fqn=node_dict.get("fqn"),
+                    database=node_dict.get("database"),
+                    schema=node_dict.get("schema"),
+                    alias=(
+                        node_dict.get("alias")
+                        or (node_dict.get("name") if node_dict.get("database") and node_dict.get("schema") else None)
+                    ),
                 )
             except (KeyError, TypeError):
                 logger.info("Could not parse following the dbt ls line even though it was a valid JSON `%s`", line)
@@ -528,6 +537,9 @@ def _build_dbt_node_from_manifest_resource(
             is_freshness_effective(node_dict.get("freshness")) if resource_type == DbtResourceType.SOURCE else False
         ),
         fqn=node_dict.get("fqn"),
+        database=node_dict.get("database"),
+        schema=node_dict.get("schema"),
+        alias=node_dict.get("alias") or node_dict.get("name"),
     )
 
 

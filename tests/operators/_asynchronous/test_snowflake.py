@@ -138,6 +138,21 @@ def test_dbt_run_airflow_async_snowflake_operator_init(profile_config_mock):
     assert operator.deferrable is True
 
 
+def test_dbt_run_airflow_async_snowflake_operator_passes_profile_query_tag(profile_config_mock):
+    profile_config_mock.profile_mapping.profile["query_tag"] = "r8_profile_tag"
+    operator = DbtRunAirflowAsyncSnowflakeOperator(
+        task_id="test_task",
+        project_dir="/path/to/project",
+        profile_config=profile_config_mock,
+        dbt_kwargs={"task_id": "test_task"},
+    )
+    # Real provider stores these on hook_params; the unit-test stub keeps session_parameters.
+    session_parameters = getattr(operator, "session_parameters", None) or (operator.hook_params or {}).get(
+        "session_parameters"
+    )
+    assert session_parameters == {"QUERY_TAG": "r8_profile_tag"}
+
+
 def test_dbt_run_airflow_async_snowflake_operator_init_with_deferrable_false_warns(profile_config_mock):
     mock_log = MagicMock()
     with patch.object(DbtRunAirflowAsyncSnowflakeOperator, "log", new_callable=PropertyMock, return_value=mock_log):
@@ -402,6 +417,37 @@ def test_register_event_with_account(mock_register_dataset, profile_config_mock)
 
 
 @patch.object(DbtRunAirflowAsyncSnowflakeOperator, "register_dataset")
+def test_register_event_uses_resolved_database_schema_alias(mock_register_dataset, profile_config_mock):
+    operator = DbtRunAirflowAsyncSnowflakeOperator(
+        task_id="test_task",
+        project_dir="/path/to/project",
+        profile_config=profile_config_mock,
+        dbt_kwargs={"task_id": "test_task"},
+    )
+    operator.account = "xy12345"
+    operator.database = "ANALYTICS"
+    operator.schema = "COSMOS"
+    operator.async_context = {
+        "dbt_node_config": {
+            "unique_id": "model.my_project.m_custom_schema",
+            "database": "ANALYTICS",
+            "schema": "COSMOS_CUSTOM_SUB",
+            "alias": "custom_alias",
+        }
+    }
+
+    operator._register_event(MagicMock())
+
+    args, _kwargs = mock_register_dataset.call_args
+    uri = args[1][0].uri
+    if AIRFLOW_VERSION >= Version("3.0.0"):
+        assert uri == "snowflake://xy12345/ANALYTICS/COSMOS_CUSTOM_SUB/custom_alias"
+    else:
+        assert "COSMOS_CUSTOM_SUB" in uri
+        assert "custom_alias" in uri
+
+
+@patch.object(DbtRunAirflowAsyncSnowflakeOperator, "register_dataset")
 def test_register_event_without_account_skips(mock_register_dataset, profile_config_mock):
     """Snowflake Asset URIs require account/database/schema; skip emission when account is missing."""
     operator = DbtRunAirflowAsyncSnowflakeOperator(
@@ -603,6 +649,36 @@ def test_setup_mock_classifies_writes_as_not_read_only(snowflake_setup_mock_ns, 
 
 
 @pytest.mark.parametrize(
+    "sql",
+    [
+        "USE WAREHOUSE COMPUTE_WH; DELETE FROM t",
+        "SELECT 1; INSERT INTO t VALUES (1)",
+        "select '--' as x; delete from t",
+        "/* c */ select 1; delete from t",
+        "SHOW TABLES; TRUNCATE t",
+        "ALTER SESSION SET x=1; DROP TABLE t",
+        "SELECT SYSTEM$WAIT(1)",
+        "SELECT SYSTEM$CANCEL_ALL_QUERIES()",
+    ],
+)
+def test_setup_mock_rejects_multi_statement_and_system_as_not_read_only(snowflake_setup_mock_ns, sql):
+    assert snowflake_setup_mock_ns["is_read_only"](sql) is False
+
+
+@pytest.mark.parametrize(
+    "sql, expected",
+    [
+        ("select '--' as x; delete from t", ["select '--' as x;", "delete from t"]),
+        ("USE WAREHOUSE wh; DELETE FROM t", ["USE WAREHOUSE wh;", "DELETE FROM t"]),
+        ("alter session set query_tag = 'a;b'; select 1", ["alter session set query_tag = 'a;b';", "select 1"]),
+        ("select 1", ["select 1"]),
+    ],
+)
+def test_split_sql_statements_respects_strings_and_comments(snowflake_setup_mock_ns, sql, expected):
+    assert snowflake_setup_mock_ns["split_sql_statements"](sql) == expected
+
+
+@pytest.mark.parametrize(
     "sql, expected",
     [
         ("create schema if not exists ANALYTICS.COSMOS", True),
@@ -725,6 +801,7 @@ def _install_snowflake_mock_and_record():
     """Install the setup-async mock over a recording fake execute; return the recorded SQL list."""
     pytest.importorskip("dbt.adapters.snowflake")
     from dbt.adapters.snowflake.connections import SnowflakeConnectionManager
+    from dbt.task.run import RunTask
 
     recorded: list[str] = []
 
@@ -733,12 +810,14 @@ def _install_snowflake_mock_and_record():
         return ("real_response", "real_table")
 
     original = SnowflakeConnectionManager.execute
+    original_run_task = RunTask.run
     SnowflakeConnectionManager.execute = fake_execute
     try:
         _mock_snowflake_adapter()
         patched = SnowflakeConnectionManager.execute
     finally:
         SnowflakeConnectionManager.execute = original
+        RunTask.run = original_run_task
     return patched, recorded
 
 
@@ -755,7 +834,7 @@ def test_setup_mock_does_not_execute_writes(sql):
     """Model writes under ModelRunner are mocked; they must not hit Snowflake."""
     pytest.importorskip("dbt.adapters.snowflake")
     from dbt.adapters.snowflake.connections import SnowflakeConnectionManager
-    from dbt.task.run import ModelRunner
+    from dbt.task.run import ModelRunner, RunTask
 
     recorded: list[str] = []
     result_holder: dict[str, Any] = {}
@@ -771,6 +850,7 @@ def test_setup_mock_does_not_execute_writes(sql):
     namespace = _load_snowflake_setup_async_mock_namespace()
     original_execute = SnowflakeConnectionManager.execute
     original_model_runner = ModelRunner.execute
+    original_run_task = RunTask.run
     SnowflakeConnectionManager.execute = fake_connection_execute
     ModelRunner.execute = fake_model_runner_execute
     try:
@@ -779,6 +859,7 @@ def test_setup_mock_does_not_execute_writes(sql):
     finally:
         SnowflakeConnectionManager.execute = original_execute
         ModelRunner.execute = original_model_runner
+        RunTask.run = original_run_task
 
     response, table = result_holder["result"]
     assert recorded == []
@@ -791,7 +872,7 @@ def test_setup_mock_prepends_schema_ddl_to_run_sql(tmp_path):
     pytest.importorskip("dbt.adapters.snowflake")
     from dbt.adapters.snowflake.connections import SnowflakeConnectionManager
     from dbt.contracts.graph.nodes import ParsedNode
-    from dbt.task.run import ModelRunner
+    from dbt.task.run import ModelRunner, RunTask
 
     run_sql = tmp_path / "run" / "events.sql"
     run_sql.parent.mkdir(parents=True)
@@ -812,6 +893,7 @@ def test_setup_mock_prepends_schema_ddl_to_run_sql(tmp_path):
     original_execute = SnowflakeConnectionManager.execute
     original_model_runner = ModelRunner.execute
     original_write_node = ParsedNode.write_node
+    original_run_task = RunTask.run
     SnowflakeConnectionManager.execute = fake_connection_execute
     ModelRunner.execute = fake_model_runner_execute
     ParsedNode.write_node = fake_write_node
@@ -836,6 +918,7 @@ def test_setup_mock_prepends_schema_ddl_to_run_sql(tmp_path):
         SnowflakeConnectionManager.execute = original_execute
         ModelRunner.execute = original_model_runner
         ParsedNode.write_node = original_write_node
+        RunTask.run = original_run_task
 
     rewritten = run_sql.read_text(encoding="utf-8").lower()
     assert "create schema if not exists analytics.cosmos" in rewritten
@@ -848,7 +931,7 @@ def test_setup_mock_rejects_unattributed_writes(tmp_path):
     pytest.importorskip("dbt.adapters.snowflake")
     from dbt.adapters.snowflake.connections import SnowflakeConnectionManager
     from dbt.contracts.graph.nodes import ParsedNode
-    from dbt.task.run import ModelRunner
+    from dbt.task.run import ModelRunner, RunTask
 
     namespace = _load_snowflake_setup_async_mock_namespace()
 
@@ -858,6 +941,7 @@ def test_setup_mock_rejects_unattributed_writes(tmp_path):
     original_execute = SnowflakeConnectionManager.execute
     original_model_runner = ModelRunner.execute
     original_write_node = ParsedNode.write_node
+    original_run_task = RunTask.run
     SnowflakeConnectionManager.execute = fake_connection_execute
     try:
         namespace["install"]()
@@ -867,6 +951,7 @@ def test_setup_mock_rejects_unattributed_writes(tmp_path):
         SnowflakeConnectionManager.execute = original_execute
         ModelRunner.execute = original_model_runner
         ParsedNode.write_node = original_write_node
+        RunTask.run = original_run_task
 
 
 def test_setup_mock_flush_skips_missing_parent(tmp_path):
@@ -874,7 +959,7 @@ def test_setup_mock_flush_skips_missing_parent(tmp_path):
     pytest.importorskip("dbt.adapters.snowflake")
     from dbt.adapters.snowflake.connections import SnowflakeConnectionManager
     from dbt.contracts.graph.nodes import ParsedNode
-    from dbt.task.run import ModelRunner
+    from dbt.task.run import ModelRunner, RunTask
 
     run_dir = tmp_path / "run"
     run_dir.mkdir()
@@ -893,6 +978,7 @@ def test_setup_mock_flush_skips_missing_parent(tmp_path):
     original_execute = SnowflakeConnectionManager.execute
     original_model_runner = ModelRunner.execute
     original_write_node = ParsedNode.write_node
+    original_run_task = RunTask.run
     SnowflakeConnectionManager.execute = fake_connection_execute
     ModelRunner.execute = fake_model_runner_execute
     ParsedNode.write_node = lambda *args, **kwargs: None
@@ -917,3 +1003,136 @@ def test_setup_mock_flush_skips_missing_parent(tmp_path):
         SnowflakeConnectionManager.execute = original_execute
         ModelRunner.execute = original_model_runner
         ParsedNode.write_node = original_write_node
+        RunTask.run = original_run_task
+
+
+def test_setup_mock_captures_session_directives_under_model(tmp_path):
+    """USE WAREHOUSE / ALTER SESSION under ModelRunner are mocked and recorded for SQL API."""
+    pytest.importorskip("dbt.adapters.snowflake")
+    from dbt.adapters.snowflake.connections import SnowflakeConnectionManager
+    from dbt.contracts.graph.nodes import ParsedNode
+    from dbt.task.run import ModelRunner, RunTask
+
+    run_sql = tmp_path / "run" / "events.sql"
+    run_sql.parent.mkdir(parents=True)
+    run_sql.write_text("create or replace table events as select 1 as id;\n", encoding="utf-8")
+
+    namespace = _load_snowflake_setup_async_mock_namespace()
+    recorded: list[str] = []
+
+    def fake_connection_execute(self, sql, auto_begin=False, fetch=None, limit=None):
+        recorded.append(str(sql))
+        return ("real_response", "real_table")
+
+    def fake_model_runner_execute(self, model, adapter):
+        SnowflakeConnectionManager.execute(self, "use warehouse SNOWFLAKE_LEARNING_WH")
+        SnowflakeConnectionManager.execute(self, "alter session set query_tag = 'r8_model_tag'")
+        SnowflakeConnectionManager.execute(self, "create or replace table events as select 1 as id")
+        SnowflakeConnectionManager.execute(self, "use warehouse COMPUTE_WH")
+
+    original_execute = SnowflakeConnectionManager.execute
+    original_model_runner = ModelRunner.execute
+    original_write_node = ParsedNode.write_node
+    original_run_task = RunTask.run
+    SnowflakeConnectionManager.execute = fake_connection_execute
+    ModelRunner.execute = fake_model_runner_execute
+    ParsedNode.write_node = lambda *args, **kwargs: None
+    try:
+        namespace["install"]()
+        model = _model("model.snowflake_async.events", "table")
+        ModelRunner.execute(MagicMock(), model, MagicMock())
+        node = MagicMock()
+        node.unique_id = "model.snowflake_async.events"
+        ParsedNode.write_node(node, str(tmp_path), "run/events.sql", "unused")
+        namespace["_flush_run_sql"]()
+    finally:
+        SnowflakeConnectionManager.execute = original_execute
+        ModelRunner.execute = original_model_runner
+        ParsedNode.write_node = original_write_node
+        RunTask.run = original_run_task
+
+    assert recorded == []  # session + writes mocked under ModelRunner
+    rewritten = run_sql.read_text(encoding="utf-8").lower()
+    assert "use warehouse snowflake_learning_wh" in rewritten
+    assert "alter session set query_tag = 'r8_model_tag'" in rewritten
+    assert "create or replace table events" in rewritten
+    assert rewritten.index("use warehouse snowflake_learning_wh") < rewritten.index("create or replace table")
+
+
+def test_setup_mock_flush_rewrites_single_captured_statement(tmp_path):
+    """A single captured write that differs from dbt's stored run SQL must be kept."""
+    pytest.importorskip("dbt.adapters.snowflake")
+    from dbt.adapters.snowflake.connections import SnowflakeConnectionManager
+    from dbt.contracts.graph.nodes import ParsedNode
+    from dbt.task.run import ModelRunner, RunTask
+
+    run_sql = tmp_path / "run" / "events.sql"
+    run_sql.parent.mkdir(parents=True)
+    run_sql.write_text("select 1 as id;\n", encoding="utf-8")  # what dbt stored
+
+    namespace = _load_snowflake_setup_async_mock_namespace()
+
+    def fake_connection_execute(self, sql, auto_begin=False, fetch=None, limit=None):
+        return ("real_response", "real_table")
+
+    def fake_model_runner_execute(self, model, adapter):
+        SnowflakeConnectionManager.execute(self, "insert into side_audit values (99)")
+
+    original_execute = SnowflakeConnectionManager.execute
+    original_model_runner = ModelRunner.execute
+    original_write_node = ParsedNode.write_node
+    original_run_task = RunTask.run
+    SnowflakeConnectionManager.execute = fake_connection_execute
+    ModelRunner.execute = fake_model_runner_execute
+    ParsedNode.write_node = lambda *args, **kwargs: None
+    try:
+        namespace["install"]()
+        ModelRunner.execute(MagicMock(), _model("model.snowflake_async.events", "table"), MagicMock())
+        node = MagicMock()
+        node.unique_id = "model.snowflake_async.events"
+        ParsedNode.write_node(node, str(tmp_path), "run/events.sql", "unused")
+        namespace["_flush_run_sql"]()
+    finally:
+        SnowflakeConnectionManager.execute = original_execute
+        ModelRunner.execute = original_model_runner
+        ParsedNode.write_node = original_write_node
+        RunTask.run = original_run_task
+
+    assert "insert into side_audit values (99)" in run_sql.read_text(encoding="utf-8").lower()
+
+
+def test_setup_mock_does_not_execute_multi_statement_hook_writes():
+    """Leading session/metadata statements must not make later writes hit Snowflake during setup."""
+    pytest.importorskip("dbt.adapters.snowflake")
+    from dbt.adapters.snowflake.connections import SnowflakeConnectionManager
+    from dbt.task.run import ModelRunner, RunTask
+
+    recorded: list[str] = []
+    result_holder: dict[str, Any] = {}
+    hook_sql = "USE WAREHOUSE COMPUTE_WH; DELETE FROM side_audit"
+
+    def fake_connection_execute(self, sql_arg, auto_begin=False, fetch=None, limit=None):
+        recorded.append(str(sql_arg))
+        return ("real_response", "real_table")
+
+    def fake_model_runner_execute(self, model, adapter):
+        result_holder["result"] = SnowflakeConnectionManager.execute(self, hook_sql)
+
+    namespace = _load_snowflake_setup_async_mock_namespace()
+    original_execute = SnowflakeConnectionManager.execute
+    original_model_runner = ModelRunner.execute
+    original_run_task = RunTask.run
+    SnowflakeConnectionManager.execute = fake_connection_execute
+    ModelRunner.execute = fake_model_runner_execute
+    try:
+        namespace["install"]()
+        ModelRunner.execute(MagicMock(), _model("model.test.events", "table"), MagicMock())
+    finally:
+        SnowflakeConnectionManager.execute = original_execute
+        ModelRunner.execute = original_model_runner
+        RunTask.run = original_run_task
+
+    assert recorded == []
+    response, table = result_holder["result"]
+    assert response._message == "mock_snowflake_adapter_response" or "mock" in str(response)
+    assert len(table) == 0

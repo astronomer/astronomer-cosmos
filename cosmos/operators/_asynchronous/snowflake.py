@@ -64,7 +64,7 @@ _SUPPORTED_MATERIALIZATIONS = frozenset({"table", "view", "incremental"})
 _SUPPORTED_INCREMENTAL_STRATEGIES = frozenset({"merge", "delete+insert", "append", "insert_overwrite"})
 _DEFAULT_ON_SCHEMA_CHANGE = "ignore"
 
-_READ_ONLY_STARTS = ("show", "describe", "desc", "select", "explain", "list", "ls")
+_METADATA_STARTS = ("show", "describe", "desc", "select", "explain", "list", "ls")
 _SESSION_STARTS = ("use", "alter session")
 _WRITE_KEYWORDS = re.compile(
     r"\b(insert|update|delete|merge|create|drop|alter|truncate|copy|put|remove|undrop|"
@@ -74,23 +74,150 @@ _WRITE_KEYWORDS = re.compile(
 _installed = False
 
 
+def split_sql_statements(sql: str) -> list[str]:
+    """Split SQL on top-level semicolons, respecting quotes and comments.
+
+    Matches the practical behaviour of snowflake-connector ``split_statements`` for
+    hooks that mix session/metadata statements with writes.
+    """
+    statements: list[str] = []
+    buf: list[str] = []
+    i = 0
+    n = len(sql)
+    in_single = False
+    in_double = False
+    in_line_comment = False
+    in_block_comment = False
+
+    while i < n:
+        ch = sql[i]
+        nxt = sql[i + 1] if i + 1 < n else ""
+
+        if in_line_comment:
+            buf.append(ch)
+            if ch == "\n":
+                in_line_comment = False
+            i += 1
+            continue
+
+        if in_block_comment:
+            buf.append(ch)
+            if ch == "*" and nxt == "/":
+                buf.append(nxt)
+                i += 2
+                in_block_comment = False
+                continue
+            i += 1
+            continue
+
+        if in_single:
+            buf.append(ch)
+            if ch == "'" and nxt == "'":
+                buf.append(nxt)
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+
+        if in_double:
+            buf.append(ch)
+            if ch == '"' and nxt == '"':
+                buf.append(nxt)
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+
+        if ch == "-" and nxt == "-":
+            buf.append(ch)
+            buf.append(nxt)
+            i += 2
+            in_line_comment = True
+            continue
+
+        if ch == "/" and nxt == "*":
+            buf.append(ch)
+            buf.append(nxt)
+            i += 2
+            in_block_comment = True
+            continue
+
+        if ch == "'":
+            in_single = True
+            buf.append(ch)
+            i += 1
+            continue
+
+        if ch == '"':
+            in_double = True
+            buf.append(ch)
+            i += 1
+            continue
+
+        if ch == ";":
+            buf.append(ch)
+            statement = "".join(buf).strip()
+            if statement:
+                statements.append(statement)
+            buf = []
+            i += 1
+            continue
+
+        buf.append(ch)
+        i += 1
+
+    trailing = "".join(buf).strip()
+    if trailing:
+        statements.append(trailing)
+    return statements
+
+
 def strip_comments(sql: str) -> str:
     sql = re.sub(r"/\*.*?\*/", " ", sql, flags=re.DOTALL)
     sql = re.sub(r"--[^\n]*", " ", sql)
     return " ".join(sql.lower().split())
 
 
-def is_read_only(sql: str) -> bool:
-    """Return True when the statement may be sent to Snowflake during setup async."""
-    statement = strip_comments(sql).lstrip("( ")
+def _normalized_statement(sql: str) -> str:
+    return strip_comments(sql).lstrip("( ")
+
+
+def is_session_statement(sql: str) -> bool:
+    """True for USE / ALTER SESSION directives (including warehouse and query_tag)."""
+    statement = _normalized_statement(sql)
+    return bool(statement) and statement.startswith(_SESSION_STARTS)
+
+
+def is_metadata_read(sql: str) -> bool:
+    """True for single-statement metadata reads safe to run during setup.
+
+    ``SELECT`` that calls ``SYSTEM$`` is treated as not metadata: those can have
+    side effects (wait/cancel) and must not run against the warehouse during setup.
+    """
+    statement = _normalized_statement(sql)
     if not statement:
         return False
-    if statement.startswith(_SESSION_STARTS):
-        return True
     if statement.startswith("with"):
-        # A CTE can precede INSERT / MERGE / UPDATE / DELETE; only a plain SELECT is read-only.
-        return _WRITE_KEYWORDS.search(statement) is None
-    return statement.startswith(_READ_ONLY_STARTS)
+        return _WRITE_KEYWORDS.search(statement) is None and "system$" not in statement
+    if statement.startswith("select"):
+        return "system$" not in statement
+    return statement.startswith(_METADATA_STARTS)
+
+
+def is_read_only(sql: str) -> bool:
+    """True when every statement is a metadata read or session directive.
+
+    Multi-statement strings that mix a leading read/session statement with a write
+    return False so setup mocks (and records or rejects) the whole batch.
+    """
+    statements = split_sql_statements(sql)
+    if not statements:
+        return False
+    return all(is_metadata_read(statement) or is_session_statement(statement) for statement in statements)
 
 
 def is_schema_ddl(sql: str) -> bool:
@@ -251,45 +378,58 @@ def install() -> None:
     run_path_by_model: dict[str, str] = {}
     schema_ddls: list[str] = []
     schema_ddl_keys: set[str] = set()
+    flushed = {"done": False}
 
     original_execute = SnowflakeConnectionManager.execute
     original_model_runner_execute = ModelRunner.execute
     original_write_node = ParsedNode.write_node
 
-    def execute_with_reads(  # type: ignore[no-untyped-def]
-        self, sql, auto_begin=False, fetch=None, limit=None
-    ) -> tuple[AdapterResponse, agate.Table]:
-        if is_read_only(str(sql)):
-            return original_execute(self, sql, auto_begin=auto_begin, fetch=fetch, limit=limit)
-        return AdapterResponse("mock_snowflake_adapter_response"), empty_table()
+    def _under_model() -> bool:
+        unique_id = getattr(tls, "model_unique_id", None)
+        return isinstance(unique_id, str) and unique_id.startswith("model.")
+
+    def _should_send_to_snowflake(sql_text: str) -> bool:
+        """Pass through only statements that must hit Snowflake during setup.
+
+        Outside ModelRunner: metadata reads and session directives (connection setup).
+        Under ModelRunner: metadata reads only. Session directives such as
+        ``USE WAREHOUSE`` / ``ALTER SESSION SET query_tag`` are mocked and recorded
+        so the SQL API session replays them with the model SQL.
+        """
+        statements = split_sql_statements(sql_text)
+        if not statements:
+            return False
+        if _under_model():
+            return all(is_metadata_read(statement) for statement in statements)
+        return all(
+            is_metadata_read(statement) or is_session_statement(statement) for statement in statements
+        )
 
     def execute(self, sql, auto_begin=False, fetch=None, limit=None):  # type: ignore[no-untyped-def]
-        result = execute_with_reads(self, sql, auto_begin=auto_begin, fetch=fetch, limit=limit)
-        response = result[0] if isinstance(result, tuple) and result else None
-        mocked = getattr(response, "_message", None) == "mock_snowflake_adapter_response" or (
-            "mock_snowflake_adapter_response" in str(response)
-        )
-        if mocked:
-            sql_text = str(sql)
-            unique_id = getattr(tls, "model_unique_id", None)
-            # CREATE SCHEMA often runs outside ModelRunner; capture it globally and
-            # prepend it to each model run file so the SQL API creates the schema
-            # without setup performing warehouse writes.
-            if is_schema_ddl(sql_text):
-                key = strip_comments(sql_text)
-                with lock:
-                    if key not in schema_ddl_keys:
-                        schema_ddl_keys.add(key)
-                        schema_ddls.append(sql_text)
-            elif isinstance(unique_id, str) and unique_id.startswith("model."):
-                with lock:
-                    writes_by_model.setdefault(unique_id, []).append(sql_text)
-            else:
-                raise RuntimeError(
-                    "Cosmos ExecutionMode.AIRFLOW_ASYNC on Snowflake cannot attribute mocked SQL "
-                    "to a model during setup (often on-run-start / on-run-end project hooks): "
-                    f"{_sql_preview(sql_text)}. Remove those hooks or use ExecutionMode.LOCAL."
-                )
+        sql_text = str(sql)
+        if _should_send_to_snowflake(sql_text):
+            return original_execute(self, sql, auto_begin=auto_begin, fetch=fetch, limit=limit)
+
+        result = (AdapterResponse("mock_snowflake_adapter_response"), empty_table())
+        unique_id = getattr(tls, "model_unique_id", None)
+        # CREATE SCHEMA often runs outside ModelRunner; capture it globally and
+        # prepend it to each model run file so the SQL API creates the schema
+        # without setup performing warehouse writes.
+        if is_schema_ddl(sql_text):
+            key = strip_comments(sql_text)
+            with lock:
+                if key not in schema_ddl_keys:
+                    schema_ddl_keys.add(key)
+                    schema_ddls.append(sql_text)
+        elif isinstance(unique_id, str) and unique_id.startswith("model."):
+            with lock:
+                writes_by_model.setdefault(unique_id, []).append(sql_text)
+        else:
+            raise RuntimeError(
+                "Cosmos ExecutionMode.AIRFLOW_ASYNC on Snowflake cannot attribute mocked SQL "
+                "to a model during setup (often on-run-start / on-run-end project hooks): "
+                f"{_sql_preview(sql_text)}. Remove those hooks or use ExecutionMode.LOCAL."
+            )
         return result
 
     def model_runner_execute(self, model, adapter):  # type: ignore[no-untyped-def]
@@ -338,25 +478,52 @@ def install() -> None:
                 if strip_comments(ddl) not in model_keys
             ]
 
-            if len(statements) > 1:
+            if statements:
+                # Prefer captured statements (hooks, session directives, multi-statement
+                # materializations) over dbt's stored run SQL, including the single-
+                # statement case where the captured write differs from what dbt wrote.
                 parts = prefix + [_ensure_semicolon(statement) for statement in statements]
+                path_obj.write_text("\n\n".join(parts) + "\n", encoding="utf-8")
             elif prefix:
-                if statements:
-                    body = _ensure_semicolon(statements[0])
-                else:
-                    body = stored.strip()
-                    if body and not body.endswith(";"):
-                        body += ";"
+                body = stored.strip()
+                if body and not body.endswith(";"):
+                    body += ";"
                 parts = prefix + ([body] if body else [])
-            else:
-                continue
-            path_obj.write_text("\n\n".join(parts) + "\n", encoding="utf-8")
+                if parts:
+                    path_obj.write_text("\n\n".join(parts) + "\n", encoding="utf-8")
+        flushed["done"] = True
+
+    def flush_or_fail() -> None:
+        """Run flush; on failure force a non-zero process exit so setup fails clearly."""
+        if flushed["done"]:
+            return
+        try:
+            flush()
+        except Exception:
+            import os
+            import traceback
+
+            traceback.print_exc()
+            # atexit exceptions are otherwise ignored and dbt can still exit 0.
+            os._exit(1)
+
+    from dbt.task.run import RunTask
+
+    # ``RunTask.run`` is the GraphRunnableTask entrypoint across dbt-snowflake 1.8–1.12.
+    original_run_task_run = RunTask.run
+
+    def run_task_run_with_flush(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+        result = original_run_task_run(self, *args, **kwargs)
+        flush()
+        return result
+
+    RunTask.run = run_task_run_with_flush
 
     SnowflakeConnectionManager.execute = execute
     ModelRunner.execute = model_runner_execute
     ParsedNode.write_node = write_node
     globals()["_flush_run_sql"] = flush
-    atexit.register(flush)
+    atexit.register(flush_or_fail)
 '''
 
 
@@ -463,6 +630,15 @@ class DbtRunAirflowAsyncSnowflakeOperator(SnowflakeSqlApiOperator, AbstractDbtLo
         # Callers can pass an exact count via operator_args when they prefer.
         statement_count = kwargs.pop("statement_count", 0)
 
+        # Carry the profile-level query_tag into the SQL API session. Per-model
+        # ``query_tag`` / ``snowflake_warehouse`` are replayed from captured SQL
+        # (ALTER SESSION / USE WAREHOUSE) when present.
+        session_parameters = kwargs.pop("session_parameters", None)
+        if session_parameters is None:
+            profile_query_tag = profile.get("query_tag")
+            if profile_query_tag is not None and str(profile_query_tag) != "":
+                session_parameters = {"QUERY_TAG": str(profile_query_tag)}
+
         if kwargs.pop("deferrable", True) is False:
             self.log.warning(
                 "DbtRunAirflowAsyncSnowflakeOperator requires deferrable=True. "
@@ -480,6 +656,7 @@ class DbtRunAirflowAsyncSnowflakeOperator(SnowflakeSqlApiOperator, AbstractDbtLo
             warehouse=warehouse,
             role=role,
             statement_count=statement_count,
+            session_parameters=session_parameters,
             deferrable=True,
             **kwargs,
         )
@@ -634,11 +811,12 @@ class DbtRunAirflowAsyncSnowflakeOperator(SnowflakeSqlApiOperator, AbstractDbtLo
     def _register_event(self, context: Context) -> None:
         dbt_node_config = self.async_context.get("dbt_node_config", {})
         unique_id = dbt_node_config.get("unique_id", f"unknown_model_{self.task_id}")
-        table_name = unique_id.split(".")[-1]
-
+        # Prefer the node's resolved relation (LOCAL / OpenLineage parity): database,
+        # schema, and alias from the dbt graph when present.
+        table_name = dbt_node_config.get("alias") or dbt_node_config.get("name") or unique_id.split(".")[-1]
         account = getattr(self, "account", "") or ""
-        database = self.database or ""
-        schema = self.schema or ""
+        database = dbt_node_config.get("database") or self.database or ""
+        schema = dbt_node_config.get("schema") or self.schema or ""
 
         # Snowflake provider Asset sanitizer requires
         # ``snowflake://{account}/{database}/{schema}/{table}`` (Airflow 3+).

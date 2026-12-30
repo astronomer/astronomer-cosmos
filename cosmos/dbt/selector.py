@@ -31,6 +31,7 @@ SOURCE_SELECTOR = "source:"
 EXPOSURE_SELECTOR = "exposure:"
 PACKAGE_SELECTOR = "package:"
 GROUP_SELECTOR = "group:"
+LATEST_VERSION_SELECTOR = "version:latest"
 RESOURCE_TYPE_SELECTOR = "resource_type:"
 EXCLUDE_RESOURCE_TYPE_SELECTOR = "exclude_resource_type:"
 PLUS_SELECTOR = "+"
@@ -210,6 +211,7 @@ class GraphSelector:
         source:source_name
         exclude_resource_type:resource_name
         exposure:exposure_name
+        version:latest
 
     https://docs.getdbt.com/reference/node-selection/graph-operators
     """
@@ -388,6 +390,15 @@ class GraphSelector:
                 root_nodes.update(
                     {node_id for node_id, node in nodes.items() if node.config.get("group") == group_selection}
                 )
+
+        elif self.node_name.strip() == LATEST_VERSION_SELECTOR:
+            root_nodes.update(
+                node_id
+                for node_id, node in nodes.items()
+                if node.resource_type == DbtResourceType.MODEL
+                and node.version is not None
+                and node.version == node.latest_version
+            )
 
         elif CONFIG_SELECTOR in self.node_name:
             config_selection_key, config_selection_value = self.node_name[len(CONFIG_SELECTOR) :].split(":")
@@ -1593,7 +1604,12 @@ def validate_filters(exclude: list[str], select: list[str]) -> None:
     """
     filters = [["select", select], ["exclude", exclude]]
     for filter_type, filter in filters:
-        for filter_parameter in filter:
+        for statement in filter:
+            # ``version:latest`` items are accepted on their own, so ``my_model,version:latest`` passes. The rest of
+            # the statement goes through the checks below unchanged.
+            filter_parameter = ",".join(
+                item for item in statement.split(",") if item.strip() != LATEST_VERSION_SELECTOR
+            )
             if (
                 filter_parameter.startswith(PATH_SELECTOR)
                 or filter_parameter.startswith(TAG_SELECTOR)
@@ -1609,4 +1625,9 @@ def validate_filters(exclude: list[str], select: list[str]) -> None:
             ):
                 continue
             elif ":" in filter_parameter:
-                raise CosmosValueError(f"Invalid {filter_type} filter: {filter_parameter}")
+                raise CosmosValueError(f"Invalid {filter_type} filter: {statement}")
+
+
+def uses_latest_version_selector(statements: list[str]) -> bool:
+    """True if any comma-separated item of ``statements`` is ``version:latest``."""
+    return any(item.strip() == LATEST_VERSION_SELECTOR for statement in statements for item in statement.split(","))

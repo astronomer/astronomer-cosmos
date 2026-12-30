@@ -233,9 +233,14 @@ def _store_startup_event_from_log(task_instance: Any, log_line: dict[str, Any]) 
     # Hold the lock for the full read-modify-write cycle.  We call xcom_push
     # directly (bypassing safe_xcom_push) to avoid a deadlock: Lock is not
     # re-entrant, so acquiring it again inside safe_xcom_push would block forever.
+    event = {"name": event_name, "msg": msg, "ts": ts}
     with xcom_set_lock:
         current = list(task_instance.xcom_pull(key=_DBT_STARTUP_EVENTS_XCOM_KEY) or [])
-        current.append({"name": event_name, "msg": msg, "ts": ts})
+        # The deferrable watcher producer re-reads the whole pod log when a log read is
+        # retried, so the same startup line can arrive more than once. Keep one copy.
+        if event in current:
+            return
+        current.append(event)
         task_instance.xcom_push(key=_DBT_STARTUP_EVENTS_XCOM_KEY, value=current)
 
 

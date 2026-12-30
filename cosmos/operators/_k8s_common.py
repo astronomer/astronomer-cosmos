@@ -202,6 +202,10 @@ def build_and_run_cmd(
     operator.log.info(result)
 
 
+# Bounded retry for reading the producer pod's log when replaying it on deferrable re-entry.
+_LOG_REPLAY_MAX_ATTEMPTS = 3
+_LOG_REPLAY_BACKOFF_SECONDS = 1.0
+
 # Pre-compiled regex patterns for warning detection (constant, compiled once)
 #
 # Warning count pattern
@@ -514,6 +518,33 @@ def finalize_producer_reentry(context: Context) -> None:
         _delete_xcom_backup(context)
 
 
+class _PodLogReadError(Exception):
+    """A failure reading or streaming the producer pod's log, wrapping the original error.
+
+    Only errors raised by the log read itself are wrapped this way. An ``ApiException`` or
+    ``HTTPError`` raised by a user's ``progress_callback`` is not a log-read failure: it
+    propagates as itself, without retries and without being stashed as a replay failure.
+    """
+
+    def __init__(self, original: Exception) -> None:
+        super().__init__(str(original))
+        self.original = original
+
+
+def _is_retryable_log_read_error(error: Exception) -> bool:
+    """Whether a pod log read error is worth retrying.
+
+    Rate limiting (429), server errors (5xx) and connection-level ``HTTPError``s are transient.
+    Other API errors, such as 403 (no ``pods/log`` permission) or 404 (pod already gone), will not
+    succeed on a retry, so they fail after a single attempt.
+    """
+    from kubernetes.client.exceptions import ApiException
+
+    if isinstance(error, ApiException):
+        return error.status == 429 or (error.status or 0) >= 500
+    return True
+
+
 def replay_pod_logs_through_callbacks(
     operator: Any,
     pod: Any,
@@ -531,6 +562,80 @@ def replay_pod_logs_through_callbacks(
     The whole log is always replayed (the provider's ``since_time`` is deliberately not accepted): the producer
     is a fresh instance on re-entry, so skipping already-displayed lines would lose earlier models' statuses
     and test results. Status XCom pushes are idempotent, so re-reading is safe.
+
+    A failed log read is retried with tenacity, as in the provider, up to
+    ``_LOG_REPLAY_MAX_ATTEMPTS`` times, re-reading the log from the start each time. Permanent
+    errors (for example 403 or 404) are not retried. If the log still cannot be read, the failure
+    is stashed on ``operator._log_replay_failure`` as an ``AirflowException``. It must not be the
+    original ``HTTPError`` / ``ApiException``: ``cncf.kubernetes`` 10.16.0+ catches those around
+    ``_write_logs`` in ``trigger_reentry`` and only logs a warning.
+
+    The deferrable producer raises the stashed failure from ``trigger_reentry`` only after the
+    provider returns normally, so a pod that itself failed keeps its original error and its
+    ``on_pod_completion`` / ``on_pod_teardown`` callbacks, while a successful pod still fails
+    instead of finishing green with incomplete watcher state. Only errors from reading or
+    streaming the log are retried and stashed; an error raised by a callback propagates as
+    itself, as it did before this replay existed.
+    """
+    import tenacity
+    from kubernetes.client.exceptions import ApiException
+
+    operator._log_replay_failure = None
+    operator._log_replay_ran = True
+    attempts = 0
+
+    def _attempt_replay() -> None:
+        nonlocal attempts
+        attempts += 1
+        _replay_pod_log_once(operator, pod, follow=follow)
+
+    def _warn_before_retry(retry_state: tenacity.RetryCallState) -> None:
+        wrapped = retry_state.outcome.exception() if retry_state.outcome else None
+        error = wrapped.original if isinstance(wrapped, _PodLogReadError) else wrapped
+        reason = error.reason if isinstance(error, ApiException) else error
+        delay = retry_state.next_action.sleep if retry_state.next_action else 0
+        operator.log.warning(
+            "Reading of logs interrupted with error %r (attempt %s/%s); will retry in %ss.",
+            reason,
+            retry_state.attempt_number,
+            _LOG_REPLAY_MAX_ATTEMPTS,
+            delay,
+        )
+
+    try:
+        # Same tenacity pattern the cncf.kubernetes provider uses for its own _write_logs,
+        # narrowed to transient errors: permanent 403/404 fail after a single attempt.
+        for attempt in tenacity.Retrying(
+            stop=tenacity.stop_after_attempt(_LOG_REPLAY_MAX_ATTEMPTS),
+            wait=tenacity.wait_exponential(multiplier=_LOG_REPLAY_BACKOFF_SECONDS, max=15),
+            retry=tenacity.retry_if_exception(
+                lambda e: isinstance(e, _PodLogReadError) and _is_retryable_log_read_error(e.original)
+            ),
+            before_sleep=_warn_before_retry,
+            reraise=True,
+        ):
+            with attempt:
+                _attempt_replay()
+    except _PodLogReadError as wrapped:
+        e = wrapped.original
+        reason = e.reason if isinstance(e, ApiException) else e
+        failure = AirflowException(f"Reading the producer pod's log failed after {attempts} attempt(s): {reason!r}")
+        failure.__cause__ = e
+        operator._log_replay_failure = failure
+        operator.log.error(
+            "Reading of logs failed after %s attempt(s) with error %r; the task will fail if the "
+            "pod succeeded, so the watcher state is not left incomplete.",
+            attempts,
+            reason,
+        )
+
+
+def _replay_pod_log_once(operator: Any, pod: Any, *, follow: bool) -> None:
+    """Read the producer pod's full log once and pass each non-empty line to the operator's callbacks.
+
+    Errors from the read call and from streaming the response are wrapped in ``_PodLogReadError``
+    so the caller can retry and stash them. Errors raised by a callback are deliberately left
+    unwrapped: they are not log-read failures and must propagate as themselves.
     """
     from airflow.providers.cncf.kubernetes.callbacks import ExecutionMode
     from kubernetes.client.exceptions import ApiException
@@ -545,7 +650,17 @@ def replay_pod_logs_through_callbacks(
             timestamps=False,
             _preload_content=False,
         )
-        for raw_line in raw_logs:
+    except (HTTPError, ApiException) as e:
+        raise _PodLogReadError(e) from e
+    try:
+        stream = iter(raw_logs)
+        while True:
+            try:
+                raw_line = next(stream)
+            except StopIteration:
+                break
+            except (HTTPError, ApiException) as e:
+                raise _PodLogReadError(e) from e
             line = raw_line.decode("utf-8", errors="backslashreplace").rstrip("\n")
             if not line:
                 continue
@@ -559,11 +674,15 @@ def replay_pod_logs_through_callbacks(
                     pod=pod,
                     **operator.pod_manager._extra_kwargs_for(callback),
                 )
-    except (HTTPError, ApiException) as e:
-        operator.log.warning(
-            "Reading of logs interrupted with error %r. Set log level to DEBUG for traceback.",
-            e if not isinstance(e, ApiException) else e.reason,
-        )
+    finally:
+        # Release the streaming response before any retry re-reads the log, so a failed
+        # attempt with follow=True does not leave a connection open.
+        close = getattr(raw_logs, "close", None)
+        if callable(close):
+            close()
+        release_conn = getattr(raw_logs, "release_conn", None)
+        if callable(release_conn):
+            release_conn()
 
 
 def inject_watcher_callback(kwargs: dict[str, Any]) -> None:

@@ -134,7 +134,7 @@ The following table provides recommended concurrency ratios based on execution m
      - 2:1
    * - ``ExecutionMode.LOCAL`` with dbt in a separate virtual environment
      - 1:1
-   * - ``ExecutionMode.AIRFLOW_ASYNC`` (BigQuery / Snowflake)
+   * - ``ExecutionMode.AIRFLOW_ASYNC`` (BigQuery)
      - 4:1
 
 .. note::

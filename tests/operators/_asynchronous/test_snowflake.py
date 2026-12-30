@@ -752,8 +752,35 @@ def test_setup_mock_passes_metadata_reads_through(sql):
 
 @pytest.mark.parametrize("sql", WRITE_STATEMENTS)
 def test_setup_mock_does_not_execute_writes(sql):
-    patched, recorded = _install_snowflake_mock_and_record()
-    response, table = patched(object(), sql)
+    """Model writes under ModelRunner are mocked; they must not hit Snowflake."""
+    pytest.importorskip("dbt.adapters.snowflake")
+    from dbt.adapters.snowflake.connections import SnowflakeConnectionManager
+    from dbt.task.run import ModelRunner
+
+    recorded: list[str] = []
+    result_holder: dict[str, Any] = {}
+
+    def fake_connection_execute(self, sql_arg, auto_begin=False, fetch=None, limit=None):
+        recorded.append(str(sql_arg))
+        return ("real_response", "real_table")
+
+    def fake_model_runner_execute(self, model, adapter):
+        # Attribution comes from the install() wrapper around ModelRunner.execute.
+        result_holder["result"] = SnowflakeConnectionManager.execute(self, sql)
+
+    namespace = _load_snowflake_setup_async_mock_namespace()
+    original_execute = SnowflakeConnectionManager.execute
+    original_model_runner = ModelRunner.execute
+    SnowflakeConnectionManager.execute = fake_connection_execute
+    ModelRunner.execute = fake_model_runner_execute
+    try:
+        namespace["install"]()
+        ModelRunner.execute(MagicMock(), _model("model.test.events", "table"), MagicMock())
+    finally:
+        SnowflakeConnectionManager.execute = original_execute
+        ModelRunner.execute = original_model_runner
+
+    response, table = result_holder["result"]
     assert recorded == []
     assert response._message == "mock_snowflake_adapter_response" or "mock" in str(response)
     assert len(table) == 0

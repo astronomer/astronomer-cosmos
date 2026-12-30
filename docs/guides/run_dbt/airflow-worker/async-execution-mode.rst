@@ -10,8 +10,8 @@ runs the SQL, which can raise task throughput for long-running models.
 
 It is available for BigQuery and Snowflake. On **BigQuery**, this mode has been
 measured at roughly **35% faster** than Cosmos ``LOCAL`` (see the table below).
-Snowflake support uses the same setup/compile pattern with
-``SnowflakeSqlApiOperator``; keep the BigQuery figure as BigQuery-only.
+Snowflake support uses the same setup and compile pattern with
+``SnowflakeSqlApiOperator``; no comparable measurement is available for Snowflake.
 
 While this mode was introduced in Cosmos 1.9, use the latest Cosmos release for
 performance and correctness fixes.
@@ -48,19 +48,24 @@ Snowflake support at a glance
 
 - ``incremental_strategy='microbatch'``
 - ``on_schema_change`` values other than ``ignore``
-- Other materializations (for example dynamic tables, ephemeral as async models)
+- Other materializations such as dynamic tables
 - ``persist_docs`` with ``columns: true``
-- Project ``on-run-start`` / ``on-run-end`` hooks
+- Project ``on-run-start`` / ``on-run-end`` hooks that write to the warehouse
 - ``enable_setup_async_task=False``
 - dbt Fusion and dbt 2.x / ``dbt-oss``
 - Password-only Snowflake connections for the deferrable model tasks (SQL API)
 
+Session-only project hooks (for example ``USE`` or ``ALTER SESSION``) are not
+rejected. They run only in the setup session and do not carry over to the SQL
+API sessions used by model tasks. Ephemeral models are rendered as
+``EmptyOperator`` no-ops by default (same as other execution modes) and are not
+sent through the SQL API; downstream models that inline them still work.
+
 **Tested versions (live smoke)**
 
-- Airflow 3.4.1 with dbt-snowflake 1.7.5, 1.8.4, 1.9.4, 1.10.8, 1.11.6
-- Airflow 2.11.0 with dbt-snowflake 1.12.6 (operator unit tests also cover
-  Airflow 2.11 / 3.0.6; from Cosmos 1.16.0 the supported product path for
-  ``AIRFLOW_ASYNC`` is Airflow 3+)
+- dbt-snowflake 1.8 through 1.12 on Airflow 2.11 and 3.4
+- From Cosmos 1.16.0 the supported product path for ``AIRFLOW_ASYNC`` is
+  Airflow 3+
 
 Install with ``astronomer-cosmos[dbt-snowflake, snowflake]`` (the ``snowflake``
 extra includes ``aiohttp``).

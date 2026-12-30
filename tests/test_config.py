@@ -416,6 +416,23 @@ def test_profile_config_ensure_profile_with_caching_calls_get_profile_file_conte
         mock_manager.assert_has_calls(expected_calls, any_order=False)
 
 
+@pytest.mark.parametrize("identifier", ["", " ", ".", "..", "/tmp/name", "a/b", r"a\b"])
+def test_render_config_rejects_invalid_cache_identifier(identifier):
+    with pytest.raises(CosmosValueError, match="cache_identifier"):
+        RenderConfig(cache_identifier=identifier)
+
+
+@pytest.mark.parametrize("directory", ["", Path(""), ".", "relative/cache", Path("../cache")])
+def test_render_config_rejects_relative_cache_dir(directory):
+    with pytest.raises(CosmosValueError, match="cache_dir.*absolute"):
+        RenderConfig(cache_dir=directory)
+
+
+def test_render_config_expands_cache_dir(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert RenderConfig(cache_dir=Path("~/cache")).cache_dir == tmp_path / "cache"
+
+
 @patch("cosmos.config.shutil.which", return_value=None)
 def test_render_config_without_dbt_cmd(mock_which):
     render_config = RenderConfig()

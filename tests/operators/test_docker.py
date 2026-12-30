@@ -127,8 +127,9 @@ result_map = {
 
 def test_dbt_docker_build_command():
     """
-    Since we know that the DockerOperator is tested, we can just test that the
-    command is built correctly.
+    The Docker command must include ``--project-dir``. ``add_global_flags`` skips
+    that flag so local execution can run from a temporary project copy; Docker
+    runs inside an image and has to pass the path the user set.
     """
     for command_name, command_operator in result_map.items():
         command_operator.build_command(context=MagicMock(), cmd_flags=MagicMock())
@@ -138,6 +139,8 @@ def test_dbt_docker_build_command():
             "--vars",
             "{end_time: '{{ data_interval_end.strftime(''%Y%m%d%H%M%S'') }}', start_time: '{{ data_interval_start.strftime(''%Y%m%d%H%M%S'') }}'}",
             "--no-version-check",
+            "--project-dir",
+            "my/dir",
         ]
 
 

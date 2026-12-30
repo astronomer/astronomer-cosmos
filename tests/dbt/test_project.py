@@ -168,6 +168,75 @@ def test_create_symlinks(tmp_path):
         assert child.name not in ("logs", "target", "profiles.yml", "dbt_packages")
 
 
+def _create_project_with_packages(project_path: Path, packages_install_path: str) -> None:
+    """Create a dbt project with a package installed in ``packages_install_path``."""
+    write_dbt_project_yml(project_path, {"packages-install-path": packages_install_path})
+    (project_path / "package-lock.yml").write_text("packages: []")
+    (project_path / "models").mkdir()
+    package_dir = project_path / packages_install_path / "some_package"
+    package_dir.mkdir(parents=True)
+    (package_dir / "dbt_project.yml").write_text("name: some_package")
+
+
+@pytest.mark.parametrize("packages_install_path", ["custom_packages", "./custom_packages", "custom_packages/"])
+def test_create_symlinks_ignores_packages_folder(tmp_path, packages_install_path):
+    """The packages folder is left out however ``packages-install-path`` spells it."""
+    project_path, tmp_dir = tmp_path / "project", tmp_path / "tmp"
+    project_path.mkdir()
+    tmp_dir.mkdir()
+    _create_project_with_packages(project_path, packages_install_path)
+
+    create_symlinks(project_path, tmp_dir, ignore_dbt_packages=True)
+
+    assert {child.name for child in tmp_dir.iterdir()} == {DBT_PROJECT_FILENAME, "models"}
+
+
+def test_create_symlinks_does_not_link_parents_of_nested_packages_folder(tmp_path):
+    """Writing to a nested packages folder in the temporary project must not change the original project."""
+    project_path, tmp_dir = tmp_path / "project", tmp_path / "tmp"
+    project_path.mkdir()
+    tmp_dir.mkdir()
+    _create_project_with_packages(project_path, "vendor/dbt/packages")
+    (project_path / "vendor" / "macros").mkdir()
+    (project_path / "vendor" / "dbt" / "README.md").write_text("docs")
+
+    create_symlinks(project_path, tmp_dir, ignore_dbt_packages=True)
+
+    assert (tmp_dir / "models").is_symlink()
+    assert not (tmp_dir / "vendor").is_symlink()
+    assert (tmp_dir / "vendor" / "macros").is_symlink()
+    assert not (tmp_dir / "vendor" / "dbt").is_symlink()
+    assert (tmp_dir / "vendor" / "dbt" / "README.md").is_symlink()
+    assert not (tmp_dir / "vendor" / "dbt" / "packages").exists()
+
+
+def test_create_symlinks_links_nested_packages_folder_when_not_ignored(tmp_path):
+    project_path, tmp_dir = tmp_path / "project", tmp_path / "tmp"
+    project_path.mkdir()
+    tmp_dir.mkdir()
+    _create_project_with_packages(project_path, "vendor/packages")
+
+    create_symlinks(project_path, tmp_dir, ignore_dbt_packages=False)
+
+    assert (tmp_dir / "vendor").is_symlink()
+
+
+@pytest.mark.parametrize("packages_install_path", ["vendor/packages", "./packages", "packages/"])
+def test_copy_dbt_packages_after_create_symlinks(tmp_path, packages_install_path):
+    """The packages are copied to the temporary project instead of onto themselves through a symlink."""
+    project_path, tmp_dir = tmp_path / "project", tmp_path / "tmp"
+    project_path.mkdir()
+    tmp_dir.mkdir()
+    _create_project_with_packages(project_path, packages_install_path)
+
+    create_symlinks(project_path, tmp_dir, ignore_dbt_packages=True)
+    copy_dbt_packages(project_path, tmp_dir)
+
+    copied_file = tmp_dir / packages_install_path / "some_package" / "dbt_project.yml"
+    assert copied_file.read_text() == "name: some_package"
+    assert not copied_file.samefile(project_path / packages_install_path / "some_package" / "dbt_project.yml")
+
+
 def test_create_symlinks_missing_project_raises_cosmos_value_error(tmp_path):
     """A missing project path raises an actionable CosmosValueError instead of a bare FileNotFoundError."""
     tmp_dir = tmp_path / "dbt-project"

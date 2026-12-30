@@ -192,22 +192,40 @@ def dbt_project_path_bundle_hint(project_path: Path | str | None) -> str:
     )
 
 
+def _symlink_children(
+    source_dir: Path, target_dir: Path, ignore_names: tuple[str, ...], packages_parts: tuple[str, ...]
+) -> None:
+    """
+    Symlink the children of ``source_dir`` into ``target_dir``, except ``ignore_names`` and the dbt packages folder.
+
+    ``packages_parts`` are the path components of the packages folder, relative to ``source_dir``. The folders that lead
+    to it are created rather than symlinked: through a symlink, ``dbt deps`` would change the packages in ``source_dir``.
+    """
+    for child_name in os.listdir(source_dir):
+        if child_name in ignore_names:
+            continue
+        source_child, target_child = source_dir / child_name, target_dir / child_name
+        if child_name not in packages_parts[:1]:
+            os.symlink(source_child, target_child)
+        elif len(packages_parts) > 1:
+            target_child.mkdir()
+            _symlink_children(source_child, target_child, (), packages_parts[1:])
+
+
 def create_symlinks(project_path: Path, tmp_dir: Path, ignore_dbt_packages: bool) -> None:
     """Helper function to create symlinks to the dbt project files."""
-    ignore_paths = [DBT_LOG_DIR_NAME, DBT_TARGET_DIR_NAME, PACKAGE_LOCKFILE_YML, "profiles.yml"]
+    ignore_names = (DBT_LOG_DIR_NAME, DBT_TARGET_DIR_NAME, PACKAGE_LOCKFILE_YML, "profiles.yml")
+    packages_parts: tuple[str, ...] = ()
     if ignore_dbt_packages:
-        dbt_packages_subpath = get_dbt_packages_subpath(project_path)
         # this is linked to dbt deps so if dbt deps is true then ignore existing dbt_packages folder
-        ignore_paths.append(dbt_packages_subpath)
+        # normpath makes "./dbt_packages" and "dbt_packages/" match the folder name
+        packages_parts = Path(os.path.normpath(get_dbt_packages_subpath(project_path))).parts
     try:
-        child_names = os.listdir(project_path)
+        _symlink_children(project_path, tmp_dir, ignore_names, packages_parts)
     except FileNotFoundError:
         raise CosmosValueError(
             f"Could not find the dbt project at {project_path}" + dbt_project_path_bundle_hint(project_path)
         )
-    for child_name in child_names:
-        if child_name not in ignore_paths:
-            os.symlink(project_path / child_name, tmp_dir / child_name)
 
 
 def get_partial_parse_path(project_dir_path: Path) -> Path:

@@ -1,0 +1,21 @@
+version: 2
+
+models:
+  - name: stg_events
+    columns:
+      - name: id
+        tests:
+          - not_null
+          - unique
+  - name: events
+    columns:
+      - name: id
+        tests:
+          - not_null
+          - unique
+  - name: events_incremental
+    columns:
+      - name: id
+        tests:
+          - not_null
+          - unique

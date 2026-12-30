@@ -3,7 +3,7 @@
 Apache Airflow® async execution mode
 =====================================
 
-This execution mode can reduce the runtime by 35% in comparison to Cosmos ``LOCAL`` execution mode, but is currently only available for BigQuery. While this mode was introduced in Cosmos 1.9, we strongly encourage users to use the latest version of Cosmos, which has significant performance improvements.
+This execution mode can reduce the runtime by 35% in comparison to Cosmos ``LOCAL`` execution mode. It is available for BigQuery and Snowflake. While this mode was introduced in Cosmos 1.9, we strongly encourage users to use the latest version of Cosmos, which has significant performance improvements.
 
 The ``airflow_async`` execution mode is a way to run the dbt resources from your dbt project using the `Apache Airflow® <https://airflow.apache.org/>`_
 `Deferrable operators <https://airflow.apache.org/docs/apache-airflow/stable/authoring-and-scheduling/deferring.html>`__.
@@ -12,9 +12,12 @@ leveraging Airflow's deferrable operators. With deferrable operators, you can po
 because more dbt nodes run in parallel, since they won't be blocking Airflow's worker slots.
 
 In this mode, there is a ``SetupAsyncOperator`` that pre-generates the SQL files for the dbt project and uploads them to Airflow XCom or a remote location. Airflow only uses a remote location if you set ``AIRFLOW__COSMOS__REMOTE_TARGET_PATH`` and ``AIRFLOW__COSMOS__REMOTE_TARGET_PATH_CONN_ID``. This operator runs before the remaining pipeline.
-All the pipeline dbt model transformations run using ``DbtRunAirflowAsyncOperator`` instead of running the ``dbt run`` command for each model. They download the SQL files from the Airflow XCom or remote location, and then execute them directly using the Airflow ``BigQueryInsertJobOperator``.
+All the pipeline dbt model transformations run using ``DbtRunAirflowAsyncOperator`` instead of running the ``dbt run`` command for each model. They download the SQL files from the Airflow XCom or remote location, and then execute them directly using the Airflow provider operator for the target:
 
-You can also use other existing ``BigQueryInsertJobOperator`` features, such as the UI controls to link to the job in the BigQuery UI.
+- BigQuery: ``BigQueryInsertJobOperator``
+- Snowflake: ``SnowflakeSqlApiOperator`` (Snowflake SQL API, with ``deferrable=True``), which requires ``apache-airflow-providers-snowflake`` (extra: ``astronomer-cosmos[snowflake]``)
+
+You can also use other existing provider-operator features, such as the BigQuery UI job links when targeting BigQuery.
 
 Advantages of Airflow Async Mode
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -85,11 +88,17 @@ Edit your Dockerfile to ensure all necessary requirements are included.
 3. Add astronomer-cosmos dependency
 +++++++++++++++++++++++++++++++++++
 
-In your ``requirements.txt``, add:
+In your ``requirements.txt``, add the extras for your target. For BigQuery:
 
 .. code-block:: bash
 
     astronomer-cosmos[dbt-bigquery, google]>=1.9
+
+For Snowflake:
+
+.. code-block:: bash
+
+    astronomer-cosmos[dbt-snowflake, snowflake]>=1.9
 
 
 4. Create Airflow DAG
@@ -97,7 +106,7 @@ In your ``requirements.txt``, add:
 
 1. Create a new DAG file: ``dags/cosmos_async_dag.py``
 
-- Update the ``dataset`` and ``project``
+**BigQuery** — update the ``dataset`` and ``project``:
 
 .. code-block:: python
 
@@ -112,7 +121,6 @@ In your ``requirements.txt``, add:
         ProfileConfig,
         ProjectConfig,
     )
-    from cosmos.constants import TestBehavior
     from cosmos.profiles import GoogleCloudServiceAccountDictProfileMapping
 
     DEFAULT_DBT_ROOT_PATH = Path(__file__).resolve().parent / "dbt"
@@ -150,9 +158,61 @@ In your ``requirements.txt``, add:
         },
     )
 
+**Snowflake** — use a Snowflake Airflow connection that the SQL API can authenticate
+(key-pair JWT or OAuth; password alone is not enough for the SQL API).
+``ProfileMapping`` still maps password or key-pair connections for the setup/compile step.
+See also ``dev/dags/example_snowflake_async.py``:
+
+.. code-block:: python
+
+    import os
+    from datetime import datetime
+    from pathlib import Path
+
+    from cosmos import DbtDag, ExecutionConfig, ExecutionMode, ProfileConfig, ProjectConfig
+    from cosmos.profiles import SnowflakePrivateKeyPemProfileMapping
+
+    DEFAULT_DBT_ROOT_PATH = Path(__file__).resolve().parent / "dbt"
+    DBT_ROOT_PATH = Path(os.getenv("DBT_ROOT_PATH", DEFAULT_DBT_ROOT_PATH))
+    DBT_ADAPTER_VERSION = os.getenv("DBT_ADAPTER_VERSION", "1.9")
+
+    cosmos_async_snowflake_dag = DbtDag(
+        project_config=ProjectConfig(DBT_ROOT_PATH / "snowflake_async"),
+        profile_config=ProfileConfig(
+            profile_name="snowflake_async",
+            target_name="dev",
+            profile_mapping=SnowflakePrivateKeyPemProfileMapping(
+                conn_id="snowflake_default",
+                profile_args={
+                    "database": "ANALYTICS",
+                    "schema": "COSMOS_ASYNC",
+                    "warehouse": "COMPUTE_WH",
+                    "account": "xy12345",
+                },
+            ),
+        ),
+        execution_config=ExecutionConfig(
+            execution_mode=ExecutionMode.AIRFLOW_ASYNC,
+            async_py_requirements=[f"dbt-snowflake=={DBT_ADAPTER_VERSION}"],
+        ),
+        schedule=None,
+        start_date=datetime(2025, 1, 1),
+        catchup=False,
+        dag_id="cosmos_async_snowflake_dag",
+        operator_args={
+            "install_deps": True,
+            "full_refresh": True,
+            "virtualenv_dir": "dbt_venv",
+            # Optional: exact MULTI_STATEMENT_COUNT (default 0 = variable / multi-statement OK)
+            # "statement_count": 0,
+        },
+    )
+
 2. Folder structure for dbt project
 
 - Add a valid dbt project inside your Airflow project under ``dags/dbt/``.
+- Name the dbt project directory after the ``name`` in ``dbt_project.yml`` (see the
+  project-directory limitation below).
 
 
 5. Start the project
@@ -172,7 +232,7 @@ This will:
 6. Create Airflow connection
 ++++++++++++++++++++++++++++
 
-Create an Airflow connection with following configurations
+**BigQuery** — create an Airflow connection with the following configuration:
 
 - Connection ID: gcp_conn
 - Connection Type: google_cloud_platform
@@ -196,6 +256,11 @@ Create an Airflow connection with following configurations
         "universe_domain": "***"
       }
     }
+
+**Snowflake** — create a Snowflake connection that the SQL API accepts. Prefer
+key-pair auth (``private_key_content`` or ``private_key_file`` in the connection
+Extra). Password alone is enough for the setup/compile path through dbt, but not
+for the deferrable ``SnowflakeSqlApiOperator`` model tasks.
 
 
 7. Execute the DAG
@@ -233,11 +298,11 @@ Limitations
 
 1. **Limited to dbt models**: Only dbt resource type models are run asynchronously using Airflow deferrable operators. Other resource types are executed synchronously, similar to the local execution mode.
 
-2. **BigQuery support only**: This mode only supports BigQuery as the target database. If a different target is specified, Cosmos will throw an error indicating the target database is unsupported in this mode. Adding support for other adapters is on the roadmap.
+2. **Supported targets**: BigQuery and Snowflake. Other adapters are on the roadmap; an unsupported profile type fails when the async operator class cannot be loaded.
 
 3. **ProfileMapping parameter required**: You need to specify the ``ProfileMapping`` parameter in the ``ProfileConfig`` for your DAG. Refer to the example DAG below for details on setting this parameter.
 
-4. **Location parameter required**: You must specify the location of the BigQuery dataset in the ``operator_args`` of the ``DbtDag`` or ``DbtTaskGroup``. The example DAG below provides guidance on this.
+4. **Location parameter required (BigQuery)**: For BigQuery you must specify the location of the dataset in the ``operator_args`` of the ``DbtDag`` or ``DbtTaskGroup``. The example DAG below provides guidance on this.
 
 5. **async_py_requirements parameter required**: If you're using the default approach of having a setup task, you must specify the necessary dbt adapter Python requirements based on your profile type for the async execution mode in the ``ExecutionConfig`` of your ``DbtDag`` or ``DbtTaskGroup``. The example DAG below provides guidance on this.
 
@@ -247,8 +312,14 @@ Limitations
 
 8. **TeardownAsyncOperator limitation**: When using a remote object location, in addition to the ``SetupAsyncOperator``, a ``TeardownAsyncOperator`` is also added to the DAG. This task will delete the SQL files from the remote location by the end of the DAG Run. This is can lead to a limitation from a retry perspective, as described in the issue `#2066 <https://github.com/astronomer/astronomer-cosmos/issues/2066>`_. This can be avoided by setting the ``enable_teardown_async_task`` configuration to ``False``, as described in the :ref:`enable_teardown_async_task` section.
 
-9. **Incremental models not supported**: Incremental models using the ``merge`` or ``insert_overwrite`` strategy are not supported. Use ``ExecutionMode.LOCAL`` for incremental models.
+9. **Incremental models (BigQuery)**: Incremental models using the ``merge`` or ``insert_overwrite`` strategy are not supported on BigQuery. Use ``ExecutionMode.LOCAL`` for those models.
 
-10. **Project directory name must match the dbt project name**: The model tasks look for the SQL compiled by the ``SetupAsyncOperator`` under the name of the dbt project directory, while dbt writes it under the ``name`` in ``dbt_project.yml``. When the two differ, the model tasks fail to find the SQL, as described in the issue `#3218 <https://github.com/astronomer/astronomer-cosmos/issues/3218>`_. Until this is fixed, name the dbt project directory after the ``name`` in ``dbt_project.yml``.
+10. **Incremental models (Snowflake)**: Table, view, and incremental models are supported when the incremental strategy is ``merge`` (including ``tmp_relation_type`` ``table`` or ``transient``), ``delete+insert``, ``append``, or ``insert_overwrite``, and ``on_schema_change`` is the default ``ignore``. Setup async sends read-only metadata statements to Snowflake so incremental reruns compile as incremental, and it records the full multi-statement run SQL (temporary relation, transaction, merge or equivalent, cleanup, and model pre-/post-hooks) for the SQL API. The following are rejected with a clear error during setup: ``incremental_strategy='microbatch'``, ``on_schema_change`` values other than ``ignore``, and materializations other than ``table``, ``view``, and ``incremental``.
+
+11. **Multi-statement SQL (Snowflake)**: The Snowflake SQL API accepts multiple statements in one request when ``MULTI_STATEMENT_COUNT`` is set. Cosmos defaults ``statement_count=0`` (variable count), so multi-statement compiled SQL can run in a single deferrable task. You can pass an exact ``statement_count`` via ``operator_args`` when preferred. Some SQL API commands remain unsupported (for example ``PUT`` / ``GET`` / certain ``CALL`` forms); see the Snowflake SQL API docs.
+
+12. **Snowflake SQL API authentication**: ``SnowflakeSqlApiOperator`` authenticates with key-pair JWT or OAuth (not username/password alone). Use a key-pair (or OAuth) Airflow Snowflake connection for the deferrable run tasks. Password-based ``ProfileMapping`` still works for the setup/compile path that talks to Snowflake through dbt.
+
+13. **Project directory name must match the dbt project name**: The model tasks look for the SQL compiled by the ``SetupAsyncOperator`` under the name of the dbt project directory, while dbt writes it under the ``name`` in ``dbt_project.yml``. When the two differ, the model tasks fail to find the SQL, as described in the issue `#3218 <https://github.com/astronomer/astronomer-cosmos/issues/3218>`_. Until this is fixed, name the dbt project directory after the ``name`` in ``dbt_project.yml``.
 
 For a comparison between different Cosmos execution modes, please, check the :ref:`execution-modes-comparison` section.

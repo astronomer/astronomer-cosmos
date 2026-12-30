@@ -4,7 +4,7 @@ import inspect
 from typing import Any
 
 from cosmos.config import ProfileConfig
-from cosmos.constants import BIGQUERY_PROFILE_TYPE
+from cosmos.constants import BIGQUERY_PROFILE_TYPE, SNOWFLAKE_PROFILE_TYPE
 from cosmos.operators._asynchronous.base import DbtRunAirflowAsyncFactoryOperator
 from cosmos.operators.base import AbstractDbtBase
 from cosmos.operators.local import (
@@ -22,7 +22,7 @@ from cosmos.operators.local import (
     DbtTestLocalOperator,
 )
 
-_SUPPORTED_DATABASES = [BIGQUERY_PROFILE_TYPE]
+_SUPPORTED_DATABASES = [BIGQUERY_PROFILE_TYPE, SNOWFLAKE_PROFILE_TYPE]
 
 
 class DbtBuildAirflowAsyncOperator(DbtBuildLocalOperator):
@@ -48,7 +48,8 @@ class DbtSourceAirflowAsyncOperator(DbtSourceLocalOperator):
 class DbtSemanticMetricViewAirflowAsyncOperator(DbtSemanticMetricViewLocalOperator):
     """
     Runs on the worker like ``ExecutionMode.LOCAL``, as every non-model resource does in this mode. There is no
-    async operator to compose with: only ``DbtRun`` has one, and only for BigQuery, which has no metric views.
+    async operator to compose with: only ``DbtRun`` has one (BigQuery and Snowflake). Metric views still run
+    synchronously on the worker.
     """
 
 

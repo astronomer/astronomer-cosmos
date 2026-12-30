@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib
 import inspect
 import textwrap
 from pathlib import Path
@@ -37,17 +38,40 @@ class SetupAsyncOperator(DbtRunVirtualenvOperator):
         profile_type = self.profile_config.get_profile_type()
         if not self._py_bin:
             raise AttributeError("_py_bin attribute not set for VirtualEnv operator")
-        dbt_executable_path = str(Path(self._py_bin).parent / "dbt")
+        dbt_bin_dir = Path(self._py_bin).parent
+        dbt_executable_path = str(dbt_bin_dir / "dbt")
         asynchronous_operator_module = f"cosmos.operators._asynchronous.{profile_type}"
-        mock_function_name = f"_mock_{profile_type}_adapter"
-        mock_function = load_method_from_module(asynchronous_operator_module, mock_function_name)
-        mock_function_full_source = inspect.getsource(mock_function)
-        mock_function_body = textwrap.dedent("\n".join(mock_function_full_source.split("\n")[1:]))
 
         with open(dbt_executable_path) as f:
             dbt_entrypoint_script = f.readlines()
-        if dbt_entrypoint_script[0].startswith("#!"):
-            dbt_entrypoint_script.insert(1, mock_function_body)
+
+        # Prefer a self-contained mock module script when the profile module exposes one
+        # (Snowflake). Fall back to injecting the body of ``_mock_<profile>_adapter``
+        # (BigQuery) so existing adapters stay unchanged.
+        mock_script: str | None = None
+        try:
+            profile_module = importlib.import_module(asynchronous_operator_module)
+            candidate = getattr(profile_module, f"_{profile_type.upper()}_SETUP_ASYNC_MOCK_SCRIPT", None)
+            if isinstance(candidate, str):
+                mock_script = candidate
+        except ImportError:
+            mock_script = None
+        if mock_script is not None:
+            mock_module_name = f"_cosmos_{profile_type}_setup_async_mock"
+            (dbt_bin_dir / f"{mock_module_name}.py").write_text(mock_script, encoding="utf-8")
+            inject_line = f"import {mock_module_name} as _cosmos_setup_async_mock; _cosmos_setup_async_mock.install()\n"
+            if dbt_entrypoint_script and dbt_entrypoint_script[0].startswith("#!"):
+                dbt_entrypoint_script.insert(1, inject_line)
+            else:
+                dbt_entrypoint_script.insert(0, inject_line)
+        else:
+            mock_function_name = f"_mock_{profile_type}_adapter"
+            mock_function = load_method_from_module(asynchronous_operator_module, mock_function_name)
+            mock_function_full_source = inspect.getsource(mock_function)
+            mock_function_body = textwrap.dedent("\n".join(mock_function_full_source.split("\n")[1:]))
+            if dbt_entrypoint_script and dbt_entrypoint_script[0].startswith("#!"):
+                dbt_entrypoint_script.insert(1, mock_function_body)
+
         with open(dbt_executable_path, "w") as f:
             f.writelines(dbt_entrypoint_script)
 

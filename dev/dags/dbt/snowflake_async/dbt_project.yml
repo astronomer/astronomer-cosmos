@@ -1,0 +1,14 @@
+name: "snowflake_async"
+version: "1.0.0"
+config-version: 2
+profile: "snowflake_async"
+
+model-paths: ["models"]
+seed-paths: ["seeds"]
+test-paths: ["tests"]
+target-path: "target"
+clean-targets: ["target", "dbt_packages"]
+
+models:
+  snowflake_async:
+    +materialized: view

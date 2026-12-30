@@ -31,6 +31,7 @@ IGNORED_DAG_FILES = [
     "jaffle_shop_watcher_kubernetes.py",
     "example_databricks_metric_view.py",
     "example_snowflake_semantic_view.py",
+    "example_snowflake_async.py",
 ]
 
 # cross_project_manifest_dag.py, cross_project_dbt_ls_dag.py, and

@@ -1,0 +1,697 @@
+from __future__ import annotations
+
+import base64
+import sys
+import types
+import zlib
+from collections.abc import Sequence
+from typing import Any
+from unittest.mock import MagicMock, Mock, PropertyMock, patch
+
+import pytest
+from packaging.version import Version
+
+# ---------------------------------------------------------------------------
+# CI lockfiles may install dbt-snowflake but not apache-airflow-providers-snowflake.
+# Inject a minimal FakeSnowflakeSqlApiOperator so the Cosmos module can import
+# and so unit tests can exercise the operator without a live provider.
+# ---------------------------------------------------------------------------
+try:
+    from airflow.providers.snowflake.operators.snowflake import (  # noqa: F401
+        SnowflakeSqlApiOperator as _RealSnowflakeSqlApiOperator,
+    )
+
+    _PROVIDER_INSTALLED = True
+except ImportError:
+    _PROVIDER_INSTALLED = False
+
+    try:
+        from airflow.sdk.bases.operator import BaseOperator
+    except ImportError:
+        from airflow.models import BaseOperator
+
+    class FakeSnowflakeSqlApiOperator(BaseOperator):  # type: ignore[misc]
+        template_fields: Sequence[str] = ("snowflake_conn_id", "sql")
+
+        def __init__(
+            self,
+            sql: str = "",
+            *,
+            snowflake_conn_id: str = "snowflake_default",
+            warehouse: str | None = None,
+            database: str | None = None,
+            role: str | None = None,
+            schema: str | None = None,
+            authenticator: str | None = None,
+            session_parameters: dict[str, Any] | None = None,
+            poll_interval: int = 5,
+            statement_count: int = 0,
+            bindings: dict[str, Any] | None = None,
+            deferrable: bool = False,
+            **kwargs: Any,
+        ) -> None:
+            super().__init__(**kwargs)
+            self.sql = sql
+            self.snowflake_conn_id = snowflake_conn_id
+            self.warehouse = warehouse
+            self.database = database
+            self.role = role
+            self.schema = schema
+            self.authenticator = authenticator
+            self.session_parameters = session_parameters
+            self.poll_interval = poll_interval
+            self.statement_count = statement_count
+            self.bindings = bindings
+            self.deferrable = deferrable
+            self.query_ids: list[str] = []
+
+        def execute(self, context: Any) -> None:
+            return None
+
+        def execute_complete(self, context: Any, event: dict[str, Any] | None = None) -> None:
+            return None
+
+    providers_mod = types.ModuleType("airflow.providers")
+    snowflake_mod = types.ModuleType("airflow.providers.snowflake")
+    operators_mod = types.ModuleType("airflow.providers.snowflake.operators")
+    snowflake_ops_mod = types.ModuleType("airflow.providers.snowflake.operators.snowflake")
+    snowflake_ops_mod.SnowflakeSqlApiOperator = FakeSnowflakeSqlApiOperator  # type: ignore[attr-defined]
+
+    sys.modules.setdefault("airflow.providers", providers_mod)
+    sys.modules["airflow.providers.snowflake"] = snowflake_mod
+    sys.modules["airflow.providers.snowflake.operators"] = operators_mod
+    sys.modules["airflow.providers.snowflake.operators.snowflake"] = snowflake_ops_mod
+
+    # Force a clean import of the Cosmos module against the stub.
+    sys.modules.pop("cosmos.operators._asynchronous.snowflake", None)
+
+from airflow.providers.snowflake.operators.snowflake import SnowflakeSqlApiOperator
+
+from cosmos.config import ProfileConfig
+from cosmos.constants import AIRFLOW_VERSION
+from cosmos.exceptions import CosmosValueError
+from cosmos.operators._asynchronous.snowflake import (
+    DbtRunAirflowAsyncSnowflakeOperator,
+    _configure_snowflake_async_op_args,
+    _load_snowflake_setup_async_mock_namespace,
+    _mock_snowflake_adapter,
+)
+
+
+@pytest.fixture
+def profile_config_mock():
+    """Fixture to create a mock ProfileConfig for Snowflake."""
+    mock_config = MagicMock(spec=ProfileConfig)
+    mock_config.get_profile_type.return_value = "snowflake"
+    mock_config.profile_mapping.conn_id = "snowflake_default"
+    mock_config.profile_mapping.profile = {
+        "account": "xy12345.us-east-1",
+        "user": "cosmos_user",
+        "database": "ANALYTICS",
+        "schema": "COSMOS",
+        "warehouse": "COMPUTE_WH",
+        "role": "TRANSFORMER",
+    }
+    return mock_config
+
+
+def test_dbt_run_airflow_async_snowflake_operator_init(profile_config_mock):
+    operator = DbtRunAirflowAsyncSnowflakeOperator(
+        task_id="test_task",
+        project_dir="/path/to/project",
+        profile_config=profile_config_mock,
+        dbt_kwargs={"task_id": "test_task"},
+    )
+
+    assert isinstance(operator, DbtRunAirflowAsyncSnowflakeOperator)
+    assert isinstance(operator, SnowflakeSqlApiOperator)
+    assert operator.project_dir == "/path/to/project"
+    assert operator.profile_config == profile_config_mock
+    assert operator.snowflake_conn_id == "snowflake_default"
+    assert operator.account == "xy12345.us-east-1"
+    assert operator.database == "ANALYTICS"
+    assert operator.schema == "COSMOS"
+    assert operator.warehouse == "COMPUTE_WH"
+    assert operator.role == "TRANSFORMER"
+    assert operator.statement_count == 0  # multi-statement enabled by default
+    assert operator.full_refresh is False
+    assert operator.deferrable is True
+
+
+def test_dbt_run_airflow_async_snowflake_operator_init_with_deferrable_false_warns(profile_config_mock):
+    mock_log = MagicMock()
+    with patch.object(DbtRunAirflowAsyncSnowflakeOperator, "log", new_callable=PropertyMock, return_value=mock_log):
+        operator = DbtRunAirflowAsyncSnowflakeOperator(
+            task_id="test_task",
+            project_dir="/path/to/project",
+            profile_config=profile_config_mock,
+            dbt_kwargs={"task_id": "test_task"},
+            deferrable=False,
+        )
+    assert operator.deferrable is True
+    warning_messages = " ".join(str(call.args[0]) for call in mock_log.warning.call_args_list)
+    assert "deferrable=True" in warning_messages
+
+
+def test_dbt_run_airflow_async_snowflake_operator_statement_count_override(profile_config_mock):
+    operator = DbtRunAirflowAsyncSnowflakeOperator(
+        task_id="test_task",
+        project_dir="/path/to/project",
+        profile_config=profile_config_mock,
+        dbt_kwargs={"task_id": "test_task"},
+        statement_count=3,
+    )
+    assert operator.statement_count == 3
+
+
+@pytest.mark.parametrize("field", ["compiled_sql", "freshness"])
+def test_dbt_run_airflow_async_snowflake_operator_rejects_output_only_template_fields(profile_config_mock, field):
+    with pytest.raises(CosmosValueError, match=field):
+        DbtRunAirflowAsyncSnowflakeOperator(
+            task_id="test_task",
+            project_dir="/path/to/project",
+            profile_config=profile_config_mock,
+            dbt_kwargs={"task_id": "test_task", field: "value-the-user-tried-to-set"},
+        )
+
+
+def test_dbt_run_airflow_async_snowflake_operator_base_cmd(profile_config_mock):
+    operator = DbtRunAirflowAsyncSnowflakeOperator(
+        task_id="test_task",
+        project_dir="/path/to/project",
+        profile_config=profile_config_mock,
+        dbt_kwargs={"task_id": "test_task"},
+    )
+    assert operator.base_cmd == ["run"]
+
+
+def test_get_sql_from_xcom(profile_config_mock):
+    fake_sql = "SELECT 42;"
+    compressed_sql = zlib.compress(fake_sql.encode("utf-8"))
+    compressed_b64_sql = base64.b64encode(compressed_sql).decode("utf-8")
+
+    mock_context = {"ti": MagicMock()}
+    mock_context["ti"].xcom_pull.return_value = compressed_b64_sql
+
+    obj = DbtRunAirflowAsyncSnowflakeOperator(
+        task_id="test_task",
+        project_dir="/path/to/project",
+        profile_config=profile_config_mock,
+        dbt_kwargs={"task_id": "test_task"},
+    )
+    obj.project_dir = "/tmp/project/subdir"
+    obj.async_context = {
+        "dbt_node_config": {"file_path": "/tmp/project/models_test.sql"},
+        "dbt_dag_task_group_identifier": "tg1",
+        "run_id": "rid123",
+    }
+
+    result = obj.get_sql_from_xcom(mock_context)
+
+    mock_context["ti"].xcom_pull.assert_called_once_with(
+        task_ids="dbt_setup_async",
+        key="models_test.sql",
+    )
+    assert result == fake_sql
+
+
+@patch.object(DbtRunAirflowAsyncSnowflakeOperator, "build_and_run_cmd")
+@patch("cosmos.operators._asynchronous.snowflake.settings.enable_setup_async_task", False)
+def test_dbt_run_airflow_async_snowflake_operator_execute(mock_build_and_run_cmd, profile_config_mock):
+    operator = DbtRunAirflowAsyncSnowflakeOperator(
+        task_id="test_task",
+        project_dir="/path/to/project",
+        profile_config=profile_config_mock,
+        dbt_kwargs={"task_id": "test_task"},
+    )
+    operator.emit_datasets = False
+
+    mock_context = MagicMock()
+    mock_context.__getitem__.return_value = "test_run_id"
+
+    operator.execute(mock_context)
+
+    assert mock_build_and_run_cmd.call_count == 1
+    _args, kwargs = mock_build_and_run_cmd.call_args
+    assert kwargs["context"] == mock_context
+    assert kwargs["run_as_async"] is True
+    assert kwargs["async_context"]["profile_type"] == "snowflake"
+    assert kwargs["async_context"]["async_operator"] == SnowflakeSqlApiOperator
+
+
+@pytest.fixture
+def async_operator_mock():
+    return Mock()
+
+
+def test_configure_snowflake_async_op_args_valid(async_operator_mock):
+    sql_query = "SELECT * FROM test_table; SELECT 2;"
+    async_operator_mock.statement_count = 0
+
+    result = _configure_snowflake_async_op_args(async_operator_mock, sql=sql_query)
+
+    assert result == async_operator_mock
+    assert result.sql == sql_query
+    assert result.statement_count == 0
+
+
+def test_configure_snowflake_async_op_args_missing_sql(async_operator_mock):
+    with pytest.raises(CosmosValueError, match="Keyword argument 'sql' is required for Snowflake Async operator"):
+        _configure_snowflake_async_op_args(async_operator_mock)
+
+
+@patch("cosmos.operators._asynchronous.snowflake.settings.upload_sql_to_xcom", True)
+@patch("cosmos.operators._asynchronous.snowflake.settings.enable_setup_async_task", True)
+@patch.object(DbtRunAirflowAsyncSnowflakeOperator, "get_sql_from_xcom", return_value="SELECT 1;")
+@patch.object(SnowflakeSqlApiOperator, "execute")
+def test_execute_with_setup_async_sets_sql(mock_super_execute, mock_get_sql, profile_config_mock):
+    operator = DbtRunAirflowAsyncSnowflakeOperator(
+        task_id="test_task",
+        project_dir="/path/to/project",
+        profile_config=profile_config_mock,
+        dbt_kwargs={"task_id": "test_task"},
+    )
+    operator.emit_datasets = False
+    mock_context = MagicMock()
+    mock_context.__getitem__.return_value = "test_run_id"
+
+    with patch.object(operator, "_store_template_fields"):
+        operator.execute(mock_context)
+
+    assert operator.sql == "SELECT 1;"
+    mock_super_execute.assert_called_once()
+
+
+@patch("cosmos.operators._asynchronous.snowflake.settings.upload_sql_to_xcom", False)
+@patch("cosmos.operators._asynchronous.snowflake.DbtRunAirflowAsyncSnowflakeOperator.get_remote_sql")
+@patch("cosmos.operators._asynchronous.snowflake.DbtRunAirflowAsyncSnowflakeOperator._override_rtif")
+def test_store_compiled_sql(mock_override_rtif, mock_get_remote_sql, profile_config_mock):
+    mock_get_remote_sql.return_value = "SELECT * FROM test_table;"
+
+    operator = DbtRunAirflowAsyncSnowflakeOperator(
+        task_id="test_task",
+        project_dir="/path/to/project",
+        profile_config=profile_config_mock,
+        dbt_kwargs={"task_id": "test_task"},
+    )
+    mock_context = {"ti": MagicMock()}
+
+    operator._store_template_fields(mock_context)
+
+    assert operator.compiled_sql == "SELECT * FROM test_table;"
+    assert operator.database == "ANALYTICS"
+    assert operator.schema == "COSMOS"
+    mock_override_rtif.assert_called()
+
+
+@patch("cosmos.operators._asynchronous.snowflake.DbtRunAirflowAsyncSnowflakeOperator._store_template_fields")
+def test_execute_complete(mock_store_sql, profile_config_mock):
+    mock_context = MagicMock()
+    mock_context.__getitem__.return_value = "test_run_id"
+    mock_event = {"status": "success", "statement_query_ids": ["qid-1"]}
+
+    operator = DbtRunAirflowAsyncSnowflakeOperator(
+        task_id="test_task",
+        project_dir="/path/to/project",
+        profile_config=profile_config_mock,
+        dbt_kwargs={"task_id": "test_task"},
+    )
+    operator.emit_datasets = False
+
+    with patch.object(SnowflakeSqlApiOperator, "execute_complete", return_value=None) as mock_super_execute:
+        result = operator.execute_complete(mock_context, mock_event)
+
+    assert result is None
+    mock_super_execute.assert_called_once_with(context=mock_context, event=mock_event)
+    mock_store_sql.assert_called_once_with(context=mock_context)
+
+
+def test_dbt_run_airflow_async_snowflake_operator_with_full_refresh(profile_config_mock):
+    operator = DbtRunAirflowAsyncSnowflakeOperator(
+        task_id="test_task",
+        project_dir="/path/to/project",
+        profile_config=profile_config_mock,
+        dbt_kwargs={"task_id": "test_task", "full_refresh": True},
+    )
+    assert operator.full_refresh is True
+
+
+@patch.object(DbtRunAirflowAsyncSnowflakeOperator, "build_and_run_cmd")
+@patch.object(DbtRunAirflowAsyncSnowflakeOperator, "_store_template_fields")
+@patch.object(DbtRunAirflowAsyncSnowflakeOperator, "_register_event")
+@patch("cosmos.operators._asynchronous.snowflake.settings.enable_setup_async_task", False)
+def test_execute_calls_register_event_when_emit_datasets_true(
+    mock_register_event, mock_store_template_fields, mock_build_and_run_cmd, profile_config_mock
+):
+    operator = DbtRunAirflowAsyncSnowflakeOperator(
+        task_id="test_task",
+        project_dir="/path/to/project",
+        profile_config=profile_config_mock,
+        dbt_kwargs={"task_id": "test_task"},
+    )
+    operator.emit_datasets = True
+
+    mock_context = MagicMock()
+    mock_context.__getitem__.return_value = "test_run_id"
+
+    operator.execute(mock_context)
+
+    mock_register_event.assert_called_once_with(mock_context)
+
+
+@patch.object(DbtRunAirflowAsyncSnowflakeOperator, "build_and_run_cmd")
+@patch.object(DbtRunAirflowAsyncSnowflakeOperator, "_store_template_fields")
+@patch.object(DbtRunAirflowAsyncSnowflakeOperator, "_register_event")
+@patch("cosmos.operators._asynchronous.snowflake.settings.enable_setup_async_task", False)
+def test_execute_does_not_call_register_event_when_emit_datasets_false(
+    mock_register_event, mock_store_template_fields, mock_build_and_run_cmd, profile_config_mock
+):
+    operator = DbtRunAirflowAsyncSnowflakeOperator(
+        task_id="test_task",
+        project_dir="/path/to/project",
+        profile_config=profile_config_mock,
+        dbt_kwargs={"task_id": "test_task"},
+    )
+    operator.emit_datasets = False
+
+    mock_context = MagicMock()
+    mock_context.__getitem__.return_value = "test_run_id"
+
+    operator.execute(mock_context)
+
+    mock_register_event.assert_not_called()
+
+
+@patch.object(DbtRunAirflowAsyncSnowflakeOperator, "register_dataset")
+def test_register_event_with_account(mock_register_dataset, profile_config_mock):
+    operator = DbtRunAirflowAsyncSnowflakeOperator(
+        task_id="test_task",
+        project_dir="/path/to/project",
+        profile_config=profile_config_mock,
+        dbt_kwargs={"task_id": "test_task"},
+    )
+    operator.account = "xy12345"
+    operator.database = "ANALYTICS"
+    operator.schema = "COSMOS"
+    operator.async_context = {"dbt_node_config": {"unique_id": "model.my_project.my_complex_table_name"}}
+
+    operator._register_event(MagicMock())
+
+    mock_register_dataset.assert_called_once()
+    args, _kwargs = mock_register_dataset.call_args
+    assert args[0] == []
+    assert len(args[1]) == 1
+    if AIRFLOW_VERSION >= Version("3.0.0"):
+        assert args[1][0].uri == "snowflake://xy12345/ANALYTICS/COSMOS/my_complex_table_name"
+    else:
+        assert "ANALYTICS" in args[1][0].uri
+        assert "my_complex_table_name" in args[1][0].uri
+
+
+@patch.object(DbtRunAirflowAsyncSnowflakeOperator, "register_dataset")
+def test_register_event_without_account_skips(mock_register_dataset, profile_config_mock):
+    """Snowflake Asset URIs require account/database/schema; skip emission when account is missing."""
+    operator = DbtRunAirflowAsyncSnowflakeOperator(
+        task_id="test_task",
+        project_dir="/path/to/project",
+        profile_config=profile_config_mock,
+        dbt_kwargs={"task_id": "test_task"},
+    )
+    operator.account = ""
+    operator.database = "ANALYTICS"
+    operator.schema = "COSMOS"
+    operator.async_context = {"dbt_node_config": {"unique_id": "model.my_project.my_model"}}
+
+    operator._register_event(MagicMock())
+
+    mock_register_dataset.assert_not_called()
+
+
+@patch("cosmos.operators._asynchronous.snowflake.settings.enable_dataset_alias", True)
+def test_init_sets_outlets_when_dataset_alias_enabled(profile_config_mock):
+    operator = DbtRunAirflowAsyncSnowflakeOperator(
+        task_id="test_task",
+        project_dir="/path/to/project",
+        profile_config=profile_config_mock,
+        dbt_kwargs={"task_id": "test_task"},
+    )
+    assert operator.outlets
+    assert len(operator.outlets) == 1
+    outlet = operator.outlets[0]
+    assert outlet.__class__.__name__ in {"DatasetAlias", "AssetAlias"}
+    assert "test_task" in outlet.name
+
+
+@patch("cosmos.operators._asynchronous.snowflake.settings.enable_dataset_alias", False)
+def test_init_skips_outlets_when_dataset_alias_disabled(profile_config_mock):
+    operator = DbtRunAirflowAsyncSnowflakeOperator(
+        task_id="test_task",
+        project_dir="/path/to/project",
+        profile_config=profile_config_mock,
+        dbt_kwargs={"task_id": "test_task"},
+    )
+    assert not operator.outlets
+
+
+def _object_storage_path_target() -> str:
+    try:
+        import airflow.sdk  # noqa: F401
+
+        return "airflow.sdk.ObjectStoragePath"
+    except ImportError:
+        return "airflow.io.path.ObjectStoragePath"
+
+
+def test_get_remote_sql_reads_from_object_storage(profile_config_mock):
+    operator = DbtRunAirflowAsyncSnowflakeOperator(
+        task_id="test_task",
+        project_dir="/tmp/myproject/subdir",
+        profile_config=profile_config_mock,
+        dbt_kwargs={"task_id": "test_task"},
+    )
+    operator.async_context = {
+        "dbt_node_config": {"file_path": "/tmp/myproject/target/run/models/foo.sql"},
+        "dbt_dag_task_group_identifier": "tg1",
+        "run_id": "rid123",
+    }
+
+    fake_file = MagicMock()
+    fake_file.read.return_value = "SELECT 1;"
+    fake_path = MagicMock()
+    fake_path.open.return_value.__enter__.return_value = fake_file
+
+    with (
+        patch("cosmos.operators._asynchronous.snowflake.remote_target_path", "s3://bucket/cosmos-async/"),
+        patch("cosmos.operators._asynchronous.snowflake.remote_target_path_conn_id", "aws_default"),
+        patch(_object_storage_path_target(), return_value=fake_path),
+    ):
+        result = operator.get_remote_sql()
+
+    assert result == "SELECT 1;"
+    fake_file.read.assert_called_once()
+    fake_path.open.assert_called_once()
+
+
+ASYNC_EMIT_DATASETS_VALUES = [
+    (True, True),
+    ("True", True),
+    (" true ", True),
+    (False, False),
+    ("False", False),
+    ("false", False),
+    ("0", False),
+    (" false ", False),
+]
+
+
+@pytest.mark.parametrize("emit_datasets, expected_emission", ASYNC_EMIT_DATASETS_VALUES)
+@patch.object(DbtRunAirflowAsyncSnowflakeOperator, "build_and_run_cmd")
+@patch.object(DbtRunAirflowAsyncSnowflakeOperator, "_store_template_fields")
+@patch.object(DbtRunAirflowAsyncSnowflakeOperator, "_register_event")
+@patch("cosmos.operators._asynchronous.snowflake.settings.enable_setup_async_task", False)
+def test_execute_resolves_rendered_emit_datasets(
+    mock_register_event,
+    mock_store_template_fields,
+    mock_build_and_run_cmd,
+    profile_config_mock,
+    emit_datasets,
+    expected_emission,
+):
+    operator = DbtRunAirflowAsyncSnowflakeOperator(
+        task_id="test_task",
+        project_dir="/path/to/project",
+        profile_config=profile_config_mock,
+        dbt_kwargs={"task_id": "test_task"},
+    )
+    operator.emit_datasets = emit_datasets
+
+    operator.execute(MagicMock())
+
+    assert mock_register_event.called is expected_emission
+
+
+@pytest.mark.parametrize("emit_datasets, expected_emission", ASYNC_EMIT_DATASETS_VALUES)
+@patch.object(DbtRunAirflowAsyncSnowflakeOperator, "_store_template_fields")
+@patch.object(DbtRunAirflowAsyncSnowflakeOperator, "_register_event")
+def test_execute_complete_resolves_rendered_emit_datasets(
+    mock_register_event, mock_store_template_fields, profile_config_mock, emit_datasets, expected_emission
+):
+    operator = DbtRunAirflowAsyncSnowflakeOperator(
+        task_id="test_task",
+        project_dir="/path/to/project",
+        profile_config=profile_config_mock,
+        dbt_kwargs={"task_id": "test_task"},
+    )
+    operator.emit_datasets = emit_datasets
+
+    with patch.object(SnowflakeSqlApiOperator, "execute_complete"):
+        operator.execute_complete(MagicMock(), {"status": "success", "statement_query_ids": ["q1"]})
+
+    assert mock_register_event.called is expected_emission
+
+
+def test_provider_stub_flag_is_boolean():
+    """Sanity check so the stub path is exercised in CI without the real provider."""
+    assert isinstance(_PROVIDER_INSTALLED, bool)
+
+
+def test_profile_mapping_missing_raises(profile_config_mock):
+    profile_config_mock.profile_mapping = None
+    with pytest.raises(CosmosValueError, match="profile_mapping"):
+        DbtRunAirflowAsyncSnowflakeOperator(
+            task_id="test_task",
+            project_dir="/path/to/project",
+            profile_config=profile_config_mock,
+            dbt_kwargs={"task_id": "test_task"},
+        )
+
+
+READ_ONLY_STATEMENTS = [
+    "show objects in schema.jaffle limit 10000",
+    "show user functions in schema.jaffle",
+    "describe table schema.jaffle.orders_incremental",
+    '/* {"app": "dbt"} */\ndescribe table x',
+    "-- comment\nselect 1",
+    "with c as (select 1 as a) select * from c",
+    "use warehouse COMPUTE_WH",
+    "alter session set query_tag = 'dbt'",
+]
+
+WRITE_STATEMENTS = [
+    "create or replace transient table x as select 1",
+    "create or replace temporary view x__dbt_tmp as (select 1)",
+    "merge into x using y on x.id = y.id when matched then update set id = y.id",
+    "insert into x select 1",
+    "drop view if exists x__dbt_tmp",
+    "delete from x",
+    "with c as (select 1 as a) insert into x select * from c",
+    "begin",
+    "commit",
+    "alter table x add column y int",
+]
+
+
+@pytest.fixture(scope="module")
+def snowflake_setup_mock_ns():
+    return _load_snowflake_setup_async_mock_namespace()
+
+
+@pytest.mark.parametrize("sql", READ_ONLY_STATEMENTS)
+def test_setup_mock_classifies_metadata_reads_as_read_only(snowflake_setup_mock_ns, sql):
+    assert snowflake_setup_mock_ns["is_read_only"](sql) is True
+
+
+@pytest.mark.parametrize("sql", WRITE_STATEMENTS)
+def test_setup_mock_classifies_writes_as_not_read_only(snowflake_setup_mock_ns, sql):
+    assert snowflake_setup_mock_ns["is_read_only"](sql) is False
+
+
+def _model(unique_id: str, materialization: str, config: dict[str, Any] | None = None) -> MagicMock:
+    model = MagicMock()
+    model.unique_id = unique_id
+    model.get_materialization.return_value = materialization
+    model.config = config or {}
+    return model
+
+
+def test_reject_unsupported_materialization(snowflake_setup_mock_ns):
+    model = _model("model.proj.mv", "dynamic_table")
+    with pytest.raises(RuntimeError, match="does not support materialization 'dynamic_table'"):
+        snowflake_setup_mock_ns["reject_unsupported_model"](model)
+
+
+def test_reject_microbatch_incremental_strategy(snowflake_setup_mock_ns):
+    model = _model(
+        "model.proj.mb",
+        "incremental",
+        {"incremental_strategy": "microbatch", "on_schema_change": "ignore"},
+    )
+    with pytest.raises(RuntimeError, match="incremental_strategy 'microbatch'"):
+        snowflake_setup_mock_ns["reject_unsupported_model"](model)
+
+
+@pytest.mark.parametrize("on_schema_change", ["append_new_columns", "sync_all_columns", "fail"])
+def test_reject_non_ignore_on_schema_change(snowflake_setup_mock_ns, on_schema_change):
+    model = _model(
+        "model.proj.osc",
+        "incremental",
+        {"incremental_strategy": "merge", "on_schema_change": on_schema_change},
+    )
+    with pytest.raises(RuntimeError, match="only supports on_schema_change='ignore'"):
+        snowflake_setup_mock_ns["reject_unsupported_model"](model)
+
+
+@pytest.mark.parametrize(
+    "strategy",
+    ["merge", "delete+insert", "append", "insert_overwrite", None, "default"],
+)
+def test_accept_supported_incremental_strategies(snowflake_setup_mock_ns, strategy):
+    config: dict[str, Any] = {"on_schema_change": "ignore"}
+    if strategy is not None:
+        config["incremental_strategy"] = strategy
+    model = _model("model.proj.ok", "incremental", config)
+    snowflake_setup_mock_ns["reject_unsupported_model"](model)
+
+
+def test_accept_table_and_view_materializations(snowflake_setup_mock_ns):
+    for materialization in ("table", "view"):
+        model = _model(f"model.proj.{materialization}", materialization)
+        snowflake_setup_mock_ns["reject_unsupported_model"](model)
+
+
+def _install_snowflake_mock_and_record():
+    """Install the setup-async mock over a recording fake execute; return the recorded SQL list."""
+    pytest.importorskip("dbt.adapters.snowflake")
+    from dbt.adapters.snowflake.connections import SnowflakeConnectionManager
+
+    recorded: list[str] = []
+
+    def fake_execute(self, sql, auto_begin=False, fetch=None, limit=None):
+        recorded.append(str(sql))
+        return ("real_response", "real_table")
+
+    original = SnowflakeConnectionManager.execute
+    SnowflakeConnectionManager.execute = fake_execute
+    try:
+        _mock_snowflake_adapter()
+        patched = SnowflakeConnectionManager.execute
+    finally:
+        SnowflakeConnectionManager.execute = original
+    return patched, recorded
+
+
+@pytest.mark.parametrize("sql", READ_ONLY_STATEMENTS)
+def test_setup_mock_passes_metadata_reads_through(sql):
+    patched, recorded = _install_snowflake_mock_and_record()
+    result = patched(object(), sql, fetch=True)
+    assert recorded == [sql]
+    assert result == ("real_response", "real_table")
+
+
+@pytest.mark.parametrize("sql", WRITE_STATEMENTS)
+def test_setup_mock_does_not_execute_writes(sql):
+    patched, recorded = _install_snowflake_mock_and_record()
+    response, table = patched(object(), sql)
+    assert recorded == []
+    assert response._message == "mock_snowflake_adapter_response" or "mock" in str(response)
+    assert len(table) == 0

@@ -533,6 +533,7 @@ def test_build_watcher_pod_manager_wires_callback_extra_kwargs():
     operator = MagicMock()
     operator._tests_per_model = {"model.pkg.orders": ["test.pkg.t1"]}
     operator._test_results_per_model = {}
+    operator._test_warnings_per_model = {}
     operator._context_holder = {CONTEXT_KEY: {"ti": MagicMock()}}
     operator._upstream_failure_skipped_ids = set()
     operator._model_outlet_uris = {}
@@ -547,6 +548,7 @@ def test_build_watcher_pod_manager_wires_callback_extra_kwargs():
         callback_extra_kwargs={
             "tests_per_model": operator._tests_per_model,
             "test_results_per_model": operator._test_results_per_model,
+            "test_warnings_per_model": operator._test_warnings_per_model,
             CONTEXT_HOLDER_KEY: operator._context_holder,
             "upstream_failure_skipped_ids": operator._upstream_failure_skipped_ids,
             "model_outlet_uris": operator._model_outlet_uris,

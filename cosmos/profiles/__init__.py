@@ -12,6 +12,7 @@ from .bigquery.service_account_keyfile_dict import GoogleCloudServiceAccountDict
 from .clickhouse.user_pass import ClickhouseUserPasswordProfileMapping
 from .databricks.oauth import DatabricksOauthProfileMapping
 from .databricks.token import DatabricksTokenProfileMapping
+from .duckdb.aws import DuckDBAwsProfileMapping
 from .duckdb.user_pass import DuckDBUserPasswordProfileMapping
 from .exasol.user_pass import ExasolUserPasswordProfileMapping
 from .mysql.user_pass import MysqlUserPasswordProfileMapping
@@ -40,6 +41,7 @@ profile_mappings: list[type[BaseProfileMapping]] = [
     GoogleCloudOauthProfileMapping,
     DatabricksTokenProfileMapping,
     DatabricksOauthProfileMapping,
+    DuckDBAwsProfileMapping,
     DuckDBUserPasswordProfileMapping,
     MysqlUserPasswordProfileMapping,
     OracleUserPasswordProfileMapping,
@@ -90,6 +92,7 @@ __all__ = [
     "DatabricksTokenProfileMapping",
     "DatabricksOauthProfileMapping",
     "DbtProfileConfigVars",
+    "DuckDBAwsProfileMapping",
     "DuckDBUserPasswordProfileMapping",
     "MysqlUserPasswordProfileMapping",
     "OracleUserPasswordProfileMapping",

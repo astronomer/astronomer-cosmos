@@ -323,3 +323,27 @@ def remove_dags_folder_from_pythonpath(env: dict[str, str]) -> dict[str, str]:
     sanitized = dict(env)
     sanitized["PYTHONPATH"] = os.pathsep.join(kept)
     return sanitized
+
+
+@contextmanager
+def override_sys_argv(command: list[str]) -> Generator[None, None, None]:
+    """Point ``sys.argv`` at a copy of ``command`` while in-process dbt reads it.
+
+    dbt-core reads ``sys.argv[1:]`` in ``Flags.__init__`` (inside ``dbtRunner.invoke``) to build
+    ``flags.INVOCATION_COMMAND``. Under ``InvocationMode.DBT_RUNNER`` that would otherwise be the
+    Airflow worker command. The caller's list is copied. The original list object is restored on
+    exit, including when the block raises.
+
+    In-process dbt runs through ``run_command`` are sequential. This helper does not take a lock,
+    matching ``environ``, ``change_working_directory``, and ``exclude_dags_folder_from_sys_path``.
+    Those helpers, the cached ``dbtRunner``, and dbt-core's process-global flags and adapters are
+    the same kind of process-global state. Overlapping calls are unsupported. If two calls overlap,
+    the second saves the first override as its original, then restores that override after the first
+    call has put the real argv back, so ``sys.argv`` stays on the dbt command afterwards.
+    """
+    original_argv = sys.argv
+    sys.argv = list(command)
+    try:
+        yield
+    finally:
+        sys.argv = original_argv

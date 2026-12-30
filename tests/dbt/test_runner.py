@@ -152,22 +152,44 @@ def test_run_command_calls_cleanup_dbt_adapters():
     fake_result.result = None
 
     fake_runner = MagicMock()
-    fake_runner.invoke.return_value = fake_result
+    original_argv = sys.argv
+    command = ["dbt", "deps"]
+
+    def invoke(cli_args):
+        assert sys.argv == command
+        assert sys.argv is not command
+        sys.argv.append("--from-test")
+        return fake_result
+
+    fake_runner.invoke.side_effect = invoke
+
+    def get_runner(*args, **kwargs):
+        assert sys.argv is original_argv
+        return fake_runner
+
+    mock_logger = MagicMock()
+
+    def info(*args, **kwargs):
+        assert sys.argv is original_argv
+
+    mock_logger.info.side_effect = info
 
     with (
-        patch.object(dbt_runner, "get_runner", return_value=fake_runner),
+        patch.object(dbt_runner, "get_runner", side_effect=get_runner),
         patch.object(dbt_runner, "_cleanup_dbt_adapters") as mock_cleanup,
         patch.object(dbt_runner, "change_working_directory"),
         patch.object(dbt_runner, "environ"),
-        patch.object(dbt_runner, "logger"),
+        patch.object(dbt_runner, "logger", mock_logger),
     ):
         result = dbt_runner.run_command(
-            command=["dbt", "deps"],
+            command=command,
             env={},
             cwd="/tmp/project",
         )
     assert result is fake_result
-    fake_runner.invoke.assert_called_once()
+    assert command == ["dbt", "deps"]
+    assert sys.argv is original_argv
+    fake_runner.invoke.assert_called_once_with(["deps"])
     mock_cleanup.assert_called_once()
 
 
@@ -224,7 +246,13 @@ def test_run_command_excludes_dags_folder_from_sys_path():
 def test_run_command_calls_cleanup_dbt_adapters_when_invoke_raises():
     """run_command calls _cleanup_dbt_adapters even when runner.invoke raises (try/finally)."""
     fake_runner = MagicMock()
-    fake_runner.invoke.side_effect = RuntimeError("invoke failed")
+    original_argv = sys.argv
+
+    def invoke(cli_args):
+        assert sys.argv == ["dbt", "deps"]
+        raise RuntimeError("invoke failed")
+
+    fake_runner.invoke.side_effect = invoke
 
     with (
         patch.object(dbt_runner, "get_runner", return_value=fake_runner),
@@ -239,7 +267,8 @@ def test_run_command_calls_cleanup_dbt_adapters_when_invoke_raises():
                 env={},
                 cwd="/tmp/project",
             )
-    fake_runner.invoke.assert_called_once()
+    assert sys.argv is original_argv
+    fake_runner.invoke.assert_called_once_with(["deps"])
     mock_cleanup.assert_called_once()
 
 

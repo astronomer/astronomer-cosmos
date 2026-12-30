@@ -15,7 +15,7 @@ Behaviour Changes
 
 Features
 
-* Extend ``ExecutionMode.AIRFLOW_ASYNC`` to Snowflake via deferrable ``SnowflakeSqlApiOperator``, including table and view models, incremental strategies ``merge`` (with ``tmp_relation_type`` ``table`` or ``transient``), ``delete+insert``, ``append``, and ``insert_overwrite``, model pre-/post-hooks, Asset URIs, and key-pair SQL API auth. Unsupported cases (``microbatch``, ``on_schema_change`` other than ``ignore``, and other materializations) fail with a clear error during setup. Install with ``astronomer-cosmos[dbt-snowflake, snowflake]`` (the ``snowflake`` extra includes ``aiohttp``).
+* Add Snowflake support for ``ExecutionMode.AIRFLOW_ASYNC`` with deferrable ``SnowflakeSqlApiOperator``. Install with ``astronomer-cosmos[dbt-snowflake, snowflake]``.
 * Accept a Jinja template as the profile mapping ``conn_id``, rendered when each task runs, so the connection can come from a DAG param or ``dag_run.conf``. Supported with ``ExecutionMode.LOCAL``, ``VIRTUALENV`` and ``WATCHER``, and with ``AIRFLOW_ASYNC`` on BigQuery, by @tatiana in #3198
 * Add the ``[cosmos] emit_assets`` Airflow setting (``AIRFLOW__COSMOS__EMIT_ASSETS``), the default for whether Cosmos operators emit Airflow Assets (Datasets in Airflow 2), so emission can be turned off across a whole deployment. Defaults to ``True``, so nothing changes unless it is set, by @vincentpwls in #3238
 

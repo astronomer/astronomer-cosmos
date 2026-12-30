@@ -94,9 +94,14 @@ def is_read_only(sql: str) -> bool:
 
 
 def is_schema_ddl(sql: str) -> bool:
-    """Return True for CREATE SCHEMA / CREATE DATABASE statements mocked during setup."""
+    """Return True for CREATE SCHEMA statements mocked during setup.
+
+    CREATE DATABASE is intentionally not captured: dbt-snowflake does not emit it,
+    and replaying ``CREATE DATABASE IF NOT EXISTS`` fails for roles without that
+    privilege even when the database already exists.
+    """
     statement = strip_comments(sql).lstrip("( ")
-    return statement.startswith("create schema") or statement.startswith("create database")
+    return statement.startswith("create schema")
 
 
 def _ensure_semicolon(sql: str) -> str:
@@ -123,6 +128,39 @@ def _config_value(config: object, key: str, default: object = None) -> object:
         return default
 
 
+def _sql_preview(sql: str, limit: int = 200) -> str:
+    preview = " ".join(str(sql).split())
+    if len(preview) > limit:
+        return preview[:limit] + "..."
+    return preview
+
+
+def require_dbt_core_1x() -> None:
+    """Raise when dbt Fusion / dbt 2.x is installed instead of dbt-core 1.x."""
+    try:
+        from importlib.metadata import PackageNotFoundError, version as pkg_version
+    except ImportError:  # pragma: no cover
+        from importlib_metadata import PackageNotFoundError, version as pkg_version  # type: ignore
+
+    found: list[tuple[str, str]] = []
+    for dist in ("dbt-oss", "dbt-core", "dbt"):
+        try:
+            found.append((dist, pkg_version(dist)))
+        except PackageNotFoundError:
+            continue
+
+    for dist, ver in found:
+        major_token = ver.split(".")[0].lstrip("vV")
+        digits = "".join(ch for ch in major_token if ch.isdigit())
+        major = int(digits) if digits else 0
+        if dist == "dbt-oss" or major >= 2:
+            raise RuntimeError(
+                "Cosmos ExecutionMode.AIRFLOW_ASYNC on Snowflake requires dbt-core 1.x "
+                f"with dbt-snowflake. Found {dist}=={ver}, which is not supported. "
+                "Use ExecutionMode.LOCAL or pin dbt-snowflake to a 1.x release."
+            )
+
+
 def reject_unsupported_model(model: object) -> None:
     """Raise when a model cannot be compiled safely for Snowflake AIRFLOW_ASYNC."""
     unique_id = getattr(model, "unique_id", None) or "<unknown>"
@@ -138,10 +176,20 @@ def reject_unsupported_model(model: object) -> None:
             f"{materialization!r} for {unique_id}. Supported materializations: "
             f"{', '.join(sorted(_SUPPORTED_MATERIALIZATIONS))}."
         )
+
+    config = getattr(model, "config", None)
+    persist_docs = _config_value(config, "persist_docs", None)
+    if isinstance(persist_docs, dict) and persist_docs.get("columns"):
+        raise RuntimeError(
+            f"Cosmos ExecutionMode.AIRFLOW_ASYNC on Snowflake does not support persist_docs "
+            f"with columns enabled for {unique_id}: setup async does not create the relation, "
+            "so dbt emits incomplete ALTER TABLE ... ALTER COLUMN COMMENT SQL. "
+            "Disable columns in persist_docs or use ExecutionMode.LOCAL."
+        )
+
     if materialization != "incremental":
         return
 
-    config = getattr(model, "config", None)
     strategy = _config_value(config, "incremental_strategy", None)
     if strategy is None or strategy == "" or strategy == "default":
         strategy = "merge"
@@ -173,10 +221,19 @@ def install() -> None:
         return
     _installed = True
 
+    require_dbt_core_1x()
+
     import agate
     from dbt.adapters.snowflake.connections import SnowflakeConnectionManager
-    from dbt.contracts.graph.nodes import ParsedNode
-    from dbt.task.run import ModelRunner
+
+    try:
+        from dbt.contracts.graph.nodes import ParsedNode
+        from dbt.task.run import ModelRunner
+    except ImportError as exc:
+        raise RuntimeError(
+            "Cosmos ExecutionMode.AIRFLOW_ASYNC on Snowflake requires dbt-core 1.x with "
+            "dbt-snowflake (ModelRunner / ParsedNode). dbt Fusion and dbt 2.x are not supported."
+        ) from exc
 
     try:
         from dbt.adapters.contracts.connection import AdapterResponse
@@ -214,6 +271,7 @@ def install() -> None:
         )
         if mocked:
             sql_text = str(sql)
+            unique_id = getattr(tls, "model_unique_id", None)
             # CREATE SCHEMA often runs outside ModelRunner; capture it globally and
             # prepend it to each model run file so the SQL API creates the schema
             # without setup performing warehouse writes.
@@ -223,10 +281,15 @@ def install() -> None:
                     if key not in schema_ddl_keys:
                         schema_ddl_keys.add(key)
                         schema_ddls.append(sql_text)
-            unique_id = getattr(tls, "model_unique_id", None)
-            if isinstance(unique_id, str) and unique_id.startswith("model."):
+            elif isinstance(unique_id, str) and unique_id.startswith("model."):
                 with lock:
                     writes_by_model.setdefault(unique_id, []).append(sql_text)
+            else:
+                raise RuntimeError(
+                    "Cosmos ExecutionMode.AIRFLOW_ASYNC on Snowflake cannot attribute mocked SQL "
+                    "to a model during setup (often on-run-start / on-run-end project hooks): "
+                    f"{_sql_preview(sql_text)}. Remove those hooks or use ExecutionMode.LOCAL."
+                )
         return result
 
     def model_runner_execute(self, model, adapter):  # type: ignore[no-untyped-def]
@@ -253,8 +316,13 @@ def install() -> None:
             items = list(run_path_by_model.items())
             schema_statements = list(schema_ddls)
         for unique_id, path in items:
+            path_obj = Path(path)
+            # Skip when the temporary project was already removed (atexit after
+            # enable_setup_async_task=False). Prefer enabling the setup task.
+            if not path_obj.parent.exists():
+                continue
             statements = writes_by_model.get(unique_id, [])
-            stored = Path(path).read_text(encoding="utf-8") if Path(path).exists() else ""
+            stored = path_obj.read_text(encoding="utf-8") if path_obj.exists() else ""
             if "__dbt_tmp" in stored.lower() and not any(
                 "__dbt_tmp" in statement.lower() and "create" in statement.lower() for statement in statements
             ):
@@ -282,7 +350,7 @@ def install() -> None:
                 parts = prefix + ([body] if body else [])
             else:
                 continue
-            Path(path).write_text("\n\n".join(parts) + "\n", encoding="utf-8")
+            path_obj.write_text("\n\n".join(parts) + "\n", encoding="utf-8")
 
     SnowflakeConnectionManager.execute = execute
     ModelRunner.execute = model_runner_execute
@@ -303,8 +371,8 @@ def _mock_snowflake_adapter() -> None:
     """Install the Snowflake setup-async mock in the current process.
 
     SetupAsyncOperator prefers writing :data:`_SNOWFLAKE_SETUP_ASYNC_MOCK_SCRIPT` next
-    to the dbt entrypoint in the setup virtualenv. This callable remains for the
-    in-process async path (``enable_setup_async_task=False``) and for unit tests.
+    to the dbt entrypoint in the setup virtualenv. This callable remains for unit
+    tests; production Snowflake async requires ``enable_setup_async_task=True``.
     """
     namespace = _load_snowflake_setup_async_mock_namespace()
     namespace["install"]()
@@ -494,19 +562,22 @@ class DbtRunAirflowAsyncSnowflakeOperator(SnowflakeSqlApiOperator, AbstractDbtLo
             return sql  # type: ignore[no-any-return]
 
     def execute(self, context: Context, **kwargs: Any) -> None:
+        if not settings.enable_setup_async_task:
+            raise CosmosValueError(
+                "ExecutionMode.AIRFLOW_ASYNC on Snowflake requires enable_setup_async_task=True "
+                "(the default). With the setup task disabled, multi-statement SQL and model hooks "
+                "are not flushed before the temporary project is removed, and would be silently dropped."
+            )
         if self.async_context.get("run_id") is None:
             self.async_context["run_id"] = context["run_id"]
-        if settings.enable_setup_async_task:
 
-            if settings.upload_sql_to_xcom:
-                sql_query = self.get_sql_from_xcom(context)
-            else:
-                sql_query = self.get_remote_sql()
-
-            self.sql = sql_query
-            super().execute(context=context)
+        if settings.upload_sql_to_xcom:
+            sql_query = self.get_sql_from_xcom(context)
         else:
-            self.build_and_run_cmd(context=context, run_as_async=True, async_context=self.async_context)
+            sql_query = self.get_remote_sql()
+
+        self.sql = sql_query
+        super().execute(context=context)
         self._store_template_fields(context=context)
         if resolve_templated_bool(self.emit_datasets):
             self._register_event(context)

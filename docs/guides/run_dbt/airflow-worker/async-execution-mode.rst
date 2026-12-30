@@ -3,21 +3,67 @@
 Apache Airflow® async execution mode
 =====================================
 
-This execution mode can reduce the runtime by 35% in comparison to Cosmos ``LOCAL`` execution mode. It is available for BigQuery and Snowflake. While this mode was introduced in Cosmos 1.9, we strongly encourage users to use the latest version of Cosmos, which has significant performance improvements.
+The ``airflow_async`` execution mode runs dbt model SQL with Airflow
+`deferrable operators <https://airflow.apache.org/docs/apache-airflow/stable/authoring-and-scheduling/deferring.html>`__
+instead of invoking ``dbt run`` per model. Workers are released while the warehouse
+runs the SQL, which can raise task throughput for long-running models.
 
-The ``airflow_async`` execution mode is a way to run the dbt resources from your dbt project using the `Apache Airflow® <https://airflow.apache.org/>`_
-`Deferrable operators <https://airflow.apache.org/docs/apache-airflow/stable/authoring-and-scheduling/deferring.html>`__.
-This execution mode is well-suited for when you have long-running resources and you want to run them asynchronously by
-leveraging Airflow's deferrable operators. With deferrable operators, you can potentially observe higher throughput of tasks
-because more dbt nodes run in parallel, since they won't be blocking Airflow's worker slots.
+It is available for BigQuery and Snowflake. On **BigQuery**, this mode has been
+measured at roughly **35% faster** than Cosmos ``LOCAL`` (see the table below).
+Snowflake support uses the same setup/compile pattern with
+``SnowflakeSqlApiOperator``; keep the BigQuery figure as BigQuery-only.
 
-In this mode, there is a ``SetupAsyncOperator`` that pre-generates the SQL files for the dbt project and uploads them to Airflow XCom or a remote location. Airflow only uses a remote location if you set ``AIRFLOW__COSMOS__REMOTE_TARGET_PATH`` and ``AIRFLOW__COSMOS__REMOTE_TARGET_PATH_CONN_ID``. This operator runs before the remaining pipeline.
-All the pipeline dbt model transformations run using ``DbtRunAirflowAsyncOperator`` instead of running the ``dbt run`` command for each model. They download the SQL files from the Airflow XCom or remote location, and then execute them directly using the Airflow provider operator for the target:
+While this mode was introduced in Cosmos 1.9, use the latest Cosmos release for
+performance and correctness fixes.
+
+In this mode, a ``SetupAsyncOperator`` pre-generates SQL for the dbt project and
+uploads it to Airflow XCom or a remote location. Airflow only uses a remote
+location if you set ``AIRFLOW__COSMOS__REMOTE_TARGET_PATH`` and
+``AIRFLOW__COSMOS__REMOTE_TARGET_PATH_CONN_ID``. Model tasks then run as
+``DbtRunAirflowAsyncOperator`` subclasses:
 
 - BigQuery: ``BigQueryInsertJobOperator``
-- Snowflake: ``SnowflakeSqlApiOperator`` (Snowflake SQL API, with ``deferrable=True``), which requires ``apache-airflow-providers-snowflake`` (extra: ``astronomer-cosmos[snowflake]``)
+- Snowflake: ``SnowflakeSqlApiOperator`` (Snowflake SQL API, ``deferrable=True``),
+  which requires ``apache-airflow-providers-snowflake`` (extra:
+  ``astronomer-cosmos[snowflake]``)
 
 You can also use other existing provider-operator features, such as the BigQuery UI job links when targeting BigQuery.
+
+Snowflake support at a glance
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+**Supported**
+
+- Materializations: ``table``, ``view``, ``incremental``
+- Incremental strategies: ``merge`` (including ``tmp_relation_type`` ``table`` or
+  ``transient``), ``delete+insert``, ``append``, ``insert_overwrite``
+- ``on_schema_change='ignore'`` (the default)
+- Model pre-/post-hooks, grants, ``copy_grants``, enforced contracts, custom
+  schemas, SQL with comments or semicolons inside string literals
+- Remote SQL storage (``AIRFLOW__COSMOS__REMOTE_TARGET_PATH``) and XCom
+- Key-pair JWT authentication for the SQL API
+- Airflow Assets / Datasets after async SQL completes
+
+**Unsupported (fail with a clear error during setup or execute)**
+
+- ``incremental_strategy='microbatch'``
+- ``on_schema_change`` values other than ``ignore``
+- Other materializations (for example dynamic tables, ephemeral as async models)
+- ``persist_docs`` with ``columns: true``
+- Project ``on-run-start`` / ``on-run-end`` hooks
+- ``enable_setup_async_task=False``
+- dbt Fusion and dbt 2.x / ``dbt-oss``
+- Password-only Snowflake connections for the deferrable model tasks (SQL API)
+
+**Tested versions (live smoke)**
+
+- Airflow 3.4.1 with dbt-snowflake 1.7.5, 1.8.4, 1.9.4, 1.10.8, 1.11.6
+- Airflow 2.11.0 with dbt-snowflake 1.12.6 (operator unit tests also cover
+  Airflow 2.11 / 3.0.6; from Cosmos 1.16.0 the supported product path for
+  ``AIRFLOW_ASYNC`` is Airflow 3+)
+
+Install with ``astronomer-cosmos[dbt-snowflake, snowflake]`` (the ``snowflake``
+extra includes ``aiohttp``).
 
 Advantages of Airflow Async Mode
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -26,7 +72,7 @@ Advantages of Airflow Async Mode
 - **Better Resource Utilization:** By minimizing idle time on Airflow workers, async tasks allow more efficient use of compute resources. Workers aren't blocked waiting for external systems and can be reused for other work while waiting on async operations.
 - **Faster Task Execution:** With Cosmos ``SetupAsyncOperator``, the SQL transformations are precompiled and uploaded to XCom (default behaviour) or a remote location. Instead of invoking a full dbt run during each dbt model task, the SQL files are downloaded from this XCom or remote path and executed directly. This eliminates unnecessary overhead from running the full dbt command, resulting in faster and more efficient task execution.
 
-We have `observed <https://github.com/astronomer/astronomer-cosmos/pull/1934>`_ the following performance improvements by running a dbt project with 129 models:
+We have `observed <https://github.com/astronomer/astronomer-cosmos/pull/1934>`_ the following performance improvements by running a dbt project with 129 models **on BigQuery**:
 
 +----------------------------------------------+--------------------------+
 | How the dbt pipeline was executed            | Execution Time (seconds) |
@@ -98,7 +144,7 @@ For Snowflake:
 
 .. code-block:: bash
 
-    astronomer-cosmos[dbt-snowflake, snowflake]>=1.9
+    astronomer-cosmos[dbt-snowflake, snowflake]
 
 
 4. Create Airflow DAG
@@ -158,8 +204,8 @@ For Snowflake:
         },
     )
 
-**Snowflake** — use a Snowflake Airflow connection that the SQL API can authenticate
-(key-pair JWT or OAuth; password alone is not enough for the SQL API).
+**Snowflake** — use a Snowflake Airflow connection with key-pair JWT auth for
+the SQL API (password alone is not enough for the deferrable model tasks).
 Use ``SnowflakePrivateKeyPemProfileMapping`` when the connection Extra has
 ``private_key_content``, or ``SnowflakePrivateKeyFilePemProfileMapping`` when it
 has ``private_key_file``. See also ``dev/dags/example_snowflake_async.py``.
@@ -212,10 +258,6 @@ CI sets ``DBT_ADAPTER_VERSION`` from the dbt matrix; the default below is for lo
         dag_id="cosmos_async_snowflake_dag",
         operator_args={
             "install_deps": True,
-            # Prefer an absolute virtualenv_dir when reusing a venv; relative paths resolve
-            # from the worker cwd while dbt runs under a temp project directory.
-            # Optional: exact MULTI_STATEMENT_COUNT (default 0 = variable / multi-statement OK)
-            # "statement_count": 0,
         },
     )
 
@@ -268,12 +310,11 @@ This will:
       }
     }
 
-**Snowflake** — create a Snowflake connection that the SQL API accepts. Prefer
-key-pair auth in the connection Extra: ``private_key_content`` with
-``SnowflakePrivateKeyPemProfileMapping``, or ``private_key_file`` with
-``SnowflakePrivateKeyFilePemProfileMapping``. Password alone is enough for the
-setup/compile path through dbt, but not for the deferrable
-``SnowflakeSqlApiOperator`` model tasks.
+**Snowflake** — create a Snowflake connection with key-pair auth in the Extra:
+``private_key_content`` with ``SnowflakePrivateKeyPemProfileMapping``, or
+``private_key_file`` with ``SnowflakePrivateKeyFilePemProfileMapping``. Password
+alone is enough for the setup/compile path through dbt, but not for the
+deferrable ``SnowflakeSqlApiOperator`` model tasks.
 
 
 7. Execute the DAG
@@ -308,7 +349,6 @@ However, if you want to upload the SQL files to a remote object location instead
 Limitations
 ~~~~~~~~~~~
 
-
 1. **Limited to dbt models**: Only dbt resource type models are run asynchronously using Airflow deferrable operators. Other resource types are executed synchronously, similar to the local execution mode.
 
 2. **Supported targets**: BigQuery and Snowflake. Other adapters are on the roadmap; an unsupported profile type fails when the async operator class cannot be loaded.
@@ -327,14 +367,12 @@ Limitations
 
 9. **Incremental models (BigQuery)**: Incremental models using the ``merge`` or ``insert_overwrite`` strategy are not supported on BigQuery. Use ``ExecutionMode.LOCAL`` for those models.
 
-10. **Incremental models (Snowflake)**: Table, view, and incremental models are supported when the incremental strategy is ``merge`` (including ``tmp_relation_type`` ``table`` or ``transient``), ``delete+insert``, ``append``, or ``insert_overwrite``, and ``on_schema_change`` is the default ``ignore``. Setup async sends read-only metadata statements to Snowflake so incremental reruns compile as incremental, and it records the full multi-statement run SQL (temporary relation, transaction, merge or equivalent, cleanup, and model pre-/post-hooks) for the SQL API. The following are rejected with a clear error during setup: ``incremental_strategy='microbatch'``, ``on_schema_change`` values other than ``ignore``, and materializations other than ``table``, ``view``, and ``incremental``.
+10. **Snowflake setup async**: Setup mocks warehouse writes and records multi-statement run SQL (temporary relation, transaction, merge or equivalent, cleanup, and model hooks) for the SQL API. It sends read-only metadata statements so incremental reruns compile as incremental. ``CREATE SCHEMA`` statements are captured and prepended to each model's SQL; prefer seeds or another local task that creates the schema when that fits your project. Unsupported configs listed under "Snowflake support at a glance" fail clearly during setup or execute.
 
-11. **Schema creation (Snowflake)**: Setup async does not run ``CREATE SCHEMA`` / ``CREATE DATABASE`` against the warehouse (those statements are mocked like other writes). Cosmos captures them during setup and prepends them to each model's compiled SQL so the deferrable SQL API task can create a missing target schema. Prefer including seeds or another local task that creates the schema when that fits your project; the prepended DDL covers projects that only have async model tasks.
+11. **Multi-statement SQL (Snowflake)**: Cosmos defaults ``statement_count=0`` (variable ``MULTI_STATEMENT_COUNT``) so multi-statement compiled SQL can run in one deferrable task. You can pass an exact ``statement_count`` via ``operator_args``. Some SQL API commands remain unsupported (for example ``PUT`` / ``GET`` / certain ``CALL`` forms); see the Snowflake SQL API docs.
 
-12. **Multi-statement SQL (Snowflake)**: The Snowflake SQL API accepts multiple statements in one request when ``MULTI_STATEMENT_COUNT`` is set. Cosmos defaults ``statement_count=0`` (variable count), so multi-statement compiled SQL can run in a single deferrable task. You can pass an exact ``statement_count`` via ``operator_args`` when preferred. Some SQL API commands remain unsupported (for example ``PUT`` / ``GET`` / certain ``CALL`` forms); see the Snowflake SQL API docs.
+12. **Snowflake SQL API authentication**: ``SnowflakeSqlApiOperator`` authenticates with key-pair JWT. Use a key-pair Airflow Snowflake connection for the deferrable run tasks. Match the profile mapping to the Extra field: ``SnowflakePrivateKeyPemProfileMapping`` for ``private_key_content``, ``SnowflakePrivateKeyFilePemProfileMapping`` for ``private_key_file``. Password-based ``ProfileMapping`` still works for the setup/compile path that talks to Snowflake through dbt.
 
-13. **Snowflake SQL API authentication**: ``SnowflakeSqlApiOperator`` authenticates with key-pair JWT or OAuth (not username/password alone). Use a key-pair (or OAuth) Airflow Snowflake connection for the deferrable run tasks. Match the profile mapping to the Extra field: ``SnowflakePrivateKeyPemProfileMapping`` for ``private_key_content``, ``SnowflakePrivateKeyFilePemProfileMapping`` for ``private_key_file``. Password-based ``ProfileMapping`` still works for the setup/compile path that talks to Snowflake through dbt.
-
-14. **Project directory name must match the dbt project name**: The model tasks look for the SQL compiled by the ``SetupAsyncOperator`` under the name of the dbt project directory, while dbt writes it under the ``name`` in ``dbt_project.yml``. When the two differ, the model tasks fail to find the SQL, as described in the issue `#3218 <https://github.com/astronomer/astronomer-cosmos/issues/3218>`_. Until this is fixed, name the dbt project directory after the ``name`` in ``dbt_project.yml``.
+13. **Project directory name must match the dbt project name**: The model tasks look for the SQL compiled by the ``SetupAsyncOperator`` under the name of the dbt project directory, while dbt writes it under the ``name`` in ``dbt_project.yml``. When the two differ, the model tasks fail to find the SQL, as described in the issue `#3218 <https://github.com/astronomer/astronomer-cosmos/issues/3218>`_. Until this is fixed, name the dbt project directory after the ``name`` in ``dbt_project.yml``.
 
 For a comparison between different Cosmos execution modes, please, check the :ref:`execution-modes-comparison` section.

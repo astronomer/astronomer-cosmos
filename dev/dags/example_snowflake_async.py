@@ -4,8 +4,7 @@ Example DAG for ``ExecutionMode.AIRFLOW_ASYNC`` against Snowflake.
 Uses the ``snowflake_default`` connection with key-pair auth (``private_key_content``,
 via ``SnowflakePrivateKeyPemProfileMapping``; use ``SnowflakePrivateKeyFilePemProfileMapping``
 if the connection stores ``private_key_file`` instead). The Snowflake SQL API used by the
-deferrable model tasks requires key-pair JWT or OAuth; password alone is not enough for
-those tasks.
+deferrable model tasks requires key-pair JWT authentication; password alone is not enough.
 
 Optional: ``COSMOS_DEMO_SCHEMA`` (default ``cosmos_async``) and ``DBT_ADAPTER_VERSION``
 (CI sets this from the dbt matrix; the default is for local runs without that env).
@@ -44,9 +43,6 @@ example_snowflake_async = DbtDag(
     render_config=RenderConfig(test_behavior=TestBehavior.AFTER_EACH),
     operator_args={
         "install_deps": True,
-        # Omit relative virtualenv_dir: DbtVirtualenvBaseOperator resolves it from the
-        # worker cwd, while dbt runs under a temp project dir. Use an absolute path only
-        # when you intentionally reuse a venv across runs.
     },
     schedule=None,
     start_date=datetime(2025, 1, 1),

@@ -5,6 +5,7 @@ import sys
 import types
 import zlib
 from collections.abc import Sequence
+from functools import cached_property
 from typing import Any
 from unittest.mock import MagicMock, Mock, PropertyMock, patch
 
@@ -31,6 +32,21 @@ except ImportError:
         from airflow.models import BaseOperator
 
     class FakeSnowflakeSqlApiOperator(BaseOperator):  # type: ignore[misc]
+        @cached_property
+        def _hook(self) -> Any:  # type: ignore[misc]
+            class FakeHook:
+                def execute_query(
+                    self,
+                    sql: str,
+                    statement_count: int,
+                    query_tag: str = "",
+                    bindings: Any = None,
+                    timeout: int | None = None,
+                ) -> list[str]:
+                    return ["fake-query-id"]
+
+            return FakeHook()
+
         template_fields: Sequence[str] = ("snowflake_conn_id", "sql")
 
         def __init__(

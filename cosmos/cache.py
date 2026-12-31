@@ -519,9 +519,8 @@ def delete_unused_dbt_cache(
     return deleted_cosmos_variables
 
 
-# TODO: Add integration tests once remote cache is supported in the CI pipeline
 @provide_session
-def delete_unused_dbt_remote_cache_files(  # pragma: no cover
+def delete_unused_dbt_remote_cache_files(
     max_age_last_usage: timedelta = timedelta(days=30), session: Session | None = None, cache_type: str = "cosmos"
 ) -> int:
     """

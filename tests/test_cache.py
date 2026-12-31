@@ -1,4 +1,5 @@
 import errno
+import json
 import logging
 import shutil
 import tempfile
@@ -27,6 +28,7 @@ from cosmos.cache import (
     _update_partial_parse_cache,
     create_cache_profile,
     delete_unused_dbt_cache,
+    delete_unused_dbt_remote_cache_files,
     get_cache_seed_checksum,
     get_cached_profile,
     is_cache_package_lockfile_enabled,
@@ -47,8 +49,8 @@ from cosmos.dbt.project import get_partial_parse_path
 from cosmos.settings import dbt_profile_cache_dir_name
 
 _IS_AIRFLOW_3 = AIRFLOW_VERSION.major >= _AIRFLOW3_MAJOR_VERSION
-# Airflow 3 renamed ``DagRun.execution_date`` and moved ``ObjectStoragePath`` to the Task SDK.
-DAG_RUN_DATE_FIELD = "logical_date" if _IS_AIRFLOW_3 else "execution_date"
+# On Airflow 3, set only ``run_after`` so that ``logical_date`` stays null, as it can be for real runs.
+DAG_RUN_DATE_FIELD = "run_after" if _IS_AIRFLOW_3 else "execution_date"
 OBJECT_STORAGE_PATH = "airflow.sdk.ObjectStoragePath" if _IS_AIRFLOW_3 else "airflow.io.path.ObjectStoragePath"
 
 START_DATE = datetime(2024, 4, 16)
@@ -651,3 +653,19 @@ def test_store_cache_seed_checksum_swallows_backend_errors(mock_variable, caplog
     caplog.set_level(logging.WARNING)
     store_cache_seed_checksum("my_dag", "seed.pkg.my_seed", "new-checksum")  # must not raise
     assert "Failed to persist seed checksum" in caplog.text
+
+
+@pytest.mark.integration
+@patch("cosmos.cache.remote_cache_dir_conn_id", new="unused_conn_id")
+def test_delete_unused_dbt_remote_cache_files_deletes_only_stale_files(vars_session, tmp_path):
+    cache_files = {}
+    for dag_id in ("dag_a", "dag_b"):
+        cache_files[dag_id] = tmp_path / f"cosmos_cache__{dag_id}" / "dbt_ls_cache.json"
+        cache_files[dag_id].parent.mkdir()
+        cache_files[dag_id].write_text(json.dumps({"dag_id": dag_id}))
+
+    with patch("cosmos.cache.settings_remote_cache_dir", new=tmp_path.as_uri()):
+        assert delete_unused_dbt_remote_cache_files(max_age_last_usage=timedelta(days=5), session=vars_session) == 1
+
+    assert not cache_files["dag_a"].exists()
+    assert cache_files["dag_b"].exists()

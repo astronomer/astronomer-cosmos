@@ -139,7 +139,7 @@ def test_dbt_run_airflow_async_snowflake_operator_init(profile_config_mock):
 
 
 def test_dbt_run_airflow_async_snowflake_operator_passes_profile_query_tag(profile_config_mock):
-    profile_config_mock.profile_mapping.profile["query_tag"] = "r8_profile_tag"
+    profile_config_mock.profile_mapping.profile["query_tag"] = "profile_tag"
     operator = DbtRunAirflowAsyncSnowflakeOperator(
         task_id="test_task",
         project_dir="/path/to/project",
@@ -150,32 +150,32 @@ def test_dbt_run_airflow_async_snowflake_operator_passes_profile_query_tag(profi
     session_parameters = getattr(operator, "session_parameters", None) or (operator.hook_params or {}).get(
         "session_parameters"
     )
-    assert session_parameters == {"QUERY_TAG": "r8_profile_tag"}
-    assert operator._effective_query_tag() == "r8_profile_tag"
+    assert session_parameters == {"QUERY_TAG": "profile_tag"}
+    assert operator._effective_query_tag() == "profile_tag"
 
 
 def test_effective_query_tag_prefers_alter_session_in_sql(profile_config_mock):
-    profile_config_mock.profile_mapping.profile["query_tag"] = "r8_profile_tag"
+    profile_config_mock.profile_mapping.profile["query_tag"] = "profile_tag"
     operator = DbtRunAirflowAsyncSnowflakeOperator(
         task_id="test_task",
         project_dir="/path/to/project",
         profile_config=profile_config_mock,
         dbt_kwargs={"task_id": "test_task"},
     )
-    operator.sql = "alter session set query_tag = 'r9_model_tag';\n\ncreate table t as select 1;"
-    assert operator._effective_query_tag() == "r9_model_tag"
+    operator.sql = "alter session set query_tag = 'model_tag';\n\ncreate table t as select 1;"
+    assert operator._effective_query_tag() == "model_tag"
 
 
 def test_ensure_query_tag_on_hook_passes_tag_to_execute_query(profile_config_mock):
     """Provider execute_query defaults query_tag=''; Cosmos must override that."""
-    profile_config_mock.profile_mapping.profile["query_tag"] = "r9_profile_tag"
+    profile_config_mock.profile_mapping.profile["query_tag"] = "profile_tag"
     operator = DbtRunAirflowAsyncSnowflakeOperator(
         task_id="test_task",
         project_dir="/path/to/project",
         profile_config=profile_config_mock,
         dbt_kwargs={"task_id": "test_task"},
     )
-    operator.sql = "alter session set query_tag = 'r9_model_tag';\nselect 1;"
+    operator.sql = "alter session set query_tag = 'model_tag';\nselect 1;"
     captured: dict[str, Any] = {}
 
     def fake_execute_query(sql, statement_count, query_tag="", bindings=None, timeout=None):
@@ -189,7 +189,7 @@ def test_ensure_query_tag_on_hook_passes_tag_to_execute_query(profile_config_moc
         operator._ensure_query_tag_on_hook()
         hook.execute_query("select 1", 0)
 
-    assert captured["query_tag"] == "r9_model_tag"
+    assert captured["query_tag"] == "model_tag"
 
 
 def test_dbt_run_airflow_async_snowflake_operator_init_with_deferrable_false_warns(profile_config_mock):
@@ -1105,7 +1105,7 @@ def test_setup_mock_captures_session_directives_under_model(tmp_path):
 
     def fake_model_runner_execute(self, model, adapter):
         SnowflakeConnectionManager.execute(self, "use warehouse SNOWFLAKE_LEARNING_WH")
-        SnowflakeConnectionManager.execute(self, "alter session set query_tag = 'r8_model_tag'")
+        SnowflakeConnectionManager.execute(self, "alter session set query_tag = 'model_tag'")
         SnowflakeConnectionManager.execute(self, "create or replace table events as select 1 as id")
         SnowflakeConnectionManager.execute(self, "use warehouse COMPUTE_WH")
 
@@ -1120,7 +1120,7 @@ def test_setup_mock_captures_session_directives_under_model(tmp_path):
         namespace["install"]()
         model = _model("model.snowflake_async.events", "table")
         model.database = "COSMOS_ASYNC_TEST"
-        model.schema = "R9_ASSETS_ASYNC_custom_sub"
+        model.schema = "analytics_custom_sub"
         model.alias = "m_custom"
         ModelRunner.execute(MagicMock(), model, MagicMock())
         node = MagicMock()
@@ -1138,10 +1138,10 @@ def test_setup_mock_captures_session_directives_under_model(tmp_path):
     rewritten_lower = rewritten.lower()
     assert "-- cosmos_async_relation:" in rewritten
     assert '"database": "COSMOS_ASYNC_TEST"' in rewritten
-    assert '"schema": "R9_ASSETS_ASYNC_custom_sub"' in rewritten
+    assert '"schema": "analytics_custom_sub"' in rewritten
     assert '"alias": "m_custom"' in rewritten
     assert "use warehouse snowflake_learning_wh" in rewritten_lower
-    assert "alter session set query_tag = 'r8_model_tag'" in rewritten_lower
+    assert "alter session set query_tag = 'model_tag'" in rewritten_lower
     assert "create or replace table events" in rewritten_lower
     assert rewritten_lower.index("use warehouse snowflake_learning_wh") < rewritten_lower.index(
         "create or replace table"

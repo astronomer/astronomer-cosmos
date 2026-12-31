@@ -973,6 +973,23 @@ def test_compute_node_outlet_uris_falls_back_to_manifest(tmp_path):
     assert uris == [construct_dataset_uri("postgres://db.local:5432", "postgres.public.customers")]
 
 
+@pytest.mark.parametrize("unique_id,should_warn", [("model.jaffle_shop.customers", True), (None, False)])
+def test_compute_node_outlet_uris_without_manifest_warns_only_for_dbt_nodes(tmp_path, caplog, unique_id, should_warn):
+    from cosmos.config import ProfileConfig
+    from cosmos.dataset import compute_node_outlet_uris
+
+    profiles_yml = tmp_path / "profiles.yml"
+    profiles_yml.write_text(
+        "jaffle_shop:\n  outputs:\n    dev:\n      type: postgres\n      host: db.local\n      port: 5432\n"
+    )
+    profile_config = ProfileConfig(profile_name="jaffle_shop", target_name="dev", profiles_yml_filepath=profiles_yml)
+
+    with caplog.at_level(logging.WARNING):
+        assert compute_node_outlet_uris(profile_config=profile_config, unique_id=unique_id) == []
+
+    assert ("a dbt manifest is required" in caplog.text) is should_warn
+
+
 def test_compute_node_outlet_uris_skips_non_emitting_and_missing_profile():
     from cosmos.dataset import compute_node_outlet_uris
 

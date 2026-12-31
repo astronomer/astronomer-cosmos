@@ -1143,6 +1143,24 @@ def test_k8s_operator_emits_datasets_from_manifest_fallback(mock_register, mock_
     assert [o.uri for o in outlets] == [expected_uri]
 
 
+@patch("cosmos.operators._k8s_common.KubernetesPodOperator.execute", return_value=None)
+@patch("cosmos.dataset.register_dataset_on_task")
+def test_k8s_operator_without_manifest_warns_and_succeeds(mock_register, mock_pod_execute, tmp_path, caplog):
+    op = DbtRunKubernetesOperator(
+        task_id="customers_run",
+        project_dir="my/dir",
+        image="my-image",
+        profile_config=_make_postgres_profile_config(tmp_path),
+        extra_context={"dbt_node_config": {"unique_id": "model.jaffle_shop.customers", "resource_type": "model"}},
+    )
+    with caplog.at_level("WARNING"):
+        op.execute(context={"ti": MagicMock()})
+
+    mock_pod_execute.assert_called_once()
+    mock_register.assert_not_called()
+    assert "dbt node 'model.jaffle_shop.customers': a dbt manifest is required" in caplog.text
+
+
 @pytest.mark.parametrize("emit_value", [False, "false", "0"])
 @patch("cosmos.operators._k8s_common.KubernetesPodOperator.execute", return_value=None)
 @patch("cosmos.dataset.register_dataset_on_task")

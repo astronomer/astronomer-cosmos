@@ -852,3 +852,37 @@ def test_deferrable_producer_republishes_cmd_flags_into_backup(variable_store):
     ti = _run_deferrable_trigger_reentry([_DBT_FAILED_MODEL_LINE], prime_context_holder=False)
 
     assert _PRODUCER_CMD_FLAGS_XCOM_KEY in ti._cosmos_xcom_backup_buffer
+
+
+@patch("cosmos.operators._k8s_common.KubernetesPodOperator.execute", return_value=None)
+@patch("cosmos.dataset.register_dataset_on_task")
+def test_retry_after_producer_ended_emits_asset_from_node_relation(mock_register, mock_pod_execute, tmp_path):
+    """The retry builds the node in its own pod, without the producer's asset URIs, and still emits the asset."""
+    from cosmos.dataset import construct_dataset_uri
+
+    profiles_yml = tmp_path / "profiles.yml"
+    profiles_yml.write_text(
+        "jaffle_shop:\n  outputs:\n    dev:\n      type: postgres\n      host: db.local\n      port: 5432\n"
+    )
+    sensor = DbtConsumerWatcherKubernetesSensor(
+        task_id="stg_orders_run",
+        project_dir="/tmp/project",
+        image="dbt-image:latest",
+        profile_config=ProfileConfig(profile_name="jaffle_shop", target_name="dev", profiles_yml_filepath=profiles_yml),
+        deferrable=False,
+        extra_context={
+            "dbt_node_config": {"unique_id": "model.jaffle_shop.stg_orders", "resource_type": "model"},
+            "dbt_node_relation": {"database": "postgres", "schema": "public", "alias": "stg_orders"},
+        },
+    )
+    sensor._get_producer_task_status = MagicMock(return_value="success")
+    ti = MagicMock(try_number=2)
+    ti.xcom_pull.return_value = None
+
+    assert sensor.poke({"ti": ti, "run_id": "test-run", "task_instance": MagicMock(map_index=0)}) is True
+
+    mock_pod_execute.assert_called_once()
+    mock_register.assert_called_once()
+    assert [outlet.uri for outlet in mock_register.call_args.args[2]] == [
+        construct_dataset_uri("postgres://db.local:5432", "postgres.public.stg_orders")
+    ]

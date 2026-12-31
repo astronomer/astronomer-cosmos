@@ -403,10 +403,14 @@ def compute_node_outlet_uris(
     if manifest_filepath and unique_id:
         return compute_model_outlet_uris(manifest_filepath, namespace).get(unique_id, [])
 
-    logger.debug(
-        "Skipping dataset emission for node '%s': relation metadata and manifest_filepath are unavailable.",
-        unique_id,
-    )
+    # Without a unique_id there is no dbt node to emit for (e.g. an operator used on its own, or the watcher producer).
+    if unique_id:
+        logger.warning(
+            "Skipping Airflow Asset/Dataset emission for dbt node '%s': a dbt manifest is required in this execution "
+            "mode and none was supplied. Set ProjectConfig.manifest_path to enable it, or emit_datasets=False to "
+            "silence this warning.",
+            unique_id,
+        )
     return []
 
 

@@ -1015,12 +1015,16 @@ class DbtGraph:
         compatible. We should review this for Cosmos 2.x.
         """
 
-        should_not_create_dbt_deps_symbolic_link = self.should_install_dbt_deps or self.project.copy_dbt_packages
+        # Without a dependencies file, `dbt deps` is not run, so the packages in the project folder have to be linked.
+        will_run_dbt_deps = self.should_install_dbt_deps and has_non_empty_dependencies_file(source_dir_path)
+        should_not_create_dbt_deps_symbolic_link = will_run_dbt_deps or self.project.copy_dbt_packages
 
         # The value of ignore_dbt_packages tells the function `create_symlinks` that we should not create a symbolic
         # link for the `dbt_packages` folder. This can be desired in one or more of the two circumstances:
-        # 1. If we want to freshly install dbt packages (install_dbt_deps = True)
+        # 1. If we want to freshly install dbt packages (install_dbt_deps = True and there is a dependencies file)
         # 2. If we want to copy the dbt_packages folder instead of creating a symbolic link (copy_dbt_packages = True)
+        #
+        # In this table, install_dbt_deps is False if the project does not have a dependencies file.
         #
         #  | Use case  | install_dbt_deps | copy_dbt_packages | create_symlinks.ignore_dbt_packages | what happens                 |
         #  | A         | False            | False             | False                               | should create symlink        |

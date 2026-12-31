@@ -1,16 +1,5 @@
-from airflow import __version__ as airflow_version
-from packaging import version
-
-from cosmos.constants import _AIRFLOW3_MAJOR_VERSION
-
-# TODO: Enable and make tests functional in the module for AF 3. Disabling to due to DB access code in this module.
-#  Issue: https://github.com/astronomer/astronomer-cosmos/issues/1711
-if version.parse(airflow_version).major >= _AIRFLOW3_MAJOR_VERSION:
-    import pytest
-
-    pytest.skip("Skipping Cache tests on Airflow 3.0+", allow_module_level=True)
-
 import errno
+import json
 import logging
 import shutil
 import tempfile
@@ -22,7 +11,7 @@ from unittest.mock import MagicMock, call, patch
 import pytest
 from airflow import DAG
 from airflow.models import DagRun, Variable
-from airflow.utils.db import create_session
+from airflow.utils.session import create_session
 from airflow.utils.task_group import TaskGroup
 
 from cosmos.cache import (
@@ -39,6 +28,7 @@ from cosmos.cache import (
     _update_partial_parse_cache,
     create_cache_profile,
     delete_unused_dbt_cache,
+    delete_unused_dbt_remote_cache_files,
     get_cache_seed_checksum,
     get_cached_profile,
     is_cache_package_lockfile_enabled,
@@ -47,6 +37,8 @@ from cosmos.cache import (
     were_yaml_selectors_modified,
 )
 from cosmos.constants import (
+    _AIRFLOW3_MAJOR_VERSION,
+    AIRFLOW_VERSION,
     DBT_MANIFEST_FILE_NAME,
     DBT_PARTIAL_PARSE_FILE_NAME,
     DBT_TARGET_DIR_NAME,
@@ -55,6 +47,11 @@ from cosmos.constants import (
 )
 from cosmos.dbt.project import get_partial_parse_path
 from cosmos.settings import dbt_profile_cache_dir_name
+
+_IS_AIRFLOW_3 = AIRFLOW_VERSION.major >= _AIRFLOW3_MAJOR_VERSION
+# On Airflow 3, set only ``run_after`` so that ``logical_date`` stays null, as it can be for real runs.
+DAG_RUN_DATE_FIELD = "run_after" if _IS_AIRFLOW_3 else "execution_date"
+OBJECT_STORAGE_PATH = "airflow.sdk.ObjectStoragePath" if _IS_AIRFLOW_3 else "airflow.io.path.ObjectStoragePath"
 
 START_DATE = datetime(2024, 4, 16)
 example_dag = DAG("dag", start_date=START_DATE)
@@ -294,21 +291,21 @@ def vars_session():
         dag_run_a = DagRun(
             dag_id="dag_a",
             run_id="dag_a_run_a_week_ago",
-            execution_date=datetime.now(timezone.utc) - timedelta(days=7),
+            **{DAG_RUN_DATE_FIELD: datetime.now(timezone.utc) - timedelta(days=7)},
             state="success",
             run_type="manual",
         )
         dag_run_b = DagRun(
             dag_id="dag_b",
             run_id="dag_b_run_yesterday",
-            execution_date=datetime.now(timezone.utc) - timedelta(days=1),
+            **{DAG_RUN_DATE_FIELD: datetime.now(timezone.utc) - timedelta(days=1)},
             state="failed",
             run_type="manual",
         )
         dag_run_c = DagRun(
             dag_id="dag_c",
             run_id="dag_c_run_on_hour_ago",
-            execution_date=datetime.now(timezone.utc) - timedelta(hours=1),
+            **{DAG_RUN_DATE_FIELD: datetime.now(timezone.utc) - timedelta(hours=1)},
             state="running",
             run_type="manual",
         )
@@ -542,7 +539,7 @@ def test_remote_cache_path_initialization_no_remote_cache_dir():
 
 
 @patch("cosmos.cache.settings_remote_cache_dir", new="s3://some-bucket/cache")
-@patch("airflow.io.path.ObjectStoragePath")
+@patch(OBJECT_STORAGE_PATH)
 def test_remote_cache_path_initialization_path_available_default_connection(mock_object_storage_path):
     mock_cache_dir_path = MagicMock()
     mock_cache_dir_path.exists.return_value = True
@@ -554,7 +551,7 @@ def test_remote_cache_path_initialization_path_available_default_connection(mock
 
 
 @patch("cosmos.cache.settings_remote_cache_dir", new="s3://some-bucket/cache")
-@patch("airflow.io.path.ObjectStoragePath")
+@patch(OBJECT_STORAGE_PATH)
 def test_remote_cache_dir_initialization_path_not_exist_creates_path(mock_object_storage_path):
     mock_cache_dir_path = MagicMock()
     mock_cache_dir_path.exists.return_value = False
@@ -566,7 +563,7 @@ def test_remote_cache_dir_initialization_path_not_exist_creates_path(mock_object
 
 @patch("cosmos.cache.settings_remote_cache_dir", new="s3://some-bucket/cache")
 @patch("cosmos.cache.remote_cache_dir_conn_id", new="my_conn_id")
-@patch("airflow.io.path.ObjectStoragePath")
+@patch(OBJECT_STORAGE_PATH)
 def test_remote_cache_path_initialization_with_conn_id(mock_object_storage_path):
     mock_cache_path = MagicMock()
     mock_cache_path.exists.return_value = True
@@ -656,3 +653,19 @@ def test_store_cache_seed_checksum_swallows_backend_errors(mock_variable, caplog
     caplog.set_level(logging.WARNING)
     store_cache_seed_checksum("my_dag", "seed.pkg.my_seed", "new-checksum")  # must not raise
     assert "Failed to persist seed checksum" in caplog.text
+
+
+@pytest.mark.integration
+@patch("cosmos.cache.remote_cache_dir_conn_id", new="unused_conn_id")
+def test_delete_unused_dbt_remote_cache_files_deletes_only_stale_files(vars_session, tmp_path):
+    cache_files = {}
+    for dag_id in ("dag_a", "dag_b"):
+        cache_files[dag_id] = tmp_path / f"cosmos_cache__{dag_id}" / "dbt_ls_cache.json"
+        cache_files[dag_id].parent.mkdir()
+        cache_files[dag_id].write_text(json.dumps({"dag_id": dag_id}))
+
+    with patch("cosmos.cache.settings_remote_cache_dir", new=tmp_path.as_uri()):
+        assert delete_unused_dbt_remote_cache_files(max_age_last_usage=timedelta(days=5), session=vars_session) == 1
+
+    assert not cache_files["dag_a"].exists()
+    assert cache_files["dag_b"].exists()

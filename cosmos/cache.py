@@ -38,6 +38,8 @@ if TYPE_CHECKING:
         from airflow.utils.task_group import TaskGroup
 
 from cosmos.constants import (
+    _AIRFLOW3_MAJOR_VERSION,
+    AIRFLOW_VERSION,
     DBT_MANIFEST_FILE_NAME,
     DBT_TARGET_DIR_NAME,
     DEFAULT_PROFILES_FILE_NAME,
@@ -58,6 +60,8 @@ from cosmos.settings import remote_cache_dir as settings_remote_cache_dir
 from cosmos.versioning import _create_folder_version_hash
 
 logger = get_logger(__name__)
+# Airflow 3 dropped ``execution_date``. Its replacement ``logical_date`` is nullable, while ``run_after`` never is.
+DAG_RUN_DATE_FIELD = "run_after" if AIRFLOW_VERSION.major >= _AIRFLOW3_MAJOR_VERSION else "execution_date"
 VAR_KEY_CACHE_PREFIX = "cosmos_cache__"
 # Seeds rendered with ``SeedRenderingBehavior.WHEN_SEED_CHANGES`` persist the last-run CSV checksum as an
 # Airflow Variable, scoped per ``DbtDag``/``DbtTaskGroup`` and seed, so the same seed rendered in different
@@ -496,10 +500,12 @@ def delete_unused_dbt_cache(
             .filter(
                 DagRun.dag_id == dag_id,
             )
-            .order_by(DagRun.execution_date.desc())
+            .order_by(getattr(DagRun, DAG_RUN_DATE_FIELD).desc())
             .first()
         )
-        if last_dag_run and last_dag_run.execution_date < (datetime.now(timezone.utc) - max_age_last_usage):
+        if last_dag_run and getattr(last_dag_run, DAG_RUN_DATE_FIELD) < (
+            datetime.now(timezone.utc) - max_age_last_usage
+        ):
             for var_key in vars_keys:
                 logger.info("Removing the %s cache %s", cache_type, var_key)
                 Variable.delete(var_key)
@@ -513,9 +519,8 @@ def delete_unused_dbt_cache(
     return deleted_cosmos_variables
 
 
-# TODO: Add integration tests once remote cache is supported in the CI pipeline
 @provide_session
-def delete_unused_dbt_remote_cache_files(  # pragma: no cover
+def delete_unused_dbt_remote_cache_files(
     max_age_last_usage: timedelta = timedelta(days=30), session: Session | None = None, cache_type: str = "cosmos"
 ) -> int:
     """
@@ -563,10 +568,12 @@ def delete_unused_dbt_remote_cache_files(  # pragma: no cover
             .filter(
                 DagRun.dag_id == dag_id,
             )
-            .order_by(DagRun.execution_date.desc())
+            .order_by(getattr(DagRun, DAG_RUN_DATE_FIELD).desc())
             .first()
         )
-        if last_dag_run and last_dag_run.execution_date < (datetime.now(timezone.utc) - max_age_last_usage):
+        if last_dag_run and getattr(last_dag_run, DAG_RUN_DATE_FIELD) < (
+            datetime.now(timezone.utc) - max_age_last_usage
+        ):
             for file in files:
                 logger.info("Removing the %s cache remote file %s", cache_type, file)
                 file.unlink()

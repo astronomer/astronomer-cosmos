@@ -6,6 +6,7 @@ import types
 import zlib
 from collections.abc import Sequence
 from functools import cached_property
+from io import StringIO
 from typing import Any
 from unittest.mock import MagicMock, Mock, PropertyMock, patch
 
@@ -64,6 +65,7 @@ except ImportError:
             statement_count: int = 0,
             bindings: dict[str, Any] | None = None,
             deferrable: bool = False,
+            hook_params: dict[str, Any] | None = None,
             **kwargs: Any,
         ) -> None:
             super().__init__(**kwargs)
@@ -79,6 +81,15 @@ except ImportError:
             self.statement_count = statement_count
             self.bindings = bindings
             self.deferrable = deferrable
+            # Like the provider: explicit hook_params win over the individual arguments.
+            self.hook_params = {
+                "warehouse": warehouse,
+                "database": database,
+                "role": role,
+                "schema": schema,
+                "session_parameters": session_parameters,
+                **(hook_params or {}),
+            }
             self.query_ids: list[str] = []
 
         def execute(self, context: Any) -> None:
@@ -144,14 +155,79 @@ def test_dbt_run_airflow_async_snowflake_operator_init(profile_config_mock):
     assert operator.project_dir == "/path/to/project"
     assert operator.profile_config == profile_config_mock
     assert operator.snowflake_conn_id == "snowflake_default"
+    assert operator.statement_count == 0  # multi-statement enabled by default
+    assert operator.full_refresh is False
+    assert operator.deferrable is True
+
+    operator._resolve_connection_params()
     assert operator.account == "xy12345.us-east-1"
     assert operator.database == "ANALYTICS"
     assert operator.schema == "COSMOS"
     assert operator.warehouse == "COMPUTE_WH"
     assert operator.role == "TRANSFORMER"
-    assert operator.statement_count == 0  # multi-statement enabled by default
-    assert operator.full_refresh is False
-    assert operator.deferrable is True
+    assert operator.hook_params["warehouse"] == "COMPUTE_WH"
+    assert operator.hook_params["role"] == "TRANSFORMER"
+
+
+def _templated_operator(profile_config, **kwargs):
+    return DbtRunAirflowAsyncSnowflakeOperator(
+        task_id="test_task",
+        project_dir="/path/to/project",
+        profile_config=profile_config,
+        dbt_kwargs={"task_id": "test_task"},
+        **kwargs,
+    )
+
+
+def test_init_does_not_read_the_profile(profile_config_mock):
+    """The profile needs the Airflow connection, which may be missing or templated at parse time."""
+    profile = PropertyMock(side_effect=RuntimeError("connection read at parse time"))
+    with patch.object(type(profile_config_mock.profile_mapping), "profile", profile, create=True):
+        del profile_config_mock.profile_mapping.__dict__["profile"]
+        _templated_operator(profile_config_mock)
+    profile.assert_not_called()
+
+
+def test_rendered_operator_args_reach_hook_params(profile_config_mock):
+    operator = _templated_operator(
+        profile_config_mock,
+        warehouse="{{ params.wh }}",
+        role="{{ params.role }}",
+        hook_params={"schema": "{{ params.schema }}"},
+    )
+    with patch(
+        "cosmos.operators._asynchronous.snowflake.render_templated_conn_id",
+        side_effect=lambda operator, profile_config, context: profile_config,
+    ):
+        operator.render_template_fields({"params": {"wh": "BIG_WH", "role": "LOADER", "schema": "RAW"}})
+    operator._resolve_connection_params()
+
+    assert operator.hook_params["warehouse"] == "BIG_WH"
+    assert operator.hook_params["role"] == "LOADER"
+    assert operator.hook_params["schema"] == "RAW"
+    # Not set in operator_args, so it comes from the profile.
+    assert operator.hook_params["database"] == "ANALYTICS"
+
+
+@pytest.mark.parametrize("method", ["execute", "execute_complete"])
+def test_connection_params_are_resolved_before_the_provider_runs(profile_config_mock, method):
+    operator = _templated_operator(profile_config_mock)
+    operator.emit_datasets = False
+    seen: dict[str, Any] = {}
+
+    def provider_method(*args, **kwargs):
+        seen.update(operator.hook_params)
+
+    with (
+        patch.object(SnowflakeSqlApiOperator, method, side_effect=provider_method),
+        patch.object(operator, "get_sql_from_xcom", return_value="select 1;"),
+        patch.object(operator, "get_remote_sql", return_value="select 1;"),
+        patch.object(operator, "_ensure_query_tag_on_hook"),
+        patch.object(operator, "_store_template_fields"),
+    ):
+        getattr(operator, method)(context={"run_id": "run_1"})
+
+    assert seen["warehouse"] == "COMPUTE_WH"
 
 
 def test_dbt_run_airflow_async_snowflake_operator_passes_profile_query_tag(profile_config_mock):
@@ -162,11 +238,8 @@ def test_dbt_run_airflow_async_snowflake_operator_passes_profile_query_tag(profi
         profile_config=profile_config_mock,
         dbt_kwargs={"task_id": "test_task"},
     )
-    # Real provider stores these on hook_params; the unit-test stub keeps session_parameters.
-    session_parameters = getattr(operator, "session_parameters", None) or (operator.hook_params or {}).get(
-        "session_parameters"
-    )
-    assert session_parameters == {"QUERY_TAG": "profile_tag"}
+    operator._resolve_connection_params()
+    assert operator.hook_params["session_parameters"] == {"QUERY_TAG": "profile_tag"}
     assert operator._effective_query_tag() == "profile_tag"
 
 
@@ -357,8 +430,6 @@ def test_store_compiled_sql(mock_override_rtif, mock_get_remote_sql, profile_con
     operator._store_template_fields(mock_context)
 
     assert operator.compiled_sql == "SELECT * FROM test_table;"
-    assert operator.database == "ANALYTICS"
-    assert operator.schema == "COSMOS"
     mock_override_rtif.assert_called()
 
 
@@ -730,6 +801,7 @@ WRITE_STATEMENTS = [
 
 @pytest.fixture(scope="module")
 def snowflake_setup_mock_ns():
+    pytest.importorskip("snowflake.connector")
     return _load_snowflake_setup_async_mock_namespace()
 
 
@@ -754,6 +826,11 @@ def test_setup_mock_classifies_writes_as_not_read_only(snowflake_setup_mock_ns, 
         "ALTER SESSION SET x=1; DROP TABLE t",
         "SELECT SYSTEM$WAIT(1)",
         "SELECT SYSTEM$CANCEL_ALL_QUERIES()",
+        r"select 'it\'s'; delete from audit",
+        "select $$it's$$; delete from audit",
+        "select 1 // it's\n; delete from audit",
+        "select '--', system$cancel_all_queries()",
+        "select '/*', system$cancel_all_queries(), '*/'",
     ],
 )
 def test_setup_mock_rejects_multi_statement_and_system_as_not_read_only(snowflake_setup_mock_ns, sql):
@@ -767,6 +844,10 @@ def test_setup_mock_rejects_multi_statement_and_system_as_not_read_only(snowflak
         ("USE WAREHOUSE wh; DELETE FROM t", ["USE WAREHOUSE wh;", "DELETE FROM t"]),
         ("alter session set query_tag = 'a;b'; select 1", ["alter session set query_tag = 'a;b';", "select 1"]),
         ("select 1", ["select 1"]),
+        (r"select 'it\'s'; delete from audit", [r"select 'it\'s';", "delete from audit"]),
+        ("select $$a;b$$; select 2", ["select $$a;b$$;", "select 2"]),
+        ("select 1; -- done", ["select 1; -- done"]),
+        ("-- only a comment", []),
     ],
 )
 def test_split_sql_statements_respects_strings_and_comments(snowflake_setup_mock_ns, sql, expected):
@@ -777,6 +858,9 @@ def test_split_sql_statements_respects_strings_and_comments(snowflake_setup_mock
     "sql, expected",
     [
         ("create schema if not exists ANALYTICS.COSMOS", True),
+        ("/* dbt */ create schema if not exists ANALYTICS.COSMOS;", True),
+        ("create schema if not exists x; insert into x.log values (1)", False),
+        ("create schema x", False),
         ("CREATE DATABASE FOO", False),
         ("create database if not exists FOO", False),
         ("create table x as select 1", False),
@@ -785,6 +869,23 @@ def test_split_sql_statements_respects_strings_and_comments(snowflake_setup_mock
 )
 def test_setup_mock_detects_schema_ddl(snowflake_setup_mock_ns, sql, expected):
     assert snowflake_setup_mock_ns["is_schema_ddl"](sql) is expected
+
+
+@pytest.mark.parametrize(
+    "sql, expected",
+    [
+        ("delete from t", "delete from t;"),
+        ("delete from t;", "delete from t;"),
+        ("delete from t where d < current_date -- cleanup", "delete from t where d < current_date -- cleanup\n;"),
+        ("delete from t -- cleanup;", "delete from t -- cleanup;\n;"),
+        ("delete from t; -- cleanup", "delete from t;"),
+        ("delete from t // cleanup", "delete from t // cleanup\n;"),
+        ("select '-- not a comment'", "select '-- not a comment';"),
+        ("-- only a comment", ""),
+    ],
+)
+def test_ensure_semicolon_ignores_trailing_comments(snowflake_setup_mock_ns, sql, expected):
+    assert snowflake_setup_mock_ns["_ensure_semicolon"](sql) == expected
 
 
 def test_reject_persist_docs_columns(snowflake_setup_mock_ns):
@@ -1279,3 +1380,126 @@ def test_setup_mock_does_not_execute_multi_statement_hook_writes():
     response, table = result_holder["result"]
     assert response._message == "mock_snowflake_adapter_response" or "mock" in str(response)
     assert len(table) == 0
+
+
+def _run_setup_mock(tmp_path, models, before_models=()):
+    """Run SQL through the installed setup mock.
+
+    ``models`` maps a model name to its ``(sql, fetch)`` calls. Returns the SQL that reached
+    Snowflake during setup and the flushed run SQL of each model.
+    """
+    pytest.importorskip("dbt.adapters.snowflake")
+    from dbt.adapters.snowflake.connections import SnowflakeConnectionManager
+    from dbt.contracts.graph.nodes import ParsedNode
+    from dbt.task.run import ModelRunner, RunTask
+
+    sent: list[str] = []
+
+    def fake_connection_execute(self, sql, auto_begin=False, fetch=None, limit=None):
+        sent.append(str(sql))
+        return ("real_response", "real_table")
+
+    def fake_model_runner_execute(self, model, adapter):
+        for sql, fetch in models[model.unique_id.split(".")[-1]]:
+            SnowflakeConnectionManager.execute(self, sql, fetch=fetch)
+
+    (tmp_path / "run").mkdir()
+    namespace = _load_snowflake_setup_async_mock_namespace()
+    with (
+        patch.object(SnowflakeConnectionManager, "execute", fake_connection_execute),
+        patch.object(ModelRunner, "execute", fake_model_runner_execute),
+        patch.object(ParsedNode, "write_node", lambda *args, **kwargs: None),
+        patch.object(RunTask, "run", RunTask.run),
+        patch("atexit.register"),
+    ):
+        namespace["install"]()
+        for sql in before_models:
+            SnowflakeConnectionManager.execute(object(), sql)
+        for name in models:
+            model = _model(f"model.proj.{name}", "table")
+            ModelRunner.execute(MagicMock(), model, MagicMock())
+            ParsedNode.write_node(model, str(tmp_path), f"run/{name}.sql", "unused")
+        namespace["_flush_run_sql"]()
+    return sent, {name: (tmp_path / "run" / f"{name}.sql").read_text(encoding="utf-8") for name in models}
+
+
+def test_setup_mock_records_hook_selects_and_runs_dbt_introspection(tmp_path):
+    """dbt fetches its own introspection queries; hooks are not fetched and must run with the model."""
+    sent, run_sql = _run_setup_mock(
+        tmp_path,
+        {
+            "events": [
+                ("show objects in schema x", True),
+                ("create table events as select 1 as id", False),
+                ("select my_fn_with_side_effects()", False),
+            ]
+        },
+    )
+    assert sent == ["show objects in schema x"]
+    assert run_sql["events"].index("create table events") < run_sql["events"].index("my_fn_with_side_effects")
+
+
+def test_setup_mock_does_not_run_write_after_backslash_escape(tmp_path):
+    hook = r"select 'it\'s'; delete from audit"
+    sent, run_sql = _run_setup_mock(tmp_path, {"events": [(hook, True)]})
+    assert sent == []
+    assert hook in run_sql["events"]
+
+
+def test_setup_mock_keeps_statement_after_trailing_comment(tmp_path):
+    split_statements = pytest.importorskip("snowflake.connector.util_text").split_statements
+
+    _, run_sql = _run_setup_mock(
+        tmp_path,
+        {"events": [("delete from t where d < current_date -- cleanup", False), ("insert into t select 1", False)]},
+    )
+    assert len(list(split_statements(StringIO(run_sql["events"])))) == 2
+
+
+def test_setup_mock_keeps_hook_schema_ddl_with_its_model(tmp_path):
+    hook = "create schema if not exists x; insert into x.log values (1)"
+    _, run_sql = _run_setup_mock(
+        tmp_path,
+        {
+            "first": [(hook, False), ("create table first as select 1 as id", False)],
+            "second": [("create table second as select 1 as id", False)],
+        },
+        before_models=["create schema if not exists ANALYTICS.COSMOS"],
+    )
+    assert hook in run_sql["first"]
+    assert "x.log" not in run_sql["second"]
+    assert all("ANALYTICS.COSMOS" in sql for sql in run_sql.values())
+
+
+def test_setup_mock_rejects_project_hook_that_creates_schema_and_writes(tmp_path):
+    with pytest.raises(RuntimeError, match="cannot attribute mocked SQL"):
+        _run_setup_mock(tmp_path, {}, before_models=["create schema if not exists x; insert into x.log values (1)"])
+
+
+def test_setup_mock_does_not_widen_columns():
+    """Setup does not create the temporary relation, so dbt sees no columns to widen the target to.
+
+    Documented as a limitation: ExecutionMode.LOCAL alters the target column before the MERGE.
+    """
+    pytest.importorskip("dbt.adapters.snowflake")
+    from dbt.adapters.snowflake import SnowflakeAdapter
+    from dbt.adapters.snowflake.column import SnowflakeColumn
+
+    target = [SnowflakeColumn("NAME", "VARCHAR", 10)]
+    wider = [SnowflakeColumn("NAME", "VARCHAR", 50)]
+
+    def widen(temporary_relation_columns):
+        adapter = MagicMock()
+        adapter.Column = SnowflakeColumn
+        columns = {"tmp": temporary_relation_columns, "target": target}
+        adapter.get_columns_in_relation.side_effect = lambda relation: columns[relation]
+        with (
+            patch("dbt.adapters.snowflake.impl.fire_event"),
+            patch("dbt.adapters.snowflake.impl.ColTypeChange"),
+            patch("dbt.adapters.snowflake.impl._make_ref_key_dict"),
+        ):
+            SnowflakeAdapter.expand_column_types(adapter, "tmp", "target")
+        return adapter.alter_column_type.called
+
+    assert widen(wider) is True  # ExecutionMode.LOCAL
+    assert widen([]) is False  # setup async: DESCRIBE finds no temporary relation

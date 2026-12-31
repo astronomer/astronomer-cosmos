@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib
 import inspect
+import shutil
 import textwrap
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -60,12 +61,14 @@ class SetupAsyncOperator(DbtRunVirtualenvOperator):
             mock_module_name = f"_cosmos_{profile_type}_setup_async_mock"
             (dbt_bin_dir / f"{mock_module_name}.py").write_text(mock_script, encoding="utf-8")
             inject_line = f"import {mock_module_name} as _cosmos_setup_async_mock; _cosmos_setup_async_mock.install()\n"
-            # Reusing virtualenv_dir must not stack duplicate install() lines on the dbt entrypoint.
-            if inject_line not in dbt_entrypoint_script:
-                if dbt_entrypoint_script and dbt_entrypoint_script[0].startswith("#!"):
-                    dbt_entrypoint_script.insert(1, inject_line)
-                else:
-                    dbt_entrypoint_script.insert(0, inject_line)
+            has_shebang = bool(dbt_entrypoint_script) and dbt_entrypoint_script[0].startswith("#!")
+            dbt_entrypoint_script.insert(1 if has_shebang else 0, inject_line)
+            # Patch a copy: a persistent virtualenv_dir can be shared, and running its own ``dbt``
+            # with model writes mocked would report success without building anything.
+            self._dbt_executable_name = f"dbt_cosmos_{profile_type}_setup_async"
+            original_executable_path = dbt_executable_path
+            dbt_executable_path = str(dbt_bin_dir / self._dbt_executable_name)
+            shutil.copy(original_executable_path, dbt_executable_path)
         else:
             mock_function_name = f"_mock_{profile_type}_adapter"
             mock_function = load_method_from_module(asynchronous_operator_module, mock_function_name)

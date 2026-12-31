@@ -93,112 +93,38 @@ _WRITE_KEYWORDS = re.compile(
 _installed = False
 
 
+# String literals, quoted identifiers and comments, so comment markers inside strings are
+# not mistaken for comments.
+_LITERAL_OR_COMMENT = re.compile(
+    r"(?P<literal>'(?:[^'\\]|\\.|'')*'|\"(?:[^\"]|\"\")*\"|\$\$.*?\$\$)"
+    r"|(?P<comment>/\*.*?\*/|--[^\n]*|(?<!:)//[^\n]*)",
+    re.DOTALL,
+)
+
+
+def _blank_comments(sql: str) -> str:
+    """Replace comments with spaces, keeping every other character at its position."""
+    return _LITERAL_OR_COMMENT.sub(
+        lambda match: match.group() if match.lastgroup == "literal" else " " * len(match.group()), sql
+    )
+
+
 def split_sql_statements(sql: str) -> list[str]:
-    """Split SQL on top-level semicolons, respecting quotes and comments.
+    """Split SQL with the connector's ``split_statements``, dropping comment-only parts.
 
-    Matches the practical behaviour of snowflake-connector ``split_statements`` for
-    hooks that mix session/metadata statements with writes.
+    dbt-snowflake splits with the same function before running a batch, so each statement
+    classified here is exactly one statement sent to Snowflake.
     """
-    statements: list[str] = []
-    buf: list[str] = []
-    i = 0
-    n = len(sql)
-    in_single = False
-    in_double = False
-    in_line_comment = False
-    in_block_comment = False
+    from io import StringIO
 
-    while i < n:
-        ch = sql[i]
-        nxt = sql[i + 1] if i + 1 < n else ""
+    from snowflake.connector.util_text import split_statements
 
-        if in_line_comment:
-            buf.append(ch)
-            if ch == "\n":
-                in_line_comment = False
-            i += 1
-            continue
-
-        if in_block_comment:
-            buf.append(ch)
-            if ch == "*" and nxt == "/":
-                buf.append(nxt)
-                i += 2
-                in_block_comment = False
-                continue
-            i += 1
-            continue
-
-        if in_single:
-            buf.append(ch)
-            if ch == "'" and nxt == "'":
-                buf.append(nxt)
-                i += 2
-                continue
-            if ch == "'":
-                in_single = False
-            i += 1
-            continue
-
-        if in_double:
-            buf.append(ch)
-            if ch == '"' and nxt == '"':
-                buf.append(nxt)
-                i += 2
-                continue
-            if ch == '"':
-                in_double = False
-            i += 1
-            continue
-
-        if ch == "-" and nxt == "-":
-            buf.append(ch)
-            buf.append(nxt)
-            i += 2
-            in_line_comment = True
-            continue
-
-        if ch == "/" and nxt == "*":
-            buf.append(ch)
-            buf.append(nxt)
-            i += 2
-            in_block_comment = True
-            continue
-
-        if ch == "'":
-            in_single = True
-            buf.append(ch)
-            i += 1
-            continue
-
-        if ch == '"':
-            in_double = True
-            buf.append(ch)
-            i += 1
-            continue
-
-        if ch == ";":
-            buf.append(ch)
-            statement = "".join(buf).strip()
-            if statement:
-                statements.append(statement)
-            buf = []
-            i += 1
-            continue
-
-        buf.append(ch)
-        i += 1
-
-    trailing = "".join(buf).strip()
-    if trailing:
-        statements.append(trailing)
-    return statements
+    parts = (part[0].strip() for part in split_statements(StringIO(sql)))
+    return [part for part in parts if _blank_comments(part).strip(" \t\r\n;")]
 
 
 def strip_comments(sql: str) -> str:
-    sql = re.sub(r"/\*.*?\*/", " ", sql, flags=re.DOTALL)
-    sql = re.sub(r"--[^\n]*", " ", sql)
-    return " ".join(sql.lower().split())
+    return " ".join(_blank_comments(sql).lower().split())
 
 
 def _normalized_statement(sql: str) -> str:
@@ -240,21 +166,30 @@ def is_read_only(sql: str) -> bool:
 
 
 def is_schema_ddl(sql: str) -> bool:
-    """Return True for CREATE SCHEMA statements mocked during setup.
+    """Return True for a single CREATE SCHEMA IF NOT EXISTS, which every model can replay.
+
+    A batch that contains anything else is not schema DDL: replaying it would repeat the
+    other statements in every model task.
 
     CREATE DATABASE is intentionally not captured: dbt-snowflake does not emit it,
     and replaying ``CREATE DATABASE IF NOT EXISTS`` fails for roles without that
     privilege even when the database already exists.
     """
-    statement = strip_comments(sql).lstrip("( ")
-    return statement.startswith("create schema")
+    statements = split_sql_statements(sql)
+    return len(statements) == 1 and strip_comments(statements[0]).startswith("create schema if not exists")
 
 
 def _ensure_semicolon(sql: str) -> str:
+    """Terminate ``sql`` outside any trailing comment; return "" when it has no code."""
     statement = sql.strip()
-    if statement and not statement.endswith(";"):
-        statement += ";"
-    return statement
+    code = _blank_comments(statement).rstrip()
+    if not code:
+        return ""
+    if code.endswith(";"):
+        # Drop a comment after the last semicolon: it would be sent as an empty statement.
+        return statement[: len(code)]
+    # A trailing ``--`` comment would swallow a semicolon on the same line.
+    return statement + (";" if len(code) == len(statement) else "\n;")
 
 
 def _config_value(config: object, key: str, default: object = None) -> object:
@@ -420,11 +355,13 @@ def install() -> None:
                 identity[field] = text
         return identity
 
-    def _should_send_to_snowflake(sql_text: str) -> bool:
+    def _should_send_to_snowflake(sql_text: str, fetch: object) -> bool:
         """Pass through only statements that must hit Snowflake during setup.
 
         Outside ModelRunner: metadata reads and session directives (connection setup).
-        Under ModelRunner: metadata reads only. Session directives such as
+        Under ModelRunner: metadata reads whose result dbt fetches. dbt fetches all its own
+        introspection queries and never fetches model hooks, so a hook such as
+        ``select my_function()`` is recorded and runs with the model. Session directives such as
         ``USE WAREHOUSE`` / ``ALTER SESSION SET query_tag`` are mocked and recorded
         so the SQL API session replays them with the model SQL.
         """
@@ -432,30 +369,29 @@ def install() -> None:
         if not statements:
             return False
         if _under_model():
-            return all(is_metadata_read(statement) for statement in statements)
+            return bool(fetch) and all(is_metadata_read(statement) for statement in statements)
         return all(
             is_metadata_read(statement) or is_session_statement(statement) for statement in statements
         )
 
     def execute(self, sql, auto_begin=False, fetch=None, limit=None):  # type: ignore[no-untyped-def]
         sql_text = str(sql)
-        if _should_send_to_snowflake(sql_text):
+        if _should_send_to_snowflake(sql_text, fetch):
             return original_execute(self, sql, auto_begin=auto_begin, fetch=fetch, limit=limit)
 
         result = (AdapterResponse("mock_snowflake_adapter_response"), empty_table())
-        unique_id = getattr(tls, "model_unique_id", None)
-        # CREATE SCHEMA often runs outside ModelRunner; capture it globally and
-        # prepend it to each model run file so the SQL API creates the schema
-        # without setup performing warehouse writes.
-        if is_schema_ddl(sql_text):
+        # dbt creates schemas outside ModelRunner; capture that globally and prepend it to
+        # each model run file so the SQL API creates the schema without setup performing
+        # warehouse writes. A CREATE SCHEMA in a model hook stays with its model.
+        if _under_model():
+            with lock:
+                writes_by_model.setdefault(tls.model_unique_id, []).append(sql_text)
+        elif is_schema_ddl(sql_text):
             key = strip_comments(sql_text)
             with lock:
                 if key not in schema_ddl_keys:
                     schema_ddl_keys.add(key)
                     schema_ddls.append(sql_text)
-        elif isinstance(unique_id, str) and unique_id.startswith("model."):
-            with lock:
-                writes_by_model.setdefault(unique_id, []).append(sql_text)
         else:
             raise RuntimeError(
                 "Cosmos ExecutionMode.AIRFLOW_ASYNC on Snowflake cannot attribute mocked SQL "
@@ -524,15 +460,15 @@ def install() -> None:
                 # Prefer captured statements (hooks, session directives, multi-statement
                 # materializations) over dbt's stored run SQL, including the single-
                 # statement case where the captured write differs from what dbt wrote.
-                parts = prefix + [_ensure_semicolon(statement) for statement in statements]
+                terminated = (_ensure_semicolon(statement) for statement in statements)
+                parts = prefix + [statement for statement in terminated if statement]
                 path_obj.write_text("\n\n".join(parts) + "\n", encoding="utf-8")
             elif prefix:
                 body = stored.strip()
-                if body and not body.endswith(";"):
-                    body += ";"
                 # Drop a prior relation marker from dbt's stored SQL if we rewrite.
                 if body.startswith(_COSMOS_ASYNC_RELATION_PREFIX):
                     body = "\n".join(body.splitlines()[1:]).lstrip()
+                body = _ensure_semicolon(body)
                 parts = prefix + ([body] if body else [])
                 if parts:
                     path_obj.write_text("\n\n".join(parts) + "\n", encoding="utf-8")
@@ -700,6 +636,7 @@ class DbtRunAirflowAsyncSnowflakeOperator(SnowflakeSqlApiOperator, AbstractDbtLo
         "schema",
         "warehouse",
         "role",
+        "hook_params",
     )
     template_fields_renderers = {
         "compiled_sql": "sql",
@@ -744,31 +681,18 @@ class DbtRunAirflowAsyncSnowflakeOperator(SnowflakeSqlApiOperator, AbstractDbtLo
             task_group_id = kwargs.get("task_group")
             kwargs["outlets"] = [DatasetAlias(name=get_dataset_alias_name(dag_id, task_group_id, self.task_id))]
 
-        profile = self.profile_config.profile_mapping.profile
-
-        # Prefer explicit operator_args, then profile fields from ProfileMapping.
-        database = kwargs.pop("database", None) or profile.get("database") or None
-        schema = kwargs.pop("schema", None) or profile.get("schema") or None
-        warehouse = kwargs.pop("warehouse", None) or profile.get("warehouse") or None
-        role = kwargs.pop("role", None) or profile.get("role") or None
-        self.account = str(kwargs.pop("account", None) or profile.get("account") or "")
+        # Only explicit operator_args are known here. The profile needs the Airflow connection,
+        # and ``conn_id`` can be a template, so ``_resolve_connection_params`` reads it at run time.
+        database = kwargs.pop("database", None)
+        schema = kwargs.pop("schema", None)
+        warehouse = kwargs.pop("warehouse", None)
+        role = kwargs.pop("role", None)
+        self.account = kwargs.pop("account", None) or ""
+        self._profile_query_tag = ""
 
         # Default statement_count=0 enables multi-statement requests (variable count).
         # Callers can pass an exact count via operator_args when they prefer.
         statement_count = kwargs.pop("statement_count", 0)
-
-        # Profile-level query_tag is kept on session_parameters for connection-level
-        # tooling, but the Snowflake SQL API hook always sends
-        # ``parameters.query_tag`` (default ``""``), which overrides session tags.
-        # ``execute`` / ``submit_job`` therefore pass the effective tag into
-        # ``execute_query``. Per-model tags come from captured ALTER SESSION SQL.
-        session_parameters = kwargs.pop("session_parameters", None)
-        profile_query_tag = profile.get("query_tag")
-        if session_parameters is None and profile_query_tag is not None and str(profile_query_tag) != "":
-            session_parameters = {"QUERY_TAG": str(profile_query_tag)}
-        self._profile_query_tag = (
-            str(profile_query_tag) if profile_query_tag is not None and str(profile_query_tag) != "" else ""
-        )
 
         if kwargs.pop("deferrable", True) is False:
             self.log.warning(
@@ -787,7 +711,6 @@ class DbtRunAirflowAsyncSnowflakeOperator(SnowflakeSqlApiOperator, AbstractDbtLo
             warehouse=warehouse,
             role=role,
             statement_count=statement_count,
-            session_parameters=session_parameters,
             deferrable=True,
             **kwargs,
         )
@@ -795,7 +718,8 @@ class DbtRunAirflowAsyncSnowflakeOperator(SnowflakeSqlApiOperator, AbstractDbtLo
         self.async_context["profile_type"] = self.profile_config.get_profile_type()
         self.async_context["async_operator"] = SnowflakeSqlApiOperator
         self.compiled_sql = ""
-        # Keep copies for Asset URI emission / RTIF (profile may also live on hook_params).
+        self.hook_params = getattr(self, "hook_params", None) or {}
+        # Keep copies for Asset URI emission / RTIF (also on hook_params).
         self.database = database or ""
         self.schema = schema or ""
         self.warehouse = warehouse or ""
@@ -960,6 +884,7 @@ class DbtRunAirflowAsyncSnowflakeOperator(SnowflakeSqlApiOperator, AbstractDbtLo
             )
         if self.async_context.get("run_id") is None:
             self.async_context["run_id"] = context["run_id"]
+        self._resolve_connection_params()
 
         if settings.upload_sql_to_xcom:
             sql_query = self.get_sql_from_xcom(context)
@@ -978,7 +903,6 @@ class DbtRunAirflowAsyncSnowflakeOperator(SnowflakeSqlApiOperator, AbstractDbtLo
     def _store_template_fields(self, context: Context) -> None:
         if not settings.enable_setup_async_task:
             self.log.info("SQL cannot be made available, skipping registration of compiled_sql template field")
-            self._hydrate_from_profile()
             return
         if settings.upload_sql_to_xcom:
             sql = self.get_sql_from_xcom(context)
@@ -986,26 +910,32 @@ class DbtRunAirflowAsyncSnowflakeOperator(SnowflakeSqlApiOperator, AbstractDbtLo
             sql = self.get_remote_sql().strip()
         self.log.debug("Executed SQL is: %s", sql)
         self.compiled_sql = sql
-        self._hydrate_from_profile()
         self._override_rtif(context=context)
 
-    def _hydrate_from_profile(self) -> None:
-        if self.profile_config.profile_mapping is not None:
-            profile = self.profile_config.profile_mapping.profile
-        else:
+    def _resolve_connection_params(self) -> None:
+        """Fill the parameters not set in ``operator_args`` from the profile, and build ``hook_params``.
+
+        Runs in the task, after rendering: reading the profile needs the Airflow connection.
+        """
+        if self.profile_config.profile_mapping is None:
             raise CosmosValueError(
                 "The `profile_config.profile_mapping` attribute must be defined to use `ExecutionMode.AIRFLOW_ASYNC`"
             )
-        if not self.account:
-            self.account = str(profile.get("account") or "")
-        if not self.database:
-            self.database = str(profile.get("database") or "")
-        if not self.schema:
-            self.schema = str(profile.get("schema") or "")
-        if not self.warehouse:
-            self.warehouse = str(profile.get("warehouse") or "")
-        if not self.role:
-            self.role = str(profile.get("role") or "")
+        profile = self.profile_config.profile_mapping.profile
+        for field in ("account", "database", "schema", "warehouse", "role"):
+            if not getattr(self, field):
+                setattr(self, field, str(profile.get(field) or ""))
+
+        hook_params = dict(self.hook_params or {})
+        for field in ("database", "schema", "warehouse", "role"):
+            hook_params[field] = hook_params.get(field) or getattr(self, field) or None
+
+        # The SQL API hook always sends ``parameters.query_tag`` (default ``""``), which overrides
+        # session tags, so ``_effective_query_tag`` also passes the profile tag to ``execute_query``.
+        self._profile_query_tag = str(profile.get("query_tag") or "")
+        if hook_params.get("session_parameters") is None and self._profile_query_tag:
+            hook_params["session_parameters"] = {"QUERY_TAG": self._profile_query_tag}
+        self.hook_params = hook_params
 
     def execute_complete(self, context: Context, event: dict[str, Any] | None = None) -> Any:
         """
@@ -1016,6 +946,7 @@ class DbtRunAirflowAsyncSnowflakeOperator(SnowflakeSqlApiOperator, AbstractDbtLo
         """
         if self.async_context.get("run_id") is None:
             self.async_context["run_id"] = context["run_id"]
+        self._resolve_connection_params()
 
         result = super().execute_complete(context=context, event=event)
         self.log.info("SQL executed: %s", str(self.sql))

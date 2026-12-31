@@ -76,6 +76,21 @@ sessions. Ephemeral models are rendered as ``EmptyOperator`` no-ops by default
 (same as other execution modes) and are not sent through the SQL API; downstream
 models that inline them still work.
 
+**Differences from** ``ExecutionMode.LOCAL``
+
+- String columns are not widened. Before an incremental ``MERGE`` or ``INSERT``,
+  dbt normally alters a target ``VARCHAR(n)`` column when the new data has a
+  larger size. Setup does not create the temporary relation dbt compares against,
+  so no ``ALTER`` is recorded, and the model task fails if a value is longer than
+  the target column. Widen the column in Snowflake or run the model once with
+  ``ExecutionMode.LOCAL``. This also applies to columns built from string literals,
+  because Snowflake gives them the length of the literal.
+- ``SELECT`` statements in model hooks run with the model, not during setup.
+  Queries whose result dbt needs to compile the model, such as ``run_query`` in a
+  macro, still run during setup, so they must not have side effects.
+- ``SELECT`` statements in project ``on-run-start`` / ``on-run-end`` hooks run
+  once during setup, before any model is built.
+
 **Tested versions (live smoke)**
 
 - Smoke project on dbt-snowflake 1.8 through 1.12 on Airflow 3.4, and separately
@@ -388,7 +403,7 @@ Limitations
 
 9. **Incremental models (BigQuery)**: Incremental models using the ``merge`` or ``insert_overwrite`` strategy are not supported on BigQuery. Use ``ExecutionMode.LOCAL`` for those models.
 
-10. **Snowflake setup async**: Setup mocks warehouse writes and records multi-statement run SQL (temporary relation, transaction, merge or equivalent, cleanup, model hooks, and per-model ``USE WAREHOUSE`` / ``query_tag`` session directives) for the SQL API. It also records each model's resolved database, schema, and alias (from the real profile used at setup) into the flushed run SQL so Asset URIs stay correct under mock-profile ``dbt ls``. It sends read-only metadata statements so incremental reruns compile as incremental. Multi-statement strings are classified per statement, so a hook that starts with ``USE`` or ``SELECT`` and then writes is mocked rather than sent to Snowflake during setup. ``CREATE SCHEMA`` statements are captured and prepended to each model's SQL; prefer seeds or another local task that creates the schema when that fits your project. Unsupported configs listed under "Snowflake support at a glance" fail clearly during setup or execute.
+10. **Snowflake setup async**: Setup mocks warehouse writes and records multi-statement run SQL (temporary relation, transaction, merge or equivalent, cleanup, model hooks, and per-model ``USE WAREHOUSE`` / ``query_tag`` session directives) for the SQL API. It also records each model's resolved database, schema, and alias (from the real profile used at setup) into the flushed run SQL so Asset URIs stay correct under mock-profile ``dbt ls``. It sends read-only metadata statements so incremental reruns compile as incremental. Multi-statement strings are classified per statement, so a hook that starts with ``USE`` or ``SELECT`` and then writes is mocked rather than sent to Snowflake during setup. The ``CREATE SCHEMA IF NOT EXISTS`` statements that dbt issues before running models are captured and prepended to each model's SQL; prefer seeds or another local task that creates the schema when that fits your project. Unsupported configs listed under "Snowflake support at a glance" fail clearly during setup or execute.
 
 11. **Multi-statement SQL (Snowflake)**: Cosmos defaults ``statement_count=0`` (variable ``MULTI_STATEMENT_COUNT``) so multi-statement compiled SQL can run in one deferrable task. You can pass an exact ``statement_count`` via ``operator_args``. Some SQL API commands remain unsupported (for example ``PUT`` / ``GET`` / certain ``CALL`` forms); see the Snowflake SQL API docs.
 

@@ -71,6 +71,9 @@ class DbtVirtualenvBaseOperator(DbtLocalBaseOperator):
 
     template_fields = DbtLocalBaseOperator.template_fields + ("virtualenv_dir", "is_virtualenv_dir_temporary")  # type: ignore[operator]
 
+    # Entrypoint to run from the virtualenv's bin directory.
+    _dbt_executable_name = "dbt"
+
     def __init__(
         self,
         py_requirements: list[str] | None = None,
@@ -99,7 +102,7 @@ class DbtVirtualenvBaseOperator(DbtLocalBaseOperator):
     ) -> FullOutputSubprocessResult:
         if self._py_bin is not None:
             self.log.info("Using Python binary from virtualenv: %s", self._py_bin)
-            command[0] = str(Path(self._py_bin).parent / "dbt")
+            command[0] = str(Path(self._py_bin).parent / self._dbt_executable_name)
         return super().run_subprocess(command, env, cwd, **kwargs)
 
     def run_command(

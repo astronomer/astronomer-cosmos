@@ -48,11 +48,12 @@ See :ref:`watcher-execution-mode` for setup instructions and detailed benchmarks
    the CPU capacity of your workers, then increase gradually. See
    :ref:`watcher-execution-mode` for how to configure threads.
 
-**Alternative for BigQuery: use** ``ExecutionMode.AIRFLOW_ASYNC``
+**Alternative for BigQuery / Snowflake: use** ``ExecutionMode.AIRFLOW_ASYNC``
 
-If you use BigQuery, ``ExecutionMode.AIRFLOW_ASYNC`` pre-compiles SQL transformations and executes them using
-Airflow's deferrable ``BigQueryInsertJobOperator``. This frees worker slots while queries execute in BigQuery,
-achieving roughly **35% faster execution** compared to ``ExecutionMode.LOCAL``. See :ref:`async-execution-mode`.
+If you use BigQuery or Snowflake, ``ExecutionMode.AIRFLOW_ASYNC`` pre-compiles SQL transformations and executes them using
+Airflow's deferrable operators (``BigQueryInsertJobOperator`` for BigQuery; ``SnowflakeSqlApiOperator`` for Snowflake).
+This frees worker slots while queries execute in the warehouse. On BigQuery this has been measured at roughly
+**35% faster execution** compared to ``ExecutionMode.LOCAL``. See :ref:`async-execution-mode`.
 
 **Baseline: use** ``ExecutionMode.LOCAL`` **with** ``InvocationMode.DBT_RUNNER``
 

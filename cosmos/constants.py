@@ -16,6 +16,7 @@ DBT_EPHEMERAL_MATERIALIZATION = "ephemeral"
 DBT_SEMANTIC_METRIC_VIEW_MATERIALIZATIONS = {"metric_view", "semantic_view"}
 
 BIGQUERY_PROFILE_TYPE = "bigquery"
+SNOWFLAKE_PROFILE_TYPE = "snowflake"
 DBT_PROFILE_PATH = Path(os.path.expanduser("~")).joinpath(".dbt/profiles.yml")
 DBT_PROJECT_FILENAME = "dbt_project.yml"
 DEFAULT_DBT_PROFILE_NAME = "cosmos_profile"

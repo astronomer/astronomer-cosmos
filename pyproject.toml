@@ -74,6 +74,10 @@ dbt-oracle = ["dbt-oracle"]
 dbt-postgres = ["dbt-postgres"]
 dbt-redshift = ["dbt-redshift"]
 dbt-snowflake = ["dbt-snowflake"]
+# Snowflake SQL API / deferrable async execution (AIRFLOW_ASYNC).
+# aiohttp is required by SnowflakeSqlApiOperator but is not declared by every
+# apache-airflow-providers-snowflake release, so pin it on the extra.
+snowflake = ["apache-airflow-providers-snowflake>=5.3.0", "aiohttp"]
 dbt-starrocks = ["dbt-starrocks"]
 dbt-spark = ["dbt-spark"]
 dbt-sqlserver = ["dbt-sqlserver"]

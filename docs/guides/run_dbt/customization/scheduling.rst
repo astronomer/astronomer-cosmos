@@ -232,9 +232,9 @@ How Dataset Emission Differs by Execution Mode
 +-------------------------------+--------------------------------------------+
 | ``AIRFLOW_ASYNC``             | Each task emits its own datasets after     |
 |                               | the async SQL execution completes.         |
-|                               | URIs are constructed directly from the     |
-|                               | task's BigQuery project, dataset, and      |
-|                               | table name (BigQuery only).                |
+|                               | URIs are constructed from the profile      |
+|                               | (BigQuery: project/dataset/table;          |
+|                               | Snowflake: account/database/schema/table). |
 +-------------------------------+--------------------------------------------+
 
 .. important::

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+import subprocess
 from abc import ABC
 from pathlib import Path
 from unittest.mock import MagicMock, Mock, mock_open, patch
@@ -150,6 +152,93 @@ def test_setup_run_subprocess(mock_operator_params, mock_load_method, mock_file_
 
     mock_file_operations.assert_called_with("/fake/venv/bin/dbt", "w")
     mock_super_run_subprocess.assert_called_once_with(command, env, cwd)
+
+
+def test_setup_run_subprocess_writes_mock_script_module(tmp_path, mock_super_run_subprocess):
+    """When the profile module exposes a setup-async mock script, write it next to dbt and import it."""
+    dbt_bin = tmp_path / "dbt"
+    dbt_bin.write_text("#!/usr/bin/env python\nprint('dbt')\n", encoding="utf-8")
+    py_bin = tmp_path / "python"
+    py_bin.write_text("", encoding="utf-8")
+
+    mock_module = MagicMock()
+    mock_module._SNOWFLAKE_SETUP_ASYNC_MOCK_SCRIPT = "def install():\n    pass\n"
+
+    profile_config = MagicMock(spec=ProfileConfig)
+    profile_config.get_profile_type.return_value = "snowflake"
+    op = SetupAsyncOperator(
+        task_id="test_task",
+        project_dir="/tmp",
+        profile_config=profile_config,
+    )
+    op._py_bin = str(py_bin)
+
+    with patch("cosmos.operators._asynchronous.importlib.import_module", return_value=mock_module):
+        op.run_subprocess(["dbt", "run"], {}, "/tmp")
+
+    mock_path = tmp_path / "_cosmos_snowflake_setup_async_mock.py"
+    assert mock_path.is_file()
+    assert "def install():" in mock_path.read_text(encoding="utf-8")
+    setup_bin = tmp_path / "dbt_cosmos_snowflake_setup_async"
+    setup_contents = setup_bin.read_text(encoding="utf-8")
+    assert "import _cosmos_snowflake_setup_async_mock" in setup_contents
+    assert "_cosmos_setup_async_mock.install()" in setup_contents
+    mock_super_run_subprocess.assert_called_once()
+
+
+def test_setup_run_subprocess_mock_script_injection_is_idempotent(tmp_path, mock_super_run_subprocess):
+    """Reusing virtualenv_dir must neither stack install() lines nor patch the shared dbt entrypoint."""
+    dbt_bin = tmp_path / "dbt"
+    original_contents = "#!/usr/bin/env python\nprint('dbt')\n"
+    dbt_bin.write_text(original_contents, encoding="utf-8")
+    dbt_bin.chmod(0o755)
+    py_bin = tmp_path / "python"
+    py_bin.write_text("", encoding="utf-8")
+
+    mock_module = MagicMock()
+    mock_module._SNOWFLAKE_SETUP_ASYNC_MOCK_SCRIPT = "def install():\n    pass\n"
+
+    profile_config = MagicMock(spec=ProfileConfig)
+    profile_config.get_profile_type.return_value = "snowflake"
+    op = SetupAsyncOperator(
+        task_id="test_task",
+        project_dir="/tmp",
+        profile_config=profile_config,
+    )
+    op._py_bin = str(py_bin)
+
+    inject_line = (
+        "import _cosmos_snowflake_setup_async_mock as _cosmos_setup_async_mock; _cosmos_setup_async_mock.install()\n"
+    )
+    with patch("cosmos.operators._asynchronous.importlib.import_module", return_value=mock_module):
+        op.run_subprocess(["dbt", "run"], {}, "/tmp")
+        op.run_subprocess(["dbt", "run"], {}, "/tmp")
+
+    setup_bin = tmp_path / "dbt_cosmos_snowflake_setup_async"
+    assert setup_bin.read_text(encoding="utf-8").count(inject_line) == 1
+    assert os.access(setup_bin, os.X_OK)
+    assert dbt_bin.read_text(encoding="utf-8") == original_contents
+    assert mock_super_run_subprocess.call_count == 2
+
+
+def test_setup_run_subprocess_runs_the_patched_copy(tmp_path):
+    """End to end: the setup command runs mocked, while the virtualenv's own dbt does not."""
+    dbt_bin = tmp_path / "dbt"
+    dbt_bin.write_text("#!/usr/bin/env python3\nprint('dbt ran')\n", encoding="utf-8")
+    dbt_bin.chmod(0o755)
+    mock_module = MagicMock()
+    mock_module._SNOWFLAKE_SETUP_ASYNC_MOCK_SCRIPT = "def install():\n    print('mock installed')\n"
+    profile_config = MagicMock(spec=ProfileConfig)
+    profile_config.get_profile_type.return_value = "snowflake"
+    op = SetupAsyncOperator(task_id="test_task", project_dir="/tmp", profile_config=profile_config)
+    op._py_bin = str(tmp_path / "python")
+
+    with patch("cosmos.operators._asynchronous.importlib.import_module", return_value=mock_module):
+        result = op.run_subprocess(["dbt", "run"], dict(os.environ), str(tmp_path))
+
+    assert result.exit_code == 0
+    assert result.full_output == ["mock installed", "dbt ran"]
+    assert subprocess.run([str(dbt_bin)], capture_output=True, text=True).stdout == "dbt ran\n"
 
 
 def test_setup_execute(mock_operator_params):

@@ -103,6 +103,9 @@ As an example, the following clean-up DAG will delete any cache associated with 
     :start-after: [START cache_example]
     :end-before: [END cache_example]
 
+.. note::
+    This clean-up DAG does not work on Airflow 3, which does not allow tasks to access the metadata database directly. On Airflow 3, call these methods from outside a task, in an environment configured with the metadata database connection, such as the scheduler container. If you do not have that access, delete the unused Airflow Variables prefixed by ``cosmos_cache__`` from the Airflow UI or REST API.
+
 **Cache key**
 
 The Airflow variables that represent the dbt ls cache are prefixed by ``cosmos_cache``.
@@ -191,6 +194,9 @@ As an example, the following clean-up DAG will delete any cache associated with 
     :language: python
     :start-after: [START cache_example]
     :end-before: [END cache_example]
+
+.. note::
+    This clean-up DAG does not work on Airflow 3, which does not allow tasks to access the metadata database directly. On Airflow 3, call these methods from outside a task, in an environment configured with the metadata database connection, such as the scheduler container. If you do not have that access, delete the unused Airflow Variables prefixed by ``cosmos_cache__`` from the Airflow UI or REST API.
 
 .. warning::
     Because the backing Airflow Variable is shared between the dbt ls cache and the YAML selectors cache, delete methods for the non-remote cache delete the same Airflow Variable.

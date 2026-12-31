@@ -135,6 +135,24 @@ Task-level retry — consumer
        the consumer already runs on it), because the cluster policy moves only retries to that
        queue. Otherwise the consumer keeps the 1.15.0 behavior
        (`#3023 <https://github.com/astronomer/astronomer-cosmos/issues/3023>`_).
+   * - **1.16.1**
+     - Same as 1.16.0, except that consumers for nodes that dbt skipped due to upstream failure
+       (``upstream_failure``) run their fallback on attempt 1 with or without ``retries``. Before,
+       a task with ``retries=0`` failed on the status the producer had saved, for example when it
+       was cleared together with its failed upstream task, or when a user marked its upstream task
+       as success. One case still waits for the retry: when ``watcher_dbt_retry_queue`` is
+       configured, the consumer does not run on it yet and the task has a retry left, attempt 1
+       fails and the retry runs the dbt command on that queue. A task with no retry left runs it
+       on attempt 1, on its own queue
+       (`#3206 <https://github.com/astronomer/astronomer-cosmos/issues/3206>`_).
+       Also, on Airflow older than 3.4, consumers no longer wait for a producer that is
+       ``up_for_retry``, because its next attempt only skips. A consumer whose node failed fails
+       attempt 1 at once and runs its dbt command on its retry, and a consumer whose node dbt
+       skipped due to upstream failure runs its fallback on attempt 1. Before, both waited for the
+       producer's ``retry_delay``. A consumer whose node has no status still waits on attempt 1.
+       On Airflow 3.4 and later every consumer still waits, because the statuses of the producer's
+       failed attempt cannot be read until its retry restores them
+       (`#3001 <https://github.com/astronomer/astronomer-cosmos/issues/3001>`_).
 
 The consumer rows above that mention nodes skipped due to upstream failure apply to dbt OSS as well as to
 dbt 1. dbt OSS does not emit the dbt 1 skip events, so the producer reads the ``MarkSkippedChildren`` event that dbt OSS
@@ -269,6 +287,12 @@ Automatic retries
        producer failure still restores statuses on auto-retry (flushed by the ``on_retry_callback``);
        only a hard ``SIGKILL``/OOM kill loses them, making the affected consumers re-run their dbt node
        — correct, but with extra compute. See *Task-level retry — producer*.
+   * - **1.16.1**
+     - **Works.** Statuses are restored as in 1.15.0. On Airflow older than 3.4, when the producer has
+       ``retries``, consumers now act as soon as the producer fails instead of waiting for its
+       ``retry_delay``, as the consumer table above describes
+       (`#3001 <https://github.com/astronomer/astronomer-cosmos/issues/3001>`_).
+       On Airflow 3.4 and later they still wait for the producer's retry.
 
 Full DAG / TaskGroup clear
 ++++++++++++++++++++++++++
@@ -385,3 +409,9 @@ Avoid duplicate or concurrent runs of the same dbt transformation in the same DA
      - **Met.** Same as 1.14.2. ``enable_watcher_reliable_retry`` does not affect duplicate or
        concurrent-run protection — the producer still skips on retry, and consumer fallbacks remain
        gated on the producer's terminal state.
+   * - **1.16.1**
+     - **Met.** Same as 1.15.0, with one change to the gate: on Airflow older than 3.4 a consumer
+       fallback can also run while the producer is ``up_for_retry``
+       (`#3001 <https://github.com/astronomer/astronomer-cosmos/issues/3001>`_).
+       The producer's next attempt only skips and never runs ``dbt build``, so the fallback cannot
+       overlap with it. While the producer is running, consumers still wait.

@@ -92,12 +92,12 @@ repos:
           - --py311-plus
           - --keep-runtime-typing
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: 9026c9127e153371d7a78dfcb0c45ae2046a3d10  # v0.17.6
+    rev: 580f4ecf88124e8226fb96231fe92f115d14b339  # v0.17.8
     hooks:
       - id: ruff-check
         args: [ --fix ]
   - repo: https://github.com/psf/black-pre-commit-mirror
-    rev: a5439e9af2ff9371297bb1a76a01b8ad17989b88  # 26.10.1
+    rev: 0982bca89b7560234c1b1ff8f3144ef4165c232c  # 26.12.0
     hooks:
       - id: black
         args: ["--config", "./pyproject.toml"]
@@ -106,9 +106,9 @@ repos:
     hooks:
       - id: blacken-docs
         alias: black
-        additional_dependencies: [black==26.10.1]
+        additional_dependencies: [black==26.12.0]
   - repo: https://github.com/pre-commit/mirrors-mypy
-    rev: ad26ebfa797fcb9b8f83275937c1c1d6e126719c  # v2.4.1
+    rev: 43728187883193f21b390f1d150b9e4c032f167a  # v2.5.0
     hooks:
       - id: mypy
         name: mypy-python

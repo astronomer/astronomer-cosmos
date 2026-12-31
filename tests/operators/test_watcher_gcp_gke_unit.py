@@ -502,11 +502,12 @@ def test_consumer_emits_datasets_on_success(mock_register):
 
     mock_register.assert_called_once()
     args, _ = mock_register.call_args
-    task_arg, inlets, outlets, ctx = args
+    task_arg, inlets, outlets, ctx, outlet_extras = args
     assert task_arg is sensor
     assert inlets == []
     assert [o.uri for o in outlets] == ["postgres://h:5432/db/schema/stg_orders"]
     assert ctx is context
+    assert outlet_extras == {"postgres://h:5432/db/schema/stg_orders": {}}
 
 
 @patch("cosmos.operators.gcp_gke.DbtBuildGcpGkeOperator.on_kill")

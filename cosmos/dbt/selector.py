@@ -6,6 +6,7 @@ import inspect
 import re
 from collections import defaultdict
 from dataclasses import dataclass
+from fnmatch import fnmatch
 from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -118,6 +119,45 @@ def _node_matches_bare_identifier(node: DbtNode, identifier: str) -> bool:
     )
 
 
+def _source_selector_parts(selector: str) -> tuple[str, str, str] | None:
+    """
+    Split a ``source:`` value into ``(package, source, table)`` patterns as dbt's ``SourceSelectorMethod`` does, or
+    return None for more than three parts, which dbt rejects as an invalid source selector.
+    """
+    parts = selector.split(".")
+    if len(parts) == 1:
+        return "*", parts[0], "*"
+    if len(parts) == 2:
+        return "*", parts[0], parts[1]
+    if len(parts) == 3:
+        return parts[0], parts[1], parts[2]
+    return None
+
+
+def _warn_if_invalid_source_selector(selector: str) -> None:
+    """Log a warning for a ``source:`` value that dbt rejects, so a typo does not silently select nothing."""
+    if _source_selector_parts(selector) is None:
+        logger.warning(
+            "Invalid source selector value %s selects nothing. Sources must be of the form <source_name>, "
+            "<source_name>.<table_name> or <package_name>.<source_name>.<table_name>.",
+            selector,
+        )
+
+
+def _source_selector_matches(node: DbtNode, selector: str) -> bool:
+    """
+    Port of dbt's ``SourceSelectorMethod``: ``source:<source>`` matches every table of the source,
+    ``source:<source>.<table>`` one table and ``source:<package>.<source>.<table>`` also checks the
+    package. Each part accepts ``*`` wildcards.
+    """
+    patterns = _source_selector_parts(selector)
+    if node.resource_type != DbtResourceType.SOURCE or patterns is None:
+        return False
+    package, source, table = patterns
+    source_name, _, table_name = node.resource_name.partition(".")
+    return fnmatch(node.package_name or "", package) and fnmatch(source_name, source) and fnmatch(table_name, table)
+
+
 def _check_nested_value_in_dict(dict_: dict[Any, Any], pattern: str) -> bool:
     """
     Given a dictionary dict_, identify if the pattern defined in pattern happens on the dictionary.
@@ -143,11 +183,9 @@ def _check_nested_value_in_dict(dict_: dict[Any, Any], pattern: str) -> bool:
 
     current: dict[Any, Any] | str = dict_
     for key in keys_values:
-        if isinstance(current, dict):
-            if key in current:
-                current = current[key]
-            else:
-                return False  # Key path doesn't exist
+        if not isinstance(current, dict) or key not in current:
+            return False  # Key path doesn't exist
+        current = current[key]
 
     return current == expected_value
 
@@ -320,14 +358,9 @@ class GraphSelector:
 
         elif SOURCE_SELECTOR in self.node_name:
             source_selection = self.node_name[len(SOURCE_SELECTOR) :]
-
-            # match node.resource_type == SOURCE, node.resource_name == source_selection
+            _warn_if_invalid_source_selector(source_selection)
             root_nodes.update(
-                {
-                    node_id
-                    for node_id, node in nodes.items()
-                    if node.resource_type == DbtResourceType.SOURCE and node.resource_name == source_selection
-                }
+                {node_id for node_id, node in nodes.items() if _source_selector_matches(node, source_selection)}
             )
 
         elif EXPOSURE_SELECTOR in self.node_name:
@@ -646,7 +679,6 @@ class NodeSelector:
     def __init__(self, nodes: dict[str, DbtNode], config: SelectorConfig) -> None:
         self.nodes = nodes
         self.config = config
-        self.selected_nodes: set[str] = set()
 
     @property
     def select_nodes_ids_by_intersection(self) -> set[str]:
@@ -660,8 +692,10 @@ class NodeSelector:
         if self.config.is_empty:
             return set(self.nodes.keys())
 
+        for source_selection in self.config.sources:
+            _warn_if_invalid_source_selector(source_selection)
+
         selected_nodes: set[str] = set()
-        self.visited_nodes: set[str] = set()
 
         if self.config.graph_selectors:
             graph_selected_nodes = self.select_by_graph_operator()
@@ -679,7 +713,6 @@ class NodeSelector:
                 if self._should_include_node(node_id, node):
                     selected_nodes.add(node_id)
 
-        self.selected_nodes = selected_nodes
         return selected_nodes
 
     def _should_include_based_on_meta(self, node: DbtNode, config: dict[Any, Any]) -> bool:
@@ -708,14 +741,8 @@ class NodeSelector:
         return True
 
     def _should_include_node(self, node_id: str, node: DbtNode) -> bool:
-        """
-        Checks if a single node should be included. Only runs once per node with caching."""
+        """Checks if a single node should be included."""
         logger.debug("Inspecting if the node <%s> should be included.", node_id)
-        if node_id in self.visited_nodes:
-            return node_id in self.selected_nodes
-
-        self.visited_nodes.add(node_id)
-
         if not self._is_tags_subset(node):
             logger.debug("Excluding node <%s>", node_id)
             return False
@@ -783,12 +810,8 @@ class NodeSelector:
         return node.resource_type.value in self.config.exclude_resource_types
 
     def _is_source_matching(self, node: DbtNode) -> bool:
-        """Checks if the node's source is a subset of the config's source."""
-        if node.resource_type != DbtResourceType.SOURCE:
-            return False
-        if node.resource_name not in self.config.sources:
-            return False
-        return True
+        """Checks if the node matches any of the config's ``source:`` selectors."""
+        return any(_source_selector_matches(node, source) for source in self.config.sources)
 
     def _is_exposure_matching(self, node: DbtNode) -> bool:
         """Checks if the node's exposure is a subset of the config's exposure."""
@@ -833,19 +856,16 @@ class NodeSelector:
         return True
 
     def _is_path_matching(self, node: DbtNode) -> bool:
-        """Checks if the node's path is a subset of the config's paths."""
-        for filter_path in self.config.paths:
-            if filter_path in node.file_path.parents or filter_path == node.file_path:
-                return True
-
-        # if it's a test coming from a schema.yml file, check the model's file_path
-        if node.resource_type == DbtResourceType.TEST and node.file_path.name == "schema.yml":
-            # try to get the corresponding model from node.depends_on
-            if len(node.depends_on) == 1:
-                model_node = self.nodes.get(node.depends_on[0])
-                if model_node:
-                    return self._should_include_node(node.depends_on[0], model_node)
-        return False
+        """Checks if the node, or any parent of a test, is in one of the config's paths."""
+        file_paths = [node.file_path]
+        if node.resource_type == DbtResourceType.TEST:
+            # Like dbt's default indirect selection, ``path:x`` follows a model to its tests, wherever they are defined.
+            file_paths += [self.nodes[id_].file_path for id_ in node.depends_on or [] if id_ in self.nodes]
+        return any(
+            filter_path == file_path or filter_path in file_path.parents
+            for filter_path in self.config.paths
+            for file_path in file_paths
+        )
 
     def select_by_graph_operator(self) -> set[str]:
         """

@@ -34,6 +34,7 @@ The ``select`` and ``exclude`` parameters are lists, with values like the follow
 - ``source:my_source``: include/exclude nodes that have the source ``my_source`` and are of resource_type ``source``
 - ``source:my_source+``: include/exclude nodes that have the source ``my_source`` and their children
 - ``source:my_source.my_table``: include/exclude nodes that have the source ``my_source`` and the table ``my_table``
+- ``source:my_package.my_source.my_table``: also checks the package that defines the source. Each part accepts ``*`` wildcards, so ``source:*`` selects every source, ``source:my_source.*`` every table of ``my_source`` and ``source:my_source.ord*`` the tables of ``my_source`` whose name starts with ``ord``. A value with more than three parts is not a valid source selector: dbt rejects it, and Cosmos logs a warning and selects nothing. Like dbt, Cosmos splits the value on dots, so a table whose name contains a dot (``orders.v1``) cannot be selected with ``source:my_source.orders.v1``. Use ``source:my_source`` or a wildcard such as ``source:my_source.orders*`` instead. Cosmos applies these forms itself only under ``LoadMode.DBT_MANIFEST``. Under ``LoadMode.DBT_LS``, they are passed to dbt.
 - ``exposure:my_exposure``: include/exclude nodes that have the exposure ``my_exposure`` and are of resource_type ``exposure``
 - ``exposure:+my_exposure``: include/exclude nodes that have the exposure ``my_exposure`` and their parents
 - ``fqn:some_model``: include/exclude nodes based on their fully qualified names (FQN), which consist of the project name, folder path, and model name. For example, ``fqn:my_dbt_project.analytics.tables.my_model`` selects the model ``my_model`` in the ``analytics/tables`` folder of the ``my_dbt_project`` project. Like in dbt, this selector never matches a source, even when the YAML file that defines it is in the folder: use ``source:`` for sources.
@@ -45,8 +46,10 @@ The ``select`` and ``exclude`` parameters are lists, with values like the follow
 .. note::
 
     Test nodes match a tag selector by their own tags or by the tags of any of their parents, so ``tag:my_tag``
-    also selects the tests of a tagged model. Graph operators such as ``+tag:my_tag`` start only from the nodes
-    that carry the tag themselves. An ``exclude`` also removes every test that depends on an excluded node, as
+    also selects the tests of a tagged model. In the same way, ``path:my_folder`` also selects the tests of the
+    models in ``my_folder``, even if the tests are defined in another folder. Graph operators such as ``+tag:my_tag``
+    start only from the nodes that carry the tag themselves, and ``+path:my_folder`` does not match tests defined
+    outside the folder. An ``exclude`` also removes every test that depends on an excluded node, as
     dbt's default indirect selection does. With ``TestBehavior.AFTER_EACH`` or ``BUILD``,
     a test selected without its model is not rendered, except a test with several parents, which still gets its own
     task when ``should_detach_multiple_parents_tests=True``. With ``TestBehavior.AFTER_ALL``, any selected test

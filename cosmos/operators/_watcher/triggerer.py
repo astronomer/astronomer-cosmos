@@ -23,6 +23,7 @@ from cosmos.operators._watcher.state import (
     is_dbt_node_status_skipped,
     is_dbt_node_status_success,
     is_dbt_node_status_terminal,
+    is_producer_task_awaiting_retry,
     is_producer_task_still_running,
 )
 
@@ -140,6 +141,7 @@ class WatcherTrigger(BaseTrigger):
         if xcom_val is None:
             return None
         self._outlet_uris = xcom_val.get("outlet_uris", [])
+        self._asset_extra = xcom_val.get("asset_extra", {})
         self._upstream_failure_skip = bool(xcom_val.get("upstream_failure_skip"))
         return xcom_val.get("status")
 
@@ -219,7 +221,7 @@ class WatcherTrigger(BaseTrigger):
             # logging the full list. Also ensures we exit if producer finishes before
             # ever pushing _DBT_STARTUP_EVENTS_XCOM_KEY.
             producer_task_state = await self._get_producer_task_status()
-            if producer_task_state in PRODUCER_TERMINAL_STATES:
+            if producer_task_state in PRODUCER_TERMINAL_STATES or is_producer_task_awaiting_retry(producer_task_state):
                 return
 
             # Return if dbt node is in terminal state
@@ -237,13 +239,17 @@ class WatcherTrigger(BaseTrigger):
         outlet_uris = getattr(self, "_outlet_uris", [])
         if outlet_uris:
             event_data["outlet_uris"] = outlet_uris
+        if asset_extra := getattr(self, "_asset_extra", {}):
+            event_data["asset_extra"] = asset_extra
         if self._test_result_summary:
             event_data["test_result_summary"] = self._test_result_summary.to_dict()
         return event_data
 
-    def _build_node_failed_event(self, compiled_sql: str | None) -> dict[str, Any]:
+    def _build_node_failed_event(self, compiled_sql: str | None, producer_task_state: str | None) -> dict[str, Any]:
         """Build the TriggerEvent payload for a failed dbt node."""
         event_data: dict[str, Any] = {"status": EventStatus.FAILED, "reason": WatcherEventReason.NODE_FAILED}
+        if producer_task_state:
+            event_data["producer_state"] = str(producer_task_state)
         if compiled_sql:
             event_data["compiled_sql"] = compiled_sql
         if getattr(self, "_upstream_failure_skip", False):
@@ -268,10 +274,10 @@ class WatcherTrigger(BaseTrigger):
                 yield TriggerEvent({"status": EventStatus.SKIPPED})  # type: ignore[no-untyped-call]
                 return
             elif is_dbt_node_status_failed(dbt_node_status) and not is_producer_task_still_running(producer_task_state):
-                # Surface a node failure only once the producer has terminated. While it is still
-                # running, fall through to the sleep below and keep polling. See #2947.
+                # Surface a node failure once the producer has terminated or awaits its self-skipping retry.
+                # While it is still running, fall through to the sleep below and keep polling. See #2947.
                 logger.warning("dbt node '%s' failed", self.model_unique_id)
-                yield TriggerEvent(self._build_node_failed_event(compiled_sql))  # type: ignore[no-untyped-call]
+                yield TriggerEvent(self._build_node_failed_event(compiled_sql, producer_task_state))  # type: ignore[no-untyped-call]
                 return
             elif producer_task_state == ProducerTaskState.FAILED:
                 logger.error(

@@ -44,6 +44,13 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
+# Has no trailing period because ``dbt_project_path_bundle_hint``, which may follow it, starts with one.
+MISSING_MANIFEST_HINT = (
+    ". The dbt manifest must exist at this path wherever the DAG is parsed (dbt writes it to `target/manifest.json` "
+    "by default). Run `dbt parse` or `dbt compile`, then deploy or upload the file to this path. If only some "
+    "deployments include it, this error can appear and disappear between them"
+)
+
 
 class CosmosConfigException(Exception):
     """
@@ -59,13 +66,13 @@ class RenderConfig:
     Class for setting general Cosmos config.
 
     :param emit_datasets: If enabled model nodes emit Airflow Datasets for downstream cross-DAG
-    dependencies. Defaults to True
+    dependencies. Defaults to the ``[cosmos] emit_assets`` Airflow setting (``True`` unless configured)
     :param test_behavior: The behavior for running tests. Defaults to after each (model)
     :param load_method: The parsing method for loading the dbt model. Defaults to AUTOMATIC
     :param invocation_mode: If `LoadMode.DBT_LS` is used, define how dbt ls should be run: using dbtRunner (default) or Python subprocess.
     :param select: A list of dbt select arguments (e.g. 'config.materialized:incremental')
     :param exclude: A list of dbt exclude arguments (e.g. 'tag:nightly')
-    :param selector: Name of a dbt YAML selector to use for parsing. Only supported when using ``load_method=LoadMode.DBT_LS``.
+    :param selector: Name of a dbt YAML selector to use for parsing. Only supported when using ``load_method=LoadMode.DBT_LS`` or ``LoadMode.DBT_MANIFEST`` (since Cosmos 1.13).
     :param dbt_deps: (deprecated) Configure to run dbt deps when using dbt ls for dag parsing
     :param node_converters: a dictionary mapping a ``DbtResourceType`` into a callable. Users can control how to render dbt nodes in Airflow. Only supported when using ``load_method=LoadMode.DBT_MANIFEST`` or ``LoadMode.DBT_LS``.
     :param node_conversion_by_task_group: A boolean that allows users to do node conversion at the task group level instead of task level.  Defaults to True.
@@ -87,7 +94,7 @@ class RenderConfig:
     :param ephemeral_models_as_empty_operator: A boolean that controls how ephemeral models are rendered. Ephemeral models are inlined as CTEs into downstream models and never written to the warehouse, so running them via a dbt operator is effectively a no-op. When True (default), they are rendered as ``EmptyOperator`` tasks, which preserves the dependency chain that passes through them while avoiding wasted dbt invocations and decluttering the DAG. Set to False to render them as regular dbt run tasks.
     """
 
-    emit_datasets: bool = True
+    emit_datasets: bool = settings.emit_assets
     test_behavior: TestBehavior = TestBehavior.AFTER_EACH
     load_method: LoadMode = LoadMode.AUTOMATIC
     invocation_mode: InvocationMode = InvocationMode.DBT_RUNNER
@@ -447,8 +454,11 @@ class ProjectConfig:
 
         for name, path in mandatory_paths.items():
             if path is None or not path.exists():
+                manifest_hint = MISSING_MANIFEST_HINT if name == "manifest" else ""
                 raise CosmosValueError(
-                    f"Could not find {name} at {path}" + dbt_project_path_bundle_hint(self.dbt_project_path)
+                    f"Could not find {name} at {path}"
+                    + manifest_hint
+                    + dbt_project_path_bundle_hint(self.dbt_project_path)
                 )
 
     def is_manifest_available(self) -> bool:

@@ -377,11 +377,126 @@ def compute_model_outlet_uris(manifest_path: str | Path | ObjectStoragePath, nam
     return result
 
 
+# Keys of a dbt ``adapter_response`` copied to the asset event ``extra``. Adapters report different subsets.
+_ADAPTER_RESPONSE_EXTRA_KEYS = {
+    "_message": "dbt_adapter_message",
+    "code": "dbt_adapter_code",
+    "rows_affected": "dbt_rows_affected",
+    "bytes_processed": "dbt_bytes_processed",
+    "bytes_billed": "dbt_bytes_billed",
+    "slot_ms": "dbt_slot_ms",
+    "query_id": "dbt_query_id",
+    "job_id": "dbt_job_id",
+}
+
+
+def _as_dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _scalar_items(items: dict[str, Any]) -> dict[str, str | int | float | bool]:
+    # Airflow 3.0 to 3.1.2 hash each alias event's ``extra`` items, so a list or dict value fails the task.
+    return {key: value for key, value in items.items() if isinstance(value, (str, int, float, bool))}
+
+
+def _normalize_relation_name(relation_name: str) -> str:
+    """``"db"."schema"."table"`` (or the backtick or bracket quoting of other adapters) as ``db.schema.table``."""
+    return relation_name.translate(str.maketrans("", "", '"`[]')).lower()
+
+
+def _asset_event_extra_from_run_result(
+    result: dict[str, Any], unique_id: str, invocation_id: Any, materialization: str | None
+) -> dict[str, str | int | float | bool]:
+    adapter_response = _as_dict(result.get("adapter_response"))
+    extra: dict[str, Any] = {
+        "dbt_unique_id": unique_id,
+        "dbt_resource_type": unique_id.split(".")[0],
+        "dbt_materialization": materialization,
+        "dbt_relation_name": result.get("relation_name"),
+        "dbt_execution_time_seconds": result.get("execution_time"),
+        "dbt_invocation_id": invocation_id,
+    }
+    for response_key, extra_key in _ADAPTER_RESPONSE_EXTRA_KEYS.items():
+        extra[extra_key] = adapter_response.get(response_key)
+    # Adapters report -1 when they do not know how many rows a statement changed (e.g. a view).
+    if isinstance(extra["dbt_rows_affected"], int) and extra["dbt_rows_affected"] < 0:
+        del extra["dbt_rows_affected"]
+    return _scalar_items(extra)
+
+
+def get_asset_event_extras_from_run_results(
+    run_results_path: Path, materializations: dict[str, str] | None = None
+) -> dict[str, dict[str, str | int | float | bool]]:
+    """
+    Read ``run_results.json`` and return the asset event ``extra`` of each model, seed and snapshot that succeeded.
+
+    :param run_results_path: Path to the ``run_results.json`` file dbt wrote.
+    :param materializations: Materialization of nodes by ``unique_id``, since ``run_results.json`` does not have it.
+    :returns: Mapping of the relation name, as ``database.schema.alias`` in lowercase, to its ``extra``. Relations
+        whose names differ only by case or quoting are left out, since an outlet cannot be matched to one of them.
+    """
+    try:
+        run_results = _as_dict(json.loads(run_results_path.read_text()))
+    except (OSError, ValueError):
+        logger.debug("Unable to read %s; asset events will have no dbt metadata.", run_results_path, exc_info=True)
+        return {}
+
+    invocation_id = _as_dict(run_results.get("metadata")).get("invocation_id")
+    results = run_results.get("results")
+    extras: dict[str, dict[str, str | int | float | bool]] = {}
+    ambiguous_relations = set()
+    for result in results if isinstance(results, list) else []:
+        result = _as_dict(result)
+        unique_id = result.get("unique_id")
+        relation_name = result.get("relation_name")
+        if (
+            not isinstance(unique_id, str)
+            or unique_id.split(".")[0] not in _DATASET_EMITTING_RESOURCE_TYPES
+            or not isinstance(relation_name, str)
+            or result.get("status") != "success"
+        ):
+            continue
+        materialization = (materializations or {}).get(unique_id)
+        relation = _normalize_relation_name(relation_name)
+        if relation in extras:
+            ambiguous_relations.add(relation)
+        extras[relation] = _asset_event_extra_from_run_result(result, unique_id, invocation_id, materialization)
+    for relation in ambiguous_relations:
+        logger.debug("Several dbt run results match %s; its asset events will have no dbt metadata.", relation)
+        del extras[relation]
+    return extras
+
+
+def get_asset_event_extra_from_dbt_event(log_line: dict[str, Any]) -> dict[str, str | int | float | bool]:
+    """
+    Return the asset event ``extra`` of the node that a dbt JSON log event reports as finished successfully.
+
+    Only fields of the info-level result events (``LogModelResult`` and the like) are used, so the ``extra`` is the
+    same whether the watcher producer reads dbt's stdout or receives every event from the dbt runner. A node that did
+    not succeed gets no ``extra``.
+    """
+    data = _as_dict(log_line.get("data"))
+    node_info = _as_dict(data.get("node_info"))
+    if node_info.get("node_status") != "success":
+        return {}
+    run_result = _as_dict(data.get("run_result"))
+    extra = {
+        "dbt_unique_id": node_info.get("unique_id"),
+        "dbt_resource_type": node_info.get("resource_type"),
+        "dbt_materialization": node_info.get("materialized"),
+        "dbt_relation_name": _as_dict(node_info.get("node_relation")).get("relation_name"),
+        "dbt_execution_time_seconds": data.get("execution_time", run_result.get("execution_time")),
+        "dbt_invocation_id": _as_dict(log_line.get("info")).get("invocation_id"),
+    }
+    return _scalar_items(extra)
+
+
 def register_dataset_on_task(
     task: Any,
     new_inlets: list[Any],
     new_outlets: list[Any],
     context: Any,
+    outlet_extras: dict[str, dict[str, Any]] | None = None,
 ) -> None:
     """
     Register a list of datasets as outlets of the given task at execution time.
@@ -424,6 +539,8 @@ def register_dataset_on_task(
     context
         The Airflow task execution context. Must contain ``outlet_events``
         on the ``outlet_events`` path.
+    outlet_extras
+        The asset event ``extra`` of outlets, by URI. Only used on Airflow 3.
     """
     try:
         from airflow.sdk import DAG
@@ -437,6 +554,9 @@ def register_dataset_on_task(
         raise AirflowCompatibilityError(
             "To emit datasets with Airflow 3, the setting `enable_dataset_alias` must be True (default)."
         )
+    # A watcher consumer that builds its node itself emits here first, and must not emit these assets again.
+    task._emitted_outlet_uris = {*getattr(task, "_emitted_outlet_uris", ()), *(outlet.uri for outlet in new_outlets)}
+
     if not settings.enable_dataset_alias:
         from airflow.utils.session import create_session
 
@@ -476,4 +596,5 @@ def register_dataset_on_task(
         # may make it automatic, at which point this line becomes a no-op.
         task.outlets.append(AssetAlias(dataset_alias_name))
         for outlet in new_outlets:
-            context["outlet_events"][AssetAlias(dataset_alias_name)].add(outlet)
+            extra = (outlet_extras or {}).get(outlet.uri)
+            context["outlet_events"][AssetAlias(dataset_alias_name)].add(outlet, extra=extra)

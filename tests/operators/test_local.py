@@ -48,6 +48,7 @@ from cosmos.exceptions import CosmosDbtRunError, CosmosValueError
 from cosmos.hooks.subprocess import FullOutputSubprocessResult
 from cosmos.operators.local import (
     AbstractDbtLocalBase,
+    Asset,
     DbtBuildLocalOperator,
     DbtCloneLocalOperator,
     DbtCompileLocalOperator,
@@ -3842,6 +3843,210 @@ def test_handle_datasets_does_not_push_xcom_when_no_outlets():
     # Verify xcom_push was NOT called (no outlets to push)
     uri_xcom_calls = [call for call in mock_ti.xcom_push.call_args_list if call[1].get("key") == "uri"]
     assert len(uri_xcom_calls) == 0, "URI XCom should not be pushed when there are no outlets"
+
+
+@pytest.mark.parametrize(
+    "namespace, ol_name, relation_name",
+    [
+        pytest.param(
+            "postgres://host:5432", "postgres.public.customers", '"postgres"."public"."customers"', id="postgres"
+        ),
+        # Airflow normalises duckdb:///path to duckdb:/path, so the asset URI differs from the one Cosmos builds.
+        pytest.param(
+            "duckdb:///tmp/jaffle.duckdb", "jaffle.main.customers", '"jaffle"."main"."customers"', id="duckdb"
+        ),
+        pytest.param("snowflake://xy12345", "ANALYTICS.PUBLIC.CUSTOMERS", "ANALYTICS.PUBLIC.CUSTOMERS", id="snowflake"),
+    ],
+)
+def test_get_outlet_extras_are_keyed_by_the_uri_of_each_outlet(tmp_path, namespace, ol_name, relation_name):
+    (tmp_path / "target").mkdir()
+    run_results = {
+        "metadata": {"invocation_id": "inv-1"},
+        "results": [
+            {
+                "unique_id": "model.jaffle_shop.customers",
+                "relation_name": relation_name,
+                "status": "success",
+                "execution_time": 0.1,
+                "adapter_response": {"_message": "SELECT 100", "code": "SELECT", "rows_affected": 100},
+            }
+        ],
+    }
+    (tmp_path / "target" / "run_results.json").write_text(json.dumps(run_results))
+    operator = ConcreteDbtLocalBaseOperator(
+        profile_config=profile_config,
+        task_id="my-task",
+        project_dir="my/dir",
+        extra_context={
+            "dbt_node_config": {"unique_id": "model.jaffle_shop.customers", "config": {"materialized": "table"}}
+        },
+    )
+    customers = SimpleNamespace(namespace=namespace, name=ol_name)
+    not_run = SimpleNamespace(namespace=namespace, name="other.schema.orders")
+    operator.openlineage_events_completes = [SimpleNamespace(outputs=[customers, not_run])]
+    customers_uri, _ = (outlet.uri for outlet in operator.get_datasets("outputs"))
+
+    outlet_extras = operator._get_outlet_extras(tmp_path)
+
+    assert outlet_extras == {
+        customers_uri: {
+            "dbt_unique_id": "model.jaffle_shop.customers",
+            "dbt_resource_type": "model",
+            "dbt_materialization": "table",
+            "dbt_relation_name": relation_name,
+            "dbt_execution_time_seconds": 0.1,
+            "dbt_invocation_id": "inv-1",
+            "dbt_adapter_message": "SELECT 100",
+            "dbt_adapter_code": "SELECT",
+            "dbt_rows_affected": 100,
+        }
+    }
+
+
+@pytest.mark.parametrize(
+    "outputs",
+    [
+        pytest.param([SimpleNamespace(namespace="postgres://host:5432", name=None)], id="output-without-name"),
+        pytest.param(None, id="outputs-not-a-list"),
+    ],
+)
+def test_get_outlet_extras_never_raises(tmp_path, caplog, outputs):
+    (tmp_path / "target").mkdir()
+    (tmp_path / "target" / "run_results.json").write_text(json.dumps({"metadata": None, "results": []}))
+    operator = ConcreteDbtLocalBaseOperator(profile_config=profile_config, task_id="my-task", project_dir="my/dir")
+    operator.openlineage_events_completes = [SimpleNamespace(outputs=outputs)]
+
+    assert operator._get_outlet_extras(tmp_path) == {}
+    assert "Unable to read dbt metadata for the asset events" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "airflow_version, project_dir, expected_extras",
+    [
+        pytest.param("3.0.0", Path("/tmp/project"), {"uri": {"dbt_unique_id": "model.pkg.my_model"}}, id="airflow-3"),
+        pytest.param("3.0.0", None, None, id="outside-a-dbt-run"),
+        pytest.param("2.11.0", Path("/tmp/project"), None, id="airflow-2"),
+    ],
+)
+def test_register_dataset_passes_outlet_extras(airflow_version, project_dir, expected_extras):
+    operator = ConcreteDbtLocalBaseOperator(profile_config=profile_config, task_id="my-task", project_dir="my/dir")
+    operator._dbt_run_project_dir = project_dir
+    outlet = MagicMock(uri="uri")
+    context = {"ti": MagicMock()}
+
+    with (
+        patch("cosmos.operators.local.AIRFLOW_VERSION", version.Version(airflow_version)),
+        patch.object(
+            operator, "_get_outlet_extras", autospec=True, return_value={"uri": {"dbt_unique_id": "model.pkg.my_model"}}
+        ),
+        patch("cosmos.dataset.register_dataset_on_task", autospec=True) as mock_register,
+    ):
+        operator.register_dataset([], [outlet], context)
+
+    mock_register.assert_called_once_with(operator, [], [outlet], context, expected_extras)
+
+
+class _OldSignatureRegisterDataset(ConcreteDbtLocalBaseOperator):
+    """A subclass written against Cosmos 1.16, whose ``register_dataset`` takes no ``outlet_extras``."""
+
+    def register_dataset(self, new_inlets, new_outlets, context):
+        self.registered = (new_inlets, new_outlets)
+
+
+class _RaisingRegisterDataset(ConcreteDbtLocalBaseOperator):
+    def register_dataset(self, new_inlets, new_outlets, context):
+        raise TypeError("a bug in the subclass")
+
+
+class _OldSignatureHandleDatasets(ConcreteDbtLocalBaseOperator):
+    def _handle_datasets(self, context):
+        self.registered = "handled"
+
+
+def _run_command_emitting(operator, tmp_path, **run_command_kwargs):
+    """Run ``run_command`` with dbt and OpenLineage replaced, so that only the asset emission runs for real."""
+    outlet = Asset("postgres://host:5432/db/public/customers")
+    with (
+        patch("cosmos.operators.local.tempfile.TemporaryDirectory") as mock_tmp_dir,
+        patch("cosmos.operators.local.DbtLocalBaseOperator._clone_project"),
+        patch("cosmos.config.ProfileConfig.ensure_profile") as mock_ensure_profile,
+        patch("cosmos.operators.local.DbtLocalBaseOperator.invoke_dbt", return_value=MagicMock()),
+        patch("cosmos.operators.local.DbtLocalBaseOperator.calculate_openlineage_events_completes", return_value=False),
+        patch("cosmos.operators.local.DbtLocalBaseOperator.get_datasets", side_effect=[[], [outlet]]),
+        patch("cosmos.operators.local.DbtLocalBaseOperator.handle_exception"),
+        patch("cosmos.operators.local.DbtLocalBaseOperator._handle_post_execution"),
+    ):
+        mock_tmp_dir.return_value.__enter__.return_value = str(tmp_path)
+        mock_ensure_profile.return_value.__enter__.return_value = (tmp_path / "profiles.yml", {})
+        operator.run_command(
+            cmd=["dbt", "run"],
+            env={},
+            context={"run_id": "run", "task_instance": MagicMock()},
+            **run_command_kwargs,
+        )
+    return outlet
+
+
+@pytest.mark.parametrize(
+    "operator_class, expected",
+    [
+        pytest.param(_OldSignatureRegisterDataset, "outlets", id="register_dataset"),
+        pytest.param(_OldSignatureHandleDatasets, "handled", id="_handle_datasets"),
+    ],
+)
+def test_run_command_keeps_subclass_overrides_with_the_old_signature(tmp_path, operator_class, expected):
+    operator = operator_class(
+        profile_config=profile_config,
+        task_id="my-task",
+        project_dir="my/dir",
+        install_deps=False,
+        invocation_mode=InvocationMode.SUBPROCESS,
+    )
+
+    outlet = _run_command_emitting(operator, tmp_path)
+
+    assert operator.registered == (([], [outlet]) if expected == "outlets" else expected)
+    assert operator._dbt_run_project_dir is None
+
+
+def test_run_command_does_not_swallow_a_type_error_from_register_dataset(tmp_path):
+    operator = _RaisingRegisterDataset(
+        profile_config=profile_config,
+        task_id="my-task",
+        project_dir="my/dir",
+        install_deps=False,
+        invocation_mode=InvocationMode.SUBPROCESS,
+    )
+
+    with pytest.raises(TypeError, match="a bug in the subclass"):
+        _run_command_emitting(operator, tmp_path)
+    assert operator._dbt_run_project_dir is None
+
+
+class _RecordingRegisterDataset(ConcreteDbtLocalBaseOperator):
+    def register_dataset(self, new_inlets, new_outlets, context):
+        self.project_dir_when_registering = self._dbt_run_project_dir
+
+
+@pytest.mark.parametrize("run_as_async", [False, True])
+def test_run_command_reads_no_run_results_of_an_async_run(tmp_path, run_as_async):
+    """An async run mocks the adapter, so its ``run_results.json`` must not become asset event metadata."""
+    operator = _RecordingRegisterDataset(
+        profile_config=profile_config,
+        task_id="my-task",
+        project_dir="my/dir",
+        install_deps=False,
+        invocation_mode=InvocationMode.SUBPROCESS,
+    )
+
+    with (
+        patch("cosmos.operators.local.settings.enable_setup_async_task", False),
+        patch("cosmos.operators.local.DbtLocalBaseOperator._mock_dbt_adapter"),
+        patch("cosmos.operators.local.DbtLocalBaseOperator._handle_async_execution"),
+    ):
+        _run_command_emitting(operator, tmp_path, run_as_async=run_as_async, async_context={"profile_type": "bigquery"})
+
+    assert operator.project_dir_when_registering == (None if run_as_async else tmp_path)
 
 
 class TestReadTargetSourcesJson:

@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Draft — request for comments |
+| Status | Approved ([#2896](https://github.com/astronomer/astronomer-cosmos/pull/2896)) |
 | Author | Tatiana Al-Chueyr ([@tatiana](https://github.com/tatiana)) |
 | Created | 2026-07 |
 | Discussion | Link to GitHub discussion or issue once opened |

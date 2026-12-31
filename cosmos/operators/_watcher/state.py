@@ -7,6 +7,7 @@ from enum import Enum
 from threading import Lock
 from typing import Any
 
+from cosmos.constants import AIRFLOW_VERSION
 from cosmos.log import get_logger
 
 logger = get_logger(__name__)
@@ -63,6 +64,7 @@ class ProducerTaskState(str, Enum):
     SUCCESS = "success"
     FAILED = "failed"
     SKIPPED = "skipped"
+    UP_FOR_RETRY = "up_for_retry"
     UPSTREAM_FAILED = "upstream_failed"
     REMOVED = "removed"
 
@@ -151,14 +153,27 @@ def is_producer_task_terminated(state: str | None) -> bool:
     return state in PRODUCER_TERMINAL_STATES
 
 
+def is_producer_task_awaiting_retry(state: str | None) -> bool:
+    """Return True when the producer is waiting on its own retry attempt.
+
+    A producer retry always self-skips (see ``DbtProducerWatcherOperator.execute``),
+    so in this state the producer is alive but will never deliver new node results.
+
+    Always False on Airflow 3.4 and newer, which hides the failed attempt's XComs until the retry.
+    """
+    # A 3.4 pre-release compares lower than 3.4.0 but already keeps XComs per attempt.
+    return state == ProducerTaskState.UP_FOR_RETRY and Version(AIRFLOW_VERSION.base_version) < Version("3.4.0")
+
+
 def is_producer_task_still_running(state: str | None) -> bool:
-    """Return True when the producer task is still running (a known, non-terminal state).
+    """Return True when the producer task is still running and able to publish node results.
 
     Not the plain negation of ``is_producer_task_terminated``: an unknown/unfetchable state
     (``None`` or empty) is treated as *not* running, so a failed node with no known producer
-    state still surfaces rather than polling forever.
+    state still surfaces rather than polling forever. A producer awaiting retry is also
+    inactive: its next attempt self-skips without running dbt.
     """
-    return bool(state) and not is_producer_task_terminated(state)
+    return bool(state) and not is_producer_task_terminated(state) and not is_producer_task_awaiting_retry(state)
 
 
 def get_status_xcom_key(unique_id: str) -> str:

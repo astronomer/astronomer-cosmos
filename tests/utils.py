@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.metadata
 import logging
+import time
 import warnings
 from typing import Any
 
@@ -15,6 +16,8 @@ from packaging.version import Version
 from cosmos.constants import AIRFLOW_VERSION, DBT_DISTRIBUTION_NAMES
 
 log = logging.getLogger(__name__)
+
+MAX_SECONDS_WITHOUT_SCHEDULABLE_TASKS = 30
 
 
 def make_dag_bag(*args: Any, **kwargs: Any) -> Any:
@@ -122,6 +125,60 @@ def new_test_dag(dag: DAG, expected_dag_state: DagRunState = DagRunState.SUCCESS
         dr, expected_dag_state
     ), f"Dag {dag.dag_id} did not reach expected state {expected_dag_state}. State: {dr.state}."
     return dr
+
+
+def clear_tasks_and_resume_dag_run(dag: DAG, dag_run: DagRun, task_ids: set[str]) -> DagRun:
+    """Clear ``task_ids`` of a finished ``dag_run`` and run them again in the same DAG run.
+
+    ``dag.test()`` replaces an existing run of the same logical date, so it cannot resume one. This uses the same
+    ``clear_task_instances`` call as the API, then schedules like ``dag.test()`` with Airflow's private ``_run_task``.
+    It moves the DAG run straight to ``RUNNING``, where the API leaves it ``QUEUED`` for the scheduler, and only
+    supports Airflow 3.2 and newer. Returns the resumed DAG run.
+    """
+    from airflow.models.taskinstance import clear_task_instances
+    from airflow.sdk.definitions.dag import _run_task
+    from airflow.serialization.serialized_objects import DagSerialization
+    from airflow.utils.session import create_session
+    from airflow.utils.state import State, TaskInstanceState
+
+    with create_session() as session:
+        dag_run = session.merge(dag_run)
+        dag_run.dag = DagSerialization.deserialize_dag(DagSerialization.serialize_dag(dag))
+        task_instances_to_clear = [ti for ti in dag_run.get_task_instances(session=session) if ti.task_id in task_ids]
+        clear_task_instances(task_instances_to_clear, session, dag_run_state=DagRunState.RUNNING)
+        session.commit()
+
+        seconds_without_schedulable_tasks = 0
+        while dag_run.state == DagRunState.RUNNING:
+            session.expire_all()
+            schedulable_task_instances, _ = dag_run.update_state(session=session)
+            for task_instance in schedulable_task_instances:
+                if AIRFLOW_VERSION.release[:2] >= (3, 4):
+                    # Airflow 3.4 clear_task_instances already moves the task instance to its next try.
+                    task_instance.try_number = task_instance.try_number or 1
+                elif task_instance.state != TaskInstanceState.UP_FOR_RESCHEDULE:
+                    task_instance.try_number += 1
+                task_instance.state = TaskInstanceState.SCHEDULED
+            session.commit()
+            for task_instance in schedulable_task_instances:
+                _run_task(ti=task_instance, task=dag.task_dict[task_instance.task_id], run_triggerer=True)
+
+            if schedulable_task_instances or dag_run.state != DagRunState.RUNNING:
+                seconds_without_schedulable_tasks = 0
+                continue
+            if seconds_without_schedulable_tasks >= MAX_SECONDS_WITHOUT_SCHEDULABLE_TASKS:
+                unfinished_task_states = {
+                    ti.task_id: ti.state
+                    for ti in dag_run.get_task_instances(session=session)
+                    if ti.state not in State.finished
+                }
+                raise TimeoutError(
+                    f"No task of DAG run {dag_run.run_id} could be scheduled for "
+                    f"{MAX_SECONDS_WITHOUT_SCHEDULABLE_TASKS} seconds. Unfinished tasks: {unfinished_task_states}"
+                )
+            time.sleep(1)
+            seconds_without_schedulable_tasks += 1
+    return dag_run
 
 
 def test_dag(

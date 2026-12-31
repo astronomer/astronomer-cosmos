@@ -4,7 +4,7 @@ import pytest
 
 from cosmos.constants import DbtResourceType
 from cosmos.dbt.graph import DbtNode
-from cosmos.dbt.selector import NodeSelector, SelectorConfig, YamlSelectors, _node_fqn_str, select_nodes
+from cosmos.dbt.selector import GraphSelector, NodeSelector, SelectorConfig, YamlSelectors, _node_fqn_str, select_nodes
 from cosmos.exceptions import CosmosValueError
 
 SAMPLE_PROJ_PATH = Path("/home/user/path/dbt-proj/")
@@ -902,6 +902,62 @@ def test_should_include_node_without_depends_on(selector_config):
 def test_select_using_graph_operators(select_statement, expected):
     selected = select_nodes(project_dir=SAMPLE_PROJ_PATH, nodes=sample_nodes, select=select_statement)
     assert sorted(selected.keys()) == expected
+
+
+def _chain_nodes(length: int, tagged: set[int]) -> dict[str, DbtNode]:
+    """Models where each one depends on the previous one: m0 -> m1 -> m2 ..."""
+    return {
+        f"model.pkg.m{i}": DbtNode(
+            unique_id=f"model.pkg.m{i}",
+            resource_type=DbtResourceType.MODEL,
+            depends_on=[f"model.pkg.m{i - 1}"] if i else [],
+            path_base=SAMPLE_PROJ_PATH,
+            original_file_path=Path(f"models/m{i}.sql"),
+            tags=["root"] if i in tagged else [],
+        )
+        for i in range(length)
+    }
+
+
+@pytest.mark.parametrize(
+    "select_statement, expected",
+    [
+        ("tag:root+1", {2, 3, 4, 6, 7}),
+        ("tag:root+2", {2, 3, 4, 5, 6, 7, 8}),
+        ("1+tag:root", {1, 2, 3, 5, 6}),
+        ("2+tag:root", {0, 1, 2, 3, 4, 5, 6}),
+        ("1+tag:root+1", {1, 2, 3, 4, 5, 6, 7}),
+        ("tag:root+", {2, 3, 4, 5, 6, 7, 8, 9}),
+    ],
+)
+def test_graph_operator_depth_counts_from_the_nearest_root(select_statement, expected):
+    """m3 is a root and also a child of the root m2, so its own children are still one generation away."""
+    nodes = _chain_nodes(10, tagged={2, 3, 6})
+    selected = select_nodes(project_dir=SAMPLE_PROJ_PATH, nodes=nodes, select=[select_statement])
+    assert set(selected) == {f"model.pkg.m{i}" for i in expected}
+
+
+@pytest.mark.parametrize("select_statement", ["tag:root+", "+tag:root", "+tag:root+", "@tag:root"])
+def test_graph_operator_reads_each_node_once_for_many_roots(select_statement):
+    """The graph is traversed once per selector and not once per matching root."""
+    reads = 0
+
+    class CountingNodes(dict):
+        def __getitem__(self, key):
+            nonlocal reads
+            reads += 1
+            return super().__getitem__(key)
+
+        def items(self):
+            nonlocal reads
+            reads += len(self)
+            return super().items()
+
+    nodes = CountingNodes(_chain_nodes(50, tagged=set(range(50))))
+    selector = GraphSelector.parse(select_statement)
+    assert selector.filter_nodes(nodes) == set(nodes)
+    # Finding the roots, indexing the children and looking up the parents each read every node at most once.
+    assert reads <= 3 * len(nodes)
 
 
 def test_select_nodes_by_at_operator():

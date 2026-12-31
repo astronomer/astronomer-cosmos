@@ -4018,6 +4018,7 @@ def test_copy_or_create_symbolic_links_resolves_packages_path_with_env_vars(copy
     project_path = tmp_path / "project"
     (project_path / "dbt_packages_RB" / "some_package").mkdir(parents=True)
     (project_path / "models").mkdir()
+    (project_path / "packages.yml").write_text("packages: []")
     (project_path / "package-lock.yml").write_text("packages: []")
     (project_path / "dbt_project.yml").write_text(
         'packages-install-path: \'dbt_packages{{ "_" + env_var("dbt_packages_suffix","") '
@@ -4039,3 +4040,22 @@ def test_copy_or_create_symbolic_links_resolves_packages_path_with_env_vars(copy
     assert not (tmp_dir / "dbt_packages_RB").is_symlink()
     assert (tmp_dir / "dbt_packages_RB").is_dir() is copy_dbt_packages
     assert (tmp_dir / "models").is_symlink()
+
+
+@pytest.mark.parametrize("packages_install_path", ["dbt_packages", "vendor/dbt_packages"])
+@pytest.mark.parametrize("has_packages_yml", [True, False])
+def test_copy_or_create_symbolic_links_keeps_packages_when_dbt_deps_does_not_run(
+    has_packages_yml, packages_install_path, tmp_path
+):
+    """Without a dependencies file ``dbt deps`` is not run, so the packages in the project have to stay available."""
+    project_path, tmp_dir = tmp_path / "project", tmp_path / "tmp"
+    tmp_dir.mkdir()
+    (project_path / packages_install_path / "some_package").mkdir(parents=True)
+    (project_path / "dbt_project.yml").write_text(f"packages-install-path: {packages_install_path}\n")
+    if has_packages_yml:
+        (project_path / "packages.yml").write_text("packages: []")
+    dbt_graph = DbtGraph(project=ProjectConfig(dbt_project_path=project_path), render_config=RenderConfig())
+
+    dbt_graph._copy_or_create_symbolic_links(project_path, tmp_dir)
+
+    assert (tmp_dir / packages_install_path / "some_package").exists() is not has_packages_yml

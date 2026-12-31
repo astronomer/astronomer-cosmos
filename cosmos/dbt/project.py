@@ -193,39 +193,52 @@ def dbt_project_path_bundle_hint(project_path: Path | str | None) -> str:
 
 
 def _symlink_children(
-    source_dir: Path, target_dir: Path, ignore_names: tuple[str, ...], packages_parts: tuple[str, ...]
+    source_dir: Path,
+    target_dir: Path,
+    ignore_names: tuple[str, ...] = (),
+    packages_parts: tuple[str, ...] = (),
+    recreate_folders: bool = False,
 ) -> None:
     """
     Symlink the children of ``source_dir`` into ``target_dir``, except ``ignore_names`` and the dbt packages folder.
 
     ``packages_parts`` are the path components of the packages folder, relative to ``source_dir``. The folders that lead
     to it are created rather than symlinked: through a symlink, ``dbt deps`` would change the packages in ``source_dir``.
+    All the folders below them are created too (``recreate_folders``), because dbt looks for files with ``os.walk``,
+    which follows a symlink to the folder it starts from but not the ones below it.
     """
     for child_name in os.listdir(source_dir):
-        if child_name in ignore_names:
-            continue
         source_child, target_child = source_dir / child_name, target_dir / child_name
-        if child_name not in packages_parts[:1]:
-            os.symlink(source_child, target_child)
-        elif len(packages_parts) > 1:
+        leads_to_packages = child_name in packages_parts[:1]
+        if child_name in ignore_names or (leads_to_packages and len(packages_parts) == 1):
+            continue
+        if (leads_to_packages and source_child.is_dir()) or (
+            recreate_folders and source_child.is_dir() and not source_child.is_symlink()
+        ):
             target_child.mkdir()
-            _symlink_children(source_child, target_child, (), packages_parts[1:])
+            _symlink_children(
+                source_child,
+                target_child,
+                packages_parts=packages_parts[1:] if leads_to_packages else (),
+                recreate_folders=True,
+            )
+        else:
+            os.symlink(source_child, target_child)
 
 
 def create_symlinks(project_path: Path, tmp_dir: Path, ignore_dbt_packages: bool) -> None:
     """Helper function to create symlinks to the dbt project files."""
+    if not project_path.exists():
+        raise CosmosValueError(
+            f"Could not find the dbt project at {project_path}" + dbt_project_path_bundle_hint(project_path)
+        )
     ignore_names = (DBT_LOG_DIR_NAME, DBT_TARGET_DIR_NAME, PACKAGE_LOCKFILE_YML, "profiles.yml")
     packages_parts: tuple[str, ...] = ()
     if ignore_dbt_packages:
         # this is linked to dbt deps so if dbt deps is true then ignore existing dbt_packages folder
         # normpath makes "./dbt_packages" and "dbt_packages/" match the folder name
         packages_parts = Path(os.path.normpath(get_dbt_packages_subpath(project_path))).parts
-    try:
-        _symlink_children(project_path, tmp_dir, ignore_names, packages_parts)
-    except FileNotFoundError:
-        raise CosmosValueError(
-            f"Could not find the dbt project at {project_path}" + dbt_project_path_bundle_hint(project_path)
-        )
+    _symlink_children(project_path, tmp_dir, ignore_names, packages_parts)
 
 
 def get_partial_parse_path(project_dir_path: Path) -> Path:

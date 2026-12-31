@@ -204,10 +204,40 @@ def test_create_symlinks_does_not_link_parents_of_nested_packages_folder(tmp_pat
 
     assert (tmp_dir / "models").is_symlink()
     assert not (tmp_dir / "vendor").is_symlink()
-    assert (tmp_dir / "vendor" / "macros").is_symlink()
+    assert (tmp_dir / "vendor" / "macros").is_dir()
     assert not (tmp_dir / "vendor" / "dbt").is_symlink()
     assert (tmp_dir / "vendor" / "dbt" / "README.md").is_symlink()
     assert not (tmp_dir / "vendor" / "dbt" / "packages").exists()
+
+
+def test_create_symlinks_keeps_files_next_to_nested_packages_folder_discoverable(tmp_path):
+    """dbt finds files with ``os.walk``, which does not descend into symlinked folders."""
+    project_path, tmp_dir = tmp_path / "project", tmp_path / "tmp"
+    project_path.mkdir()
+    tmp_dir.mkdir()
+    _create_project_with_packages(project_path, "data/packages")
+    seed = project_path / "data" / "finance" / "eu" / "x.csv"
+    seed.parent.mkdir(parents=True)
+    seed.write_text("id\n1\n")
+
+    create_symlinks(project_path, tmp_dir, ignore_dbt_packages=True)
+
+    found = [Path(folder) / name for folder, _, names in os.walk(tmp_dir / "data") for name in names]
+    assert found == [tmp_dir / "data" / "finance" / "eu" / "x.csv"]
+    assert found[0].is_symlink()
+
+
+def test_create_symlinks_with_dangling_parent_of_packages_folder(tmp_path):
+    """A broken symlink inside the project is not reported as a missing project."""
+    project_path, tmp_dir = tmp_path / "project", tmp_path / "tmp"
+    project_path.mkdir()
+    tmp_dir.mkdir()
+    write_dbt_project_yml(project_path, {"packages-install-path": "vendor/packages"})
+    (project_path / "vendor").symlink_to(tmp_path / "missing")
+
+    create_symlinks(project_path, tmp_dir, ignore_dbt_packages=True)
+
+    assert (tmp_dir / "vendor").is_symlink()
 
 
 def test_create_symlinks_links_nested_packages_folder_when_not_ignored(tmp_path):

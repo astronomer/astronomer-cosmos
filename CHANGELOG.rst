@@ -24,6 +24,7 @@ Bug Fixes
 * ``path:`` selectors now select the tests of the models in the path, wherever the tests are defined, as ``dbt ls`` does. Previously, a test defined outside the path was only considered if it came from a file named ``schema.yml`` and had a single parent, and even then the test or its model could be dropped depending on the order of the nodes, by @AHKSammich in #3295
 * Include ``ProfileConfig.profile_name`` and ``ProfileConfig.target_name`` in the ``dbt ls`` cache key, so Cosmos no longer reuses a graph cached for another target. Every existing ``dbt ls`` cache entry is rebuilt once after upgrading, so each DAG runs ``dbt ls`` once, by @aoelvp94 in #3184
 * A nested ``packages-install-path`` such as ``vendor/dbt_packages``, or one written as ``./dbt_packages`` or ``dbt_packages/``, is no longer symlinked into the temporary project. Previously ``dbt deps`` could delete and reinstall the packages in the original project, and ``copy_dbt_packages=True`` failed, by @1yangsh in #3314
+* When a project has no ``packages.yml`` or ``dependencies.yml``, ``LoadMode.DBT_LS`` now links the packages that are already in the project, as ``ExecutionMode.LOCAL`` does. Previously they were left out although ``dbt deps`` was not run. dbt 1.12 rejects installed packages that are not listed in a dependencies file, so with that version a leftover packages folder now fails when the DAG is parsed instead of when its tasks run, by @1yangsh in #3314
 
 1.16.1 (2026-12-17)
 -------------------

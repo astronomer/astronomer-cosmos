@@ -273,17 +273,18 @@ class GraphSelector:
             return GraphSelector(node_name, precursors, descendants, at_operator)
         return None
 
-    def select_node_precursors(self, nodes: dict[str, DbtNode], root_id: str, selected_nodes: set[str]) -> None:
+    def select_node_precursors(self, nodes: dict[str, DbtNode], root_ids: set[str], selected_nodes: set[str]) -> None:
         """
         Parse original nodes and add the precursor nodes related to this config to the selected_nodes set.
+        All the roots are traversed together, so each node is visited once, however many roots it is a precursor of.
 
         :param nodes: Original dbt nodes list
-        :param root_id: Unique identifier of self.node_name
+        :param root_ids: Unique identifiers of the nodes matched by self.node_name
         :param selected_nodes: Set where precursor nodes will be added to.
         """
         if self.precursors or self.at_operator:
             depth = self.precursors_depth
-            previous_generation = {root_id}
+            previous_generation = root_ids
             processed_nodes = set()
             while depth and previous_generation:
                 new_generation: set[str] = set()
@@ -299,12 +300,13 @@ class GraphSelector:
                 previous_generation = new_generation
                 depth -= 1
 
-    def select_node_descendants(self, nodes: dict[str, DbtNode], root_id: str, selected_nodes: set[str]) -> None:
+    def select_node_descendants(self, nodes: dict[str, DbtNode], root_ids: set[str], selected_nodes: set[str]) -> None:
         """
         Parse original nodes and add the descendant nodes related to this config to the selected_nodes set.
+        All the roots are traversed together, so each node is visited once, however many roots it descends from.
 
         :param nodes: Original dbt nodes list
-        :param root_id: Unique identifier of self.node_name
+        :param root_ids: Unique identifiers of the nodes matched by self.node_name
         :param selected_nodes: Set where descendant nodes will be added to.
         """
         if self.descendants:
@@ -317,7 +319,7 @@ class GraphSelector:
                     children_by_node[parent_id].add(node_id)
 
             depth = self.descendants_depth
-            previous_generation = {root_id}
+            previous_generation = root_ids
             processed_nodes = set()
             while depth and previous_generation:
                 new_generation: set[str] = set()
@@ -453,18 +455,15 @@ class GraphSelector:
         if self.at_operator:
             descendants: set[str] = set()
             # First get all descendants
-            for root_id in root_nodes:
-                self.select_node_descendants(nodes, root_id, descendants)
+            self.select_node_descendants(nodes, root_nodes, descendants)
             selected_nodes.update(descendants)
 
             # Get ancestors for root nodes and all descendants
-            for node_id in root_nodes | descendants:
-                self.select_node_precursors(nodes, node_id, selected_nodes)
+            self.select_node_precursors(nodes, root_nodes | descendants, selected_nodes)
         else:
             # Normal selection
-            for root_id in root_nodes:
-                self.select_node_precursors(nodes, root_id, selected_nodes)
-                self.select_node_descendants(nodes, root_id, selected_nodes)
+            self.select_node_precursors(nodes, root_nodes, selected_nodes)
+            self.select_node_descendants(nodes, root_nodes, selected_nodes)
 
 
 class SelectorConfig:

@@ -60,6 +60,11 @@ class DbtKubernetesBaseOperator(AbstractDbtBase, KubernetesPodOperator):  # type
     def build_kube_args(self, context: Context, cmd_flags: list[str] | None = None) -> None:
         _k8s_common.build_kube_args(self, context, cmd_flags)
 
+    def trigger_reentry(self, context: Context, event: dict[str, Any]) -> Any:
+        result = super().trigger_reentry(context, event)
+        _k8s_common.emit_k8s_datasets(self, context)
+        return result
+
 
 class DbtBuildKubernetesOperator(DbtBuildMixin, DbtKubernetesBaseOperator):
     """

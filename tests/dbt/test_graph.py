@@ -2618,6 +2618,7 @@ Values returned by mac_get_values:
                 "unique_key": None,
             },
             package_name="some_package",
+            alias="some_model_some_package_1_8_0",
         ),
     }
     nodes = parse_dbt_ls_output(Path("fake-project"), dbt_ls_output)
@@ -4039,3 +4040,33 @@ def test_copy_or_create_symbolic_links_resolves_packages_path_with_env_vars(copy
     assert not (tmp_dir / "dbt_packages_RB").is_symlink()
     assert (tmp_dir / "dbt_packages_RB").is_dir() is copy_dbt_packages
     assert (tmp_dir / "models").is_symlink()
+
+
+def test_load_from_dbt_manifest_populates_node_relation_fields():
+    project_config = ProjectConfig(
+        dbt_project_path=DBT_PROJECTS_ROOT_DIR / DBT_PROJECT_NAME,
+        manifest_path=SAMPLE_MANIFEST,
+    )
+    dbt_graph = DbtGraph(
+        project=project_config,
+        execution_config=ExecutionConfig(dbt_project_path=DBT_PROJECTS_ROOT_DIR / DBT_PROJECT_NAME),
+    )
+    dbt_graph.load_from_dbt_manifest()
+
+    customers = dbt_graph.nodes["model.jaffle_shop.customers"]
+    assert customers.database == "postgres"
+    assert customers.schema == "public"
+    assert customers.alias == "customers"
+
+
+def test_parse_dbt_ls_output_populates_relation_fields_when_present():
+    ls_stdout = (
+        '{"resource_type": "model", "name": "orders", "package_name": "jaffle_shop", '
+        '"original_file_path": "models/orders.sql", "unique_id": "model.jaffle_shop.orders", '
+        '"database": "analytics", "schema": "mart", "alias": "orders_v2", "tags": [], "config": {}}'
+    )
+    nodes = parse_dbt_ls_output(Path("jaffle_shop"), ls_stdout)
+    node = nodes["model.jaffle_shop.orders"]
+    assert node.database == "analytics"
+    assert node.schema == "mart"
+    assert node.alias == "orders_v2"

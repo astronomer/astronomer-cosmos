@@ -8,6 +8,7 @@ from airflow.exceptions import AirflowException, AirflowSkipException
 from airflow.providers.cncf.kubernetes import __version__ as airflow_k8s_provider_version
 from packaging.version import Version
 
+from cosmos.config import ProfileConfig
 from cosmos.constants import PRODUCER_WATCHER_TASK_ID, _K8s_WATCHER_MIN_K8S_PROVIDER_VERSION
 from cosmos.operators._watcher.state import get_unfinished_dbt_events
 
@@ -534,3 +535,40 @@ def test_producer_on_kill_pushes_unfinished_dbt_events_when_parent_on_kill_raise
         op.on_kill()
 
     ti.xcom_push.assert_called_once_with(key="model__pkg__my_model_dbt_event", value={"status": "started"})
+
+
+@patch("cosmos.operators.gcp_gke.GKEStartPodOperator.execute", return_value=None)
+@patch("cosmos.dataset.register_dataset_on_task")
+def test_retry_after_producer_ended_emits_asset_from_node_relation(mock_register, mock_pod_execute, tmp_path):
+    """The retry builds the node in its own pod, without the producer's asset URIs, and still emits the asset."""
+    from cosmos.dataset import construct_dataset_uri
+
+    profiles_yml = tmp_path / "profiles.yml"
+    profiles_yml.write_text(
+        "jaffle_shop:\n  outputs:\n    dev:\n      type: postgres\n      host: db.local\n      port: 5432\n"
+    )
+    sensor = DbtConsumerWatcherGcpGkeSensor(
+        task_id="stg_orders_run",
+        project_dir="/tmp/project",
+        image="dbt-image:latest",
+        profile_config=ProfileConfig(profile_name="jaffle_shop", target_name="dev", profiles_yml_filepath=profiles_yml),
+        deferrable=False,
+        project_id="my-project",
+        location="us-central1",
+        cluster_name="my-cluster",
+        extra_context={
+            "dbt_node_config": {"unique_id": "model.jaffle_shop.stg_orders", "resource_type": "model"},
+            "dbt_node_relation": {"database": "postgres", "schema": "public", "alias": "stg_orders"},
+        },
+    )
+    sensor._get_producer_task_status = MagicMock(return_value="success")
+    ti = MagicMock(try_number=2)
+    ti.xcom_pull.return_value = None
+
+    assert sensor.poke({"ti": ti, "run_id": "test-run", "task_instance": MagicMock(map_index=0)}) is True
+
+    mock_pod_execute.assert_called_once()
+    mock_register.assert_called_once()
+    assert [outlet.uri for outlet in mock_register.call_args.args[2]] == [
+        construct_dataset_uri("postgres://db.local:5432", "postgres.public.stg_orders")
+    ]

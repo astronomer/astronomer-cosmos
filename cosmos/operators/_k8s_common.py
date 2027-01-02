@@ -29,7 +29,7 @@ from cosmos import settings
 from cosmos.airflow._override import CosmosKubernetesPodManager
 from cosmos.airflow.compatibility import AirflowSkipException
 from cosmos.config import ProfileConfig
-from cosmos.constants import _PRODUCER_CMD_FLAGS_XCOM_KEY, PRODUCER_WATCHER_TASK_ID
+from cosmos.constants import _PRODUCER_CMD_FLAGS_XCOM_KEY, AIRFLOW_VERSION, PRODUCER_WATCHER_TASK_ID
 from cosmos.operators._watcher import safe_xcom_push
 from cosmos.operators._watcher.state import push_unfinished_dbt_events
 from cosmos.operators._watcher.xcom import (
@@ -61,7 +61,7 @@ except ImportError:
 
 from cosmos.dbt.parser.output import DBT_V2_SUMMARY_WARN_RE, extract_log_issues
 from cosmos.operators._watcher.base import store_dbt_resource_status_from_log
-from cosmos.operators.base import AbstractDbtBase
+from cosmos.operators.base import AbstractDbtBase, resolve_templated_bool
 
 try:
     from airflow.sdk.bases.operator import BaseOperator  # Airflow 3
@@ -78,11 +78,40 @@ class K8sOperatorProtocol(Protocol):
     project_dir: str
     log: Any
     callbacks: Any
+    manifest_filepath: Any
 
     def build_kube_args(self, context: Context, cmd_flags: list[str] | None = None) -> None: ...
 
 
 class DbtK8sOperator(AbstractDbtBase, K8sOperatorProtocol): ...
+
+
+_DATASET_EMITTING_BASE_CMDS = {("run",), ("build",), ("seed",), ("snapshot",)}
+
+
+def _supports_dataset_emission(operator: Any) -> bool:
+    return tuple(getattr(operator, "base_cmd", ())) in _DATASET_EMITTING_BASE_CMDS
+
+
+def _configure_airflow2_dataset_alias(
+    operator: DbtK8sOperator,
+    operator_kwargs: dict[str, Any],
+    kwargs: dict[str, Any],
+) -> None:
+    if (
+        AIRFLOW_VERSION.major < 3
+        and _supports_dataset_emission(operator)
+        and operator.emit_datasets
+        and settings.enable_dataset_alias
+    ):
+        from cosmos.dataset import build_airflow2_dataset_alias_outlets
+
+        operator_kwargs["outlets"] = build_airflow2_dataset_alias_outlets(
+            dag=kwargs.get("dag"),
+            task_group=kwargs.get("task_group"),
+            task_id=operator_kwargs.get("task_id", ""),
+            existing_outlets=kwargs.get("outlets"),
+        )
 
 
 def init_k8s_operator(
@@ -128,6 +157,11 @@ def init_k8s_operator(
                 pass
 
     AbstractDbtBase.__init__(operator, **base_kwargs)
+
+    if not hasattr(operator, "manifest_filepath"):
+        operator.manifest_filepath = kwargs.get("manifest_filepath") or ""
+
+    _configure_airflow2_dataset_alias(operator, operator_kwargs, kwargs)
 
     container_resources = operator_kwargs.get("container_resources")
     if isinstance(container_resources, dict):
@@ -187,6 +221,49 @@ def build_kube_args(operator: DbtK8sOperator, context: Context, cmd_flags: list[
         operator.arguments = dbt_cmd
 
 
+def emit_k8s_datasets(operator: Any, context: Context) -> None:
+    """Emit Airflow Asset/Dataset outlets for a completed Kubernetes dbt operator task."""
+    if not _supports_dataset_emission(operator):
+        return
+    if not resolve_templated_bool(getattr(operator, "emit_datasets", False)):
+        return
+
+    extra_context = getattr(operator, "extra_context", None) or {}
+    dbt_node_config = extra_context.get("dbt_node_config") or {}
+    dbt_node_relation = extra_context.get("dbt_node_relation") or {}
+
+    from cosmos.dataset import compute_node_outlet_uris, register_dataset_on_task
+
+    outlet_uris = compute_node_outlet_uris(
+        profile_config=operator.profile_config,
+        resource_type=dbt_node_config.get("resource_type"),
+        unique_id=dbt_node_config.get("unique_id"),
+        database=dbt_node_relation.get("database"),
+        schema=dbt_node_relation.get("schema"),
+        alias=dbt_node_relation.get("alias"),
+        manifest_filepath=getattr(operator, "manifest_filepath", None) or None,
+    )
+    if not outlet_uris:
+        return
+
+    if AIRFLOW_VERSION.major >= 3:
+        from airflow.sdk.definitions.asset import Asset
+    else:
+        from airflow.datasets import Dataset as Asset  # type: ignore[no-redef]
+
+    emitted_uris: set[str] = getattr(operator, "_emitted_outlet_uris", set())
+    outlets = [outlet for outlet in (Asset(uri=uri) for uri in outlet_uris) if outlet.uri not in emitted_uris]
+    if not outlets:
+        return
+
+    register_dataset_on_task(operator, [], outlets, context)
+
+    if settings.enable_uri_xcom:
+        ti = context.get("ti")
+        if ti is not None:
+            ti.xcom_push(key="uri", value=outlet_uris)
+
+
 def build_and_run_cmd(
     operator: DbtK8sOperator,
     pod_operator_class: type[KubernetesPodOperator],
@@ -200,6 +277,7 @@ def build_and_run_cmd(
     operator.log.info("Running command: %s", operator.cmds + operator.arguments)
     result = pod_operator_class.execute(operator, context)
     operator.log.info(result)
+    emit_k8s_datasets(operator, context)
 
 
 # Pre-compiled regex patterns for warning detection (constant, compiled once)

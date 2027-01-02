@@ -187,3 +187,31 @@ def test_dbt_source_aws_eks_operator_registers_warning_callback():
     assert operator.warning_handler is not None
     callbacks = operator.callbacks if isinstance(operator.callbacks, list) else [operator.callbacks]
     assert operator.warning_handler in callbacks
+
+
+@patch("cosmos.operators.aws_eks.EksHook")
+@patch("cosmos.dataset.register_dataset_on_task")
+def test_dbt_run_aws_eks_operator_emits_datasets(mock_register, mock_eks_hook_class, mock_kubernetes_execute, tmp_path):
+    from cosmos.config import ProfileConfig
+    from cosmos.dataset import construct_dataset_uri
+
+    profiles_yml = tmp_path / "profiles.yml"
+    profiles_yml.write_text("jaffle_shop:\n  outputs:\n    dev:\n      type: bigquery\n      project: my-gcp-proj\n")
+    profile_config = ProfileConfig(
+        profile_name="jaffle_shop",
+        target_name="dev",
+        profiles_yml_filepath=profiles_yml,
+    )
+    op = DbtRunAwsEksOperator(
+        **{**base_kwargs, "vars": {}},
+        profile_config=profile_config,
+        extra_context={
+            "dbt_node_config": {"unique_id": "model.jaffle_shop.customers", "resource_type": "model"},
+            "dbt_node_relation": {"database": "my-gcp-proj", "schema": "analytics", "alias": "customers"},
+        },
+    )
+    op.execute(context={"ti": MagicMock()})
+    mock_kubernetes_execute.assert_called_once()
+    mock_register.assert_called_once()
+    _, _, outlets, _ = mock_register.call_args.args
+    assert [o.uri for o in outlets] == [construct_dataset_uri("bigquery", "my-gcp-proj.analytics.customers")]

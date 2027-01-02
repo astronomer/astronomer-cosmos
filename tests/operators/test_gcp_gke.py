@@ -118,3 +118,31 @@ def test_all_operator_subclasses_instantiate():
     for cls, extra_kwargs in operator_classes:
         op = cls(**base_kwargs, **extra_kwargs)
         assert op.project_dir == "my/dir"
+
+
+@patch("cosmos.operators.gcp_gke.GKEStartPodOperator.execute", return_value=None)
+@patch("cosmos.dataset.register_dataset_on_task")
+def test_gcp_gke_run_operator_emits_datasets(mock_register, mock_gke_execute, tmp_path):
+    from cosmos.config import ProfileConfig
+    from cosmos.dataset import construct_dataset_uri
+
+    profiles_yml = tmp_path / "profiles.yml"
+    profiles_yml.write_text("jaffle_shop:\n  outputs:\n    dev:\n      type: bigquery\n      project: my-gcp-proj\n")
+    profile_config = ProfileConfig(
+        profile_name="jaffle_shop",
+        target_name="dev",
+        profiles_yml_filepath=profiles_yml,
+    )
+    op = DbtRunGcpGkeOperator(
+        **base_kwargs,
+        profile_config=profile_config,
+        extra_context={
+            "dbt_node_config": {"unique_id": "model.jaffle_shop.customers", "resource_type": "model"},
+            "dbt_node_relation": {"database": "my-gcp-proj", "schema": "analytics", "alias": "customers"},
+        },
+    )
+    op.execute(context={"ti": MagicMock()})
+    mock_gke_execute.assert_called_once()
+    mock_register.assert_called_once()
+    _, _, outlets, _ = mock_register.call_args.args
+    assert [o.uri for o in outlets] == [construct_dataset_uri("bigquery", "my-gcp-proj.analytics.customers")]

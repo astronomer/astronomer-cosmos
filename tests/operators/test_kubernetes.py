@@ -1,5 +1,8 @@
 import json
+import os
+import subprocess
 import sys
+import textwrap
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
@@ -1178,6 +1181,54 @@ def test_k8s_operator_skips_datasets_when_emit_datasets_false(mock_register, moc
     )
     op.execute(context={"ti": MagicMock()})
     mock_register.assert_not_called()
+
+
+def test_k8s_operator_honors_global_emit_assets_setting(tmp_path):
+    """``[cosmos] emit_assets = False`` turns emission off, unless the operator sets ``emit_datasets`` explicitly.
+
+    The setting is bound as the default of ``emit_datasets`` when Cosmos is imported, so this runs in a new process.
+    """
+    _make_postgres_profile_config(tmp_path)
+    code = textwrap.dedent("""
+        import sys
+        from unittest.mock import MagicMock, patch
+
+        from cosmos import ProfileConfig
+        from cosmos.operators.kubernetes import DbtRunKubernetesOperator
+
+        def count_emissions(**kwargs):
+            op = DbtRunKubernetesOperator(
+                task_id="customers_run",
+                project_dir="my/dir",
+                image="my-image",
+                profile_config=ProfileConfig(
+                    profile_name="jaffle_shop", target_name="dev", profiles_yml_filepath=sys.argv[1]
+                ),
+                extra_context={
+                    "dbt_node_config": {"unique_id": "model.jaffle_shop.customers", "resource_type": "model"},
+                    "dbt_node_relation": {"database": "postgres", "schema": "public", "alias": "customers"},
+                },
+                **kwargs,
+            )
+            with (
+                patch("cosmos.operators._k8s_common.KubernetesPodOperator.execute", return_value=None),
+                patch("cosmos.dataset.register_dataset_on_task") as mock_register,
+            ):
+                op.execute(context={"ti": MagicMock()})
+            return mock_register.call_count
+
+        print(f"default={count_emissions()} explicit={count_emissions(emit_datasets=True)}")
+        """)
+    result = subprocess.run(
+        [sys.executable, "-c", code, str(tmp_path / "profiles.yml")],
+        env={**os.environ, "AIRFLOW__COSMOS__EMIT_ASSETS": "False"},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip().splitlines()[-1] == "default=0 explicit=1"
 
 
 @patch("cosmos.operators._k8s_common.KubernetesPodOperator.execute", side_effect=RuntimeError("pod failed"))
